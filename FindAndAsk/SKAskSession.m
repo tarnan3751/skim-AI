@@ -25,6 +25,8 @@
 #import "SKAskPageSectionSplitter.h"
 #import "SKAskPageTypesetter.h"
 #import "SKAskWorkPage.h"
+#import "SKAskDocumentMap.h"
+#import "SKAskDocumentTools.h"
 
 NSNotificationName const SKAskSessionWorkPagesDidChangeNotification = @"SKAskSessionWorkPagesDidChangeNotification";
 NSString * const SKAskSessionWorkPageKey = @"SKAskSessionWorkPage";
@@ -59,19 +61,24 @@ static void SKAskSessionLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 
 // Logged only in the self-test (launch argument -SKAskTestEndpoint) or with
 // the user default SKAskDebugLog set. Never logs the key or document text.
-static void SKAskSessionLog(NSString *format, ...) {
+static BOOL SKAskSessionLogEnabled(void) {
     static BOOL enabled = NO;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         enabled = [SKAskSettings isUsingTestEndpoint] || [[NSUserDefaults standardUserDefaults] boolForKey:@"SKAskDebugLog"];
     });
-    if (enabled == NO)
+    return enabled;
+}
+
+static void SKAskSessionLog(NSString *format, ...) {
+    if (SKAskSessionLogEnabled() == NO)
         return;
     va_list arguments;
     va_start(arguments, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:arguments];
     va_end(arguments);
-    NSLog(@"SKAskSession: %@", message);
+    // these lines get pasted into bug reports: scrub anything key-shaped, whatever the caller passed
+    NSLog(@"SKAskSession: %@", [SKAskErrors stringByRemovingSecretsFromString:message ?: @""]);
 }
 
 static NSString *SKAskStateName(SKAskSessionState state) {
@@ -120,6 +127,27 @@ static NSString *SKAskErrorSummary(NSError *error) {
     NSMutableArray<SKAskWorkPage *> *_answerWorkPages; // pages of the question in flight
     BOOL _makingWorkPage;
 
+    // Reading loop (round 6), for the question in flight. The first round's
+    // request body is built once; each later round appends to the previous
+    // body, so system, tools and every earlier message stay byte for byte
+    // the same (preserved-thinking prefix checks).
+    BOOL _reading;                          // map + tools (More When Needed)
+    NSDictionary *_roundBody;               // this round's request, as a dictionary
+    SKAskToolDispatcher *_dispatcher;
+    NSUInteger _toolRoundCount;
+    BOOL _forcedRound;                      // this round was sent with tool_choice none
+    NSMutableArray *_searchResultSources;   // every search_result of the request, in order
+    NSMutableString *_keptText;             // long text of earlier rounds, kept in the answer
+    NSMutableArray<SKAskCitation *> *_keptCitations;
+    NSMutableString *_keptRawText;
+    NSMutableArray<NSString *> *_notes;     // short notes of earlier rounds, taken back
+    NSUInteger _roundWorkPageBase;          // _answerWorkPages before this round
+    BOOL _roundHadToolUse;
+    NSString *_activityDescription;
+    SKAskDocumentMap *_pendingMap;          // round 1 inputs, between retrieval and sending
+    SKAskDocumentIndex *_pendingIndex;
+    NSUInteger _pendingReaderPage;
+
     NSMutableArray<SKAskWorkPage *> *_workPages;      // the whole conversation's
     NSUInteger _workPageCount;                         // numbers pages, 1-based
     SKAskClaudeClient *_client;
@@ -130,7 +158,7 @@ static NSString *SKAskErrorSummary(NSError *error) {
     NSUInteger _currentPageIndex;
 }
 
-@synthesize delegate = _delegate, state = _state, currentPageIndex = _currentPageIndex, makingWorkPage = _makingWorkPage;
+@synthesize delegate = _delegate, state = _state, currentPageIndex = _currentPageIndex, makingWorkPage = _makingWorkPage, activityDescription = _activityDescription, toolRoundCount = _toolRoundCount;
 
 - (instancetype)initWithPDFDocument:(PDFDocument *)document {
     self = [super init];
@@ -232,6 +260,7 @@ static NSString *SKAskErrorSummary(NSError *error) {
 
     [self cancelQuestion];
     NSUInteger generation = _generation;
+    _toolRoundCount = 0;
     _currentQuestion = [trimmed copy];
     _questionPageIndex = _currentPageIndex;
     SKAskSessionLog(@"ask (generation %lu, %lu characters, page %ld)", (unsigned long)generation, (unsigned long)[trimmed length], _questionPageIndex == NSNotFound ? -1L : (long)_questionPageIndex);
@@ -298,6 +327,22 @@ static NSString *SKAskErrorSummary(NSError *error) {
     [_answerWorkPages removeAllObjects];
     // callers set the state and so tell the delegate
     _makingWorkPage = NO;
+    _activityDescription = nil;
+    _reading = NO;
+    _roundBody = nil;
+    _dispatcher = nil;
+    _forcedRound = NO;
+    _searchResultSources = nil;
+    _keptText = nil;
+    _keptCitations = nil;
+    _keptRawText = nil;
+    _notes = nil;
+    _roundWorkPageBase = 0;
+    _roundHadToolUse = NO;
+    _pendingMap = nil;
+    _pendingIndex = nil;
+    _pendingReaderPage = NSNotFound;
+    // _toolRoundCount stays: it describes the answer just finished until the next -ask:
     [_client cancel];
     _client = nil;
     _accumulator = nil;
@@ -306,7 +351,12 @@ static NSString *SKAskErrorSummary(NSError *error) {
 - (void)failWithError:(NSError *)error generation:(NSUInteger)generation {
     if (generation != _generation)
         return;
-    SKAskSessionLog(@"fail: %@", SKAskErrorSummary(error));
+    if ([[error userInfo] objectForKey:SKAskErrorToolRoundKey] == nil) {
+        NSMutableDictionary *userInfo = [[error userInfo] mutableCopy] ?: [NSMutableDictionary dictionary];
+        [userInfo setObject:[NSNumber numberWithUnsignedInteger:_toolRoundCount] forKey:SKAskErrorToolRoundKey];
+        error = [NSError errorWithDomain:[error domain] code:[error code] userInfo:userInfo];
+    }
+    SKAskSessionLog(@"fail (request %lu of the question, after %lu tool rounds%@): %@ message=%@", (unsigned long)(_toolRoundCount + 1), (unsigned long)_toolRoundCount, _forcedRound ? @", tools off" : @"", SKAskErrorSummary(error), [error localizedDescription]);
     [self cancelQuestion];
     NSUInteger after = _generation;
     [self setState:SKAskSessionStateIdle];
@@ -420,6 +470,9 @@ static NSString *SKAskErrorSummary(NSError *error) {
         default: focus = SKAskRetrievalFocusGeneral; break;
     }
     NSString *pageLabel = page != NSNotFound ? [index labelForPageIndex:page] : nil;
+    // fixed for the whole question, like everything that goes into round 1
+    _reading = [SKAskSettings readingMode] == SKAskReadingModeMoreWhenNeeded;
+    SKAskDocumentMap *map = _reading ? [self documentMapForIndex:index] : nil;
 
     __weak SKAskSession *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -427,6 +480,28 @@ static NSString *SKAskErrorSummary(NSError *error) {
         NSMutableArray<SKAskChunk *> *chunks = [NSMutableArray arrayWithCapacity:[retrieved count]];
         for (SKAskRetrievedChunk *item in retrieved)
             [chunks addObject:[item chunk]];
+        // pages the question names outright go in up front, on top of the passages
+        NSIndexSet *namedPages = map ? [SKAskToolDispatcher pageIndexesNamedInQuestion:question map:map] : nil;
+        NSUInteger prefetched = 0;
+        if ([namedPages count] > 0) {
+            NSMutableIndexSet *have = [NSMutableIndexSet indexSet];
+            for (SKAskChunk *chunk in chunks)
+                [have addIndex:[chunk chunkIndex]];
+            for (SKAskChunk *chunk in [SKAskToolDispatcher prefetchChunksForPageIndexes:namedPages index:index]) {
+                if ([have containsIndex:[chunk chunkIndex]] == NO) {
+                    [have addIndex:[chunk chunkIndex]];
+                    [chunks addObject:chunk];
+                    prefetched++;
+                }
+            }
+            [chunks sortUsingComparator:^NSComparisonResult(SKAskChunk *a, SKAskChunk *b) {
+                if ([a chunkIndex] < [b chunkIndex]) return NSOrderedAscending;
+                if ([a chunkIndex] > [b chunkIndex]) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+        }
+        if ([namedPages count] > 0)
+            SKAskSessionLog(@"pages named in the question: %lu, %lu chunks added up front", (unsigned long)[namedPages count], (unsigned long)prefetched);
         // Nothing matched ("what is this about?", a question of stopwords):
         // send the opening of the document (title, abstract, contents)
         // rather than no passages at all.
@@ -446,14 +521,27 @@ static NSString *SKAskErrorSummary(NSError *error) {
             topHitPage = NSNotFound;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf sendQuestion:question chunks:chunks rankedPages:rankedPages keywordPages:keywordPages topHitPage:topHitPage index:index readerPage:page readerPageLabel:pageLabel focus:focus generation:generation];
+            [weakSelf sendQuestion:question chunks:chunks rankedPages:rankedPages keywordPages:keywordPages topHitPage:topHitPage index:index readerPage:page readerPageLabel:pageLabel focus:focus map:map generation:generation];
         });
     });
 }
 
 #pragma mark Asking
 
-- (void)sendQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks rankedPages:(NSArray<NSNumber *> *)rankedPages keywordPages:(NSArray<NSNumber *> *)keywordPages topHitPage:(NSUInteger)topHitPage index:(SKAskDocumentIndex *)index readerPage:(NSUInteger)readerPage readerPageLabel:(NSString *)pageLabel focus:(SKAskRetrievalFocus)focus generation:(NSUInteger)generation {
+- (SKAskDocumentMap *)documentMapForIndex:(SKAskDocumentIndex *)index {
+    SKAskDocumentMap *map = [index documentMap];
+    if (map == nil) {
+        // no outline was read (an index built before the indexer set one): pages and labels only
+        NSMutableArray *labels = [NSMutableArray arrayWithCapacity:[index pageCount]];
+        NSUInteger i;
+        for (i = 0; i < [index pageCount]; i++)
+            [labels addObject:[index labelForPageIndex:i] ?: @""];
+        map = [[SKAskDocumentMap alloc] initWithPageCount:[index pageCount] pageLabels:labels outline:nil];
+    }
+    return map;
+}
+
+- (void)sendQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks rankedPages:(NSArray<NSNumber *> *)rankedPages keywordPages:(NSArray<NSNumber *> *)keywordPages topHitPage:(NSUInteger)topHitPage index:(SKAskDocumentIndex *)index readerPage:(NSUInteger)readerPage readerPageLabel:(NSString *)pageLabel focus:(SKAskRetrievalFocus)focus map:(SKAskDocumentMap *)map generation:(NSUInteger)generation {
     if (generation != _generation)
         return;
 
@@ -463,6 +551,10 @@ static NSString *SKAskErrorSummary(NSError *error) {
     SKAskSessionLog(@"retrieved %lu passages (focus %ld, reader page %@, style %ld)",
                     (unsigned long)[documentChunks count], (long)focus, pageLabel ?: @"-",
                     (long)[SKAskRequestBuilder answerStyleForQuestion:question]);
+
+    _pendingMap = map;
+    _pendingIndex = index;
+    _pendingReaderPage = readerPage;
 
     // Page images: decided now, rendered on the main thread one page per
     // run loop turn (still in the Retrieving state), then sent. Images come
@@ -525,7 +617,22 @@ static NSString *SKAskErrorSummary(NSError *error) {
     NSError *error = nil;
     SKAskWorkPagesMode workPagesMode = [SKAskSettings workPagesMode];
     BOOL typesetterAvailable = workPagesMode != SKAskWorkPagesModeOff && [SKAskPageTypesetter isAvailable];
-    NSData *body = [SKAskRequestBuilder requestDataForQuestion:question chunks:documentChunks previousAnswers:_answers model:model readerPageLabel:pageLabel pageImages:images workPagesMode:workPagesMode typesetterAvailable:typesetterAvailable error:&error];
+    NSArray *tools = nil;
+    NSString *mapText = nil;
+    if (_reading && _pendingMap && _pendingIndex) {
+        tools = [SKAskToolDispatcher toolDefinitionsIncludingSections:[_pendingMap hasOutline]];
+        mapText = [_pendingMap textWithReaderPageIndex:_pendingReaderPage];
+        _dispatcher = [[SKAskToolDispatcher alloc] initWithIndex:_pendingIndex map:_pendingMap imagesAlreadyUsed:[images count]];
+        _searchResultSources = [[NSMutableArray alloc] init];
+        _keptText = [[NSMutableString alloc] init];
+        _keptCitations = [[NSMutableArray alloc] init];
+        _keptRawText = [[NSMutableString alloc] init];
+        _notes = [[NSMutableArray alloc] init];
+    } else {
+        _reading = NO;
+    }
+    NSDictionary *roundBody = [SKAskRequestBuilder requestBodyForQuestion:question chunks:documentChunks previousAnswers:_answers model:model readerPageLabel:pageLabel pageImages:images workPagesMode:workPagesMode typesetterAvailable:typesetterAvailable documentMapText:mapText tools:tools];
+    NSData *body = [NSJSONSerialization dataWithJSONObject:roundBody options:0 error:&error];
     if (body == nil) {
         [self failWithError:[SKAskErrors errorWithCode:SKAskErrorAPI
                                            description:NSLocalizedString(@"The question could not be sent.", @"Find and Ask error description")
@@ -550,6 +657,10 @@ static NSString *SKAskErrorSummary(NSError *error) {
     _imagePageLabels = [labels copy];
     _workPagesEnabled = typesetterAvailable && workPagesMode != SKAskWorkPagesModeOff;
     SKAskSessionLog(@"work pages %@", _workPagesEnabled ? (workPagesMode == SKAskWorkPagesModeWhenAsked ? @"when asked" : @"automatic") : @"off");
+    SKAskSessionLog(@"reading %@%@", _reading ? @"more when needed" : @"passages only", _reading ? [NSString stringWithFormat:@" (%lu tools, map %lu characters, outline %@)", (unsigned long)[tools count], (unsigned long)[mapText length], [_pendingMap hasOutline] ? @"yes" : @"no"] : @"");
+    _pendingMap = nil;
+    _pendingIndex = nil;
+    _roundBody = roundBody;
     _requestBody = body;
     _documentChunks = documentChunks;
     [self startAttemptForGeneration:generation];
@@ -569,14 +680,15 @@ static NSString *SKAskErrorSummary(NSError *error) {
     [_accumulator setImagePageIndexes:_imagePageIndexes];
     [_accumulator setImagePageLabels:_imagePageLabels];
     [_accumulator setSplitsWorkPages:_workPagesEnabled];
-    [_accumulator setWorkPages:_answerWorkPages];
+    [_accumulator setWorkPages:[self roundWorkPages]];
+    [_accumulator setSearchResultSources:_searchResultSources];
     _client = [[SKAskClaudeClient alloc] init];
     SKAskClaudeClient *client = _client;
     [self setState:SKAskSessionStateWaiting];
     if (generation != _generation || client != _client)
         return;
 
-    SKAskSessionLog(@"request sent (attempt %lu)", (unsigned long)(_retryCount + 1));
+    SKAskSessionLog(@"request sent (round %lu%@, attempt %lu, %lu bytes)", (unsigned long)(_toolRoundCount + 1), _forcedRound ? @", tools off" : @"", (unsigned long)(_retryCount + 1), (unsigned long)[_requestBody length]);
     __weak SKAskSession *weakSelf = self;
     // The client keeps these blocks, so they must not retain it; an
     // unretained identity is enough to tell this attempt from a retry.
@@ -608,16 +720,30 @@ static NSString *SKAskErrorSummary(NSError *error) {
         if (generation != _generation)
             return; // an observer or the delegate asked, cancelled or reset
     }
-    if (changed == NO)
+    BOOL hadToolUse = _roundHadToolUse;
+    _roundHadToolUse = [_accumulator hasToolUse];
+    if (_roundHadToolUse && hadToolUse == NO) {
+        // the note before a tool call is taken back; say we are reading instead
+        [self setActivityDescription:NSLocalizedString(@"Reading the document\u2026", @"Find and Ask status while Claude decides what to read")];
+        if (generation != _generation)
+            return;
+    }
+    if (changed == NO && _roundHadToolUse == hadToolUse)
         return;
 
-    SKAskAnswer *answer = [_accumulator answerForQuestion:_currentQuestion complete:NO];
+    SKAskAnswer *answer = [self combinedAnswerWithRoundAnswer:[_accumulator answerForQuestion:_currentQuestion complete:NO] final:NO];
     if ([[answer text] length] > 0) {
         if (_state != SKAskSessionStateStreaming)
-            SKAskSessionLog(@"first text");
+            SKAskSessionLog(@"first text (round %lu)", (unsigned long)(_toolRoundCount + 1));
         [self setState:SKAskSessionStateStreaming];
         if (generation != _generation)
             return; // the state change made the delegate ask or cancel
+    }
+    if (_roundHadToolUse == NO && [[[_accumulator text] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] > 0) {
+        // the answer is being written: nothing is being read any more
+        [self setActivityDescription:nil];
+        if (generation != _generation)
+            return;
     }
     _deliveredUpdate = YES;
     id <SKAskSessionDelegate> delegate = [self delegate];
@@ -628,6 +754,10 @@ static NSString *SKAskErrorSummary(NSError *error) {
 - (void)requestFinishedWithError:(NSError *)error attempt:(const void *)attempt generation:(NSUInteger)generation {
     if ([self isCurrentAttempt:attempt generation:generation] == NO)
         return;
+    if (SKAskSessionLogEnabled()) {
+        NSDictionary *usage = [_accumulator usage];
+        SKAskSessionLog(@"response (request %lu, tool round %lu%@, attempt %lu): stop %@, %@; usage input %@, output %@, cache read %@, cache creation %@", (unsigned long)(_toolRoundCount + 1), (unsigned long)_toolRoundCount, _forcedRound ? @", tools off" : @"", (unsigned long)(_retryCount + 1), [_accumulator stopReason] ?: @"none", error ? SKAskErrorSummary(error) : @"no transport error", [usage objectForKey:@"input_tokens"] ?: @"-", [usage objectForKey:@"output_tokens"] ?: @"-", [usage objectForKey:@"cache_read_input_tokens"] ?: @"-", [usage objectForKey:@"cache_creation_input_tokens"] ?: @"-");
+    }
     // A connection dropped after message_stop has still delivered the whole
     // answer; only a transport error before that is a failure.
     if (error && [_accumulator isFinished] && [_accumulator streamError] == nil &&
@@ -635,8 +765,20 @@ static NSString *SKAskErrorSummary(NSError *error) {
         error = nil;
     if (error == nil)
         error = [_accumulator completionError];
+    if (error && _reading && [self finalRoundIsOnlyEmpty] && ([_keptText length] > 0 || [_notes count] > 0))
+        error = nil; // an empty last round after reading: the notes stand in for the answer
     if (error) {
         [self handleFailure:error generation:generation];
+        return;
+    }
+
+    if (_reading && _dispatcher && _forcedRound == NO && [_accumulator endedWithToolUse]) {
+        if (_workPagesEnabled) {
+            [self updateWorkPagesForGeneration:generation];
+            if (generation != _generation)
+                return;
+        }
+        [self continueToolLoopForGeneration:generation];
         return;
     }
 
@@ -645,8 +787,14 @@ static NSString *SKAskErrorSummary(NSError *error) {
         if (generation != _generation)
             return;
     }
-    SKAskAnswer *answer = [_accumulator finalAnswerForQuestion:_currentQuestion];
-    SKAskSessionLog(@"finished: %lu characters, %lu citations, stop %@", (unsigned long)[[answer text] length], (unsigned long)[[answer citations] count], [_accumulator stopReason]);
+    SKAskAnswer *answer = [self combinedAnswerWithRoundAnswer:[_accumulator finalAnswerForQuestion:_currentQuestion] final:YES];
+    // A round that still ends in a tool call when the loop cannot go on (tools
+    // were off for it) carries no answer: report that, not an empty success.
+    if ([_accumulator endedWithToolUse] && [[[answer text] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] == 0) {
+        [self failWithError:[SKAskErrors emptyAnswerError] generation:generation];
+        return;
+    }
+    SKAskSessionLog(@"finished: %lu characters, %lu citations, stop %@, %lu tool rounds, %lu pages read, %lu notes taken back", (unsigned long)[[answer text] length], (unsigned long)[[answer citations] count], [_accumulator stopReason], (unsigned long)_toolRoundCount, (unsigned long)[[answer readPageIndexes] count], (unsigned long)[_notes count]);
     if (_workPagesEnabled)
         SKAskSessionLog(@"work pages in reply: %lu, visible %lu characters, hidden %lu characters", (unsigned long)[[answer workPages] count], (unsigned long)[[answer text] length], (unsigned long)[_accumulator hiddenTextLength]);
     [_answers addObject:answer];
@@ -694,6 +842,168 @@ static NSString *SKAskErrorSummary(NSError *error) {
     });
 }
 
+#pragma mark Reading loop
+
+- (void)setActivityDescription:(NSString *)description {
+    if (description == _activityDescription || [description isEqualToString:_activityDescription])
+        return;
+    _activityDescription = [description copy];
+    id <SKAskSessionDelegate> delegate = [self delegate];
+    if ([delegate respondsToSelector:@selector(askSessionDidChangeState:)])
+        [delegate askSessionDidChangeState:self];
+}
+
+- (NSArray<SKAskWorkPage *> *)roundWorkPages {
+    NSUInteger base = MIN(_roundWorkPageBase, [_answerWorkPages count]);
+    return [_answerWorkPages subarrayWithRange:NSMakeRange(base, [_answerWorkPages count] - base)];
+}
+
+// The finished round produced no visible text and no page, and is not an
+// error otherwise.
+- (BOOL)finalRoundIsOnlyEmpty {
+    if ([_accumulator isFinished] == NO || [_accumulator streamError] || [[_accumulator stopReason] isEqualToString:@"refusal"])
+        return NO;
+    return [[[_accumulator text] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] == 0 && [[_accumulator pageSections] count] == 0;
+}
+
+static NSArray<SKAskCitation *> *SKAskShiftedCitations(NSArray<SKAskCitation *> *citations, NSUInteger offset) {
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:[citations count]];
+    for (SKAskCitation *citation in citations) {
+        NSRange range = [citation answerRange];
+        [result addObject:[[SKAskCitation alloc] initWithAnswerRange:NSMakeRange(range.location + offset, range.length) pageIndex:[citation pageIndex] pageRange:[citation pageRange] pageLabel:[citation pageLabel] citedText:[citation citedText]]];
+    }
+    return result;
+}
+
+// The answer the reader sees: the long text of earlier rounds, then this
+// round's text, unless this round is calling tools and its text is a short
+// note (taken back). A final answer that would be empty falls back to the
+// notes. Without the reading loop this is the round's answer, with the
+// question's image pages and work pages.
+- (SKAskAnswer *)combinedAnswerWithRoundAnswer:(SKAskAnswer *)roundAnswer final:(BOOL)final {
+    NSString *roundText = [roundAnswer text];
+    NSArray *roundCitations = [roundAnswer citations];
+    if (final == NO && [_accumulator hasToolUse] && [roundText length] <= SKAskProgressNoteMaximumLength) {
+        roundText = @"";
+        roundCitations = @[];
+    }
+    NSMutableString *text = [NSMutableString stringWithString:_keptText ?: @""];
+    NSMutableArray *citations = [NSMutableArray arrayWithArray:_keptCitations ?: @[]];
+    NSMutableString *raw = [NSMutableString stringWithString:_keptRawText ?: @""];
+    if ([roundText length] > 0) {
+        if ([text length] > 0)
+            [text appendString:@"\n\n"];
+        [citations addObjectsFromArray:SKAskShiftedCitations(roundCitations, [text length])];
+        [text appendString:roundText];
+        if ([raw length] > 0)
+            [raw appendString:@"\n\n"];
+        [raw appendString:[roundAnswer rawText]];
+    }
+    if (final && [[text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] == 0 && [_notes count] > 0) {
+        [text setString:[_notes componentsJoinedByString:@"\n\n"]];
+        [raw setString:text];
+        [citations removeAllObjects];
+    }
+    NSArray *readIndexes = nil, *readLabels = nil;
+    if (_dispatcher) {
+        NSMutableArray *indexes = [NSMutableArray array], *labels = [NSMutableArray array];
+        [[_dispatcher pageIndexesRead] enumerateIndexesUsingBlock:^(NSUInteger page, BOOL *stop) {
+            [indexes addObject:[NSNumber numberWithUnsignedInteger:page]];
+            [labels addObject:[NSString stringWithFormat:@"%lu", (unsigned long)(page + 1)]];
+        }];
+        // printed labels, as the reader sees them
+        NSUInteger i;
+        for (i = 0; i < [indexes count]; i++) {
+            NSString *label = [_index labelForPageIndex:[[indexes objectAtIndex:i] unsignedIntegerValue]];
+            if ([label length] > 0)
+                [labels replaceObjectAtIndex:i withObject:label];
+        }
+        readIndexes = indexes;
+        readLabels = labels;
+    }
+    return [[SKAskAnswer alloc] initWithQuestion:[roundAnswer question] text:text citations:citations complete:[roundAnswer isComplete]
+                                imagePageIndexes:_imagePageIndexes imagePageLabels:_imagePageLabels workPages:[_answerWorkPages copy]
+                                         rawText:raw readPageIndexes:readIndexes readPageLabels:readLabels];
+}
+
+// A round ended with tool calls: keep or take back its text, run the calls,
+// and send the next round, appended to this round's request.
+- (void)continueToolLoopForGeneration:(NSUInteger)generation {
+    SKAskAnswer *roundAnswer = [_accumulator finalAnswerForQuestion:_currentQuestion];
+    NSString *roundText = [roundAnswer text];
+    if ([roundText length] > SKAskProgressNoteMaximumLength) {
+        if ([_keptText length] > 0)
+            [_keptText appendString:@"\n\n"];
+        [_keptCitations addObjectsFromArray:SKAskShiftedCitations([roundAnswer citations], [_keptText length])];
+        [_keptText appendString:roundText];
+        if ([_keptRawText length] > 0)
+            [_keptRawText appendString:@"\n\n"];
+        [_keptRawText appendString:[roundAnswer rawText]];
+    } else if ([[roundText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] > 0) {
+        [_notes addObject:roundText];
+    }
+
+    _toolRoundCount++;
+    BOOL lastToolRound = _toolRoundCount >= SKAskMaximumToolRounds;
+    [_dispatcher setLastToolRound:lastToolRound];
+    NSArray<NSDictionary *> *toolUses = [_accumulator completedToolUseBlocks];
+    NSMutableArray *results = [NSMutableArray arrayWithCapacity:[toolUses count]];
+    NSMutableArray *imageIndexes = [NSMutableArray arrayWithArray:_imagePageIndexes ?: @[]], *imageLabels = [NSMutableArray arrayWithArray:_imagePageLabels ?: @[]];
+    NSString *activity = nil;
+    for (NSDictionary *toolUse in toolUses) {
+        SKAskToolOutcome *outcome = [_dispatcher outcomeForToolUseBlock:toolUse];
+        NSDictionary *result = [outcome toolResult];
+        if ([outcome viewPageIndex] != NSNotFound) {
+            NSUInteger page = [outcome viewPageIndex];
+            NSData *data = _document && [_document pageCount] == [_index pageCount] ? [SKAskPageRenderer JPEGDataForPageAtIndex:page ofDocument:_document] : nil;
+            result = [_dispatcher toolResultForViewPageOutcome:outcome JPEGData:data];
+            if ([data length] > 0) {
+                [imageIndexes addObject:[NSNumber numberWithUnsignedInteger:page]];
+                [imageLabels addObject:[_index labelForPageIndex:page] ?: @""];
+            }
+        } else {
+            [_searchResultSources addObjectsFromArray:[outcome searchResultSources]];
+        }
+        if (SKAskSessionLogEnabled()) {
+            NSData *resultData = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
+            SKAskSessionLog(@"tool round %lu: %@; result %lu bytes%@%@", (unsigned long)_toolRoundCount, [outcome logSummary] ?: @"", (unsigned long)[resultData length], [[result objectForKey:@"is_error"] boolValue] ? @", is_error" : @"", lastToolRound ? @", last round" : @"");
+        }
+        if ([outcome activityDescription])
+            activity = [outcome activityDescription];
+        [results addObject:result];
+    }
+    _imagePageIndexes = [imageIndexes copy];
+    _imagePageLabels = [imageLabels copy];
+
+    BOOL forced = lastToolRound || [_dispatcher isBudgetExhausted];
+    NSDictionary *nextBody = [SKAskRequestBuilder requestBodyByAppendingRoundToBody:_roundBody assistantContent:[_accumulator replayContent] toolResults:results lastRound:forced];
+    NSError *error = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:nextBody options:0 error:&error];
+    if (data == nil) {
+        [self failWithError:[SKAskErrors errorWithCode:SKAskErrorAPI
+                                           description:NSLocalizedString(@"The question could not be sent.", @"Find and Ask error description")
+                                            suggestion:nil
+                                       underlyingError:error]
+                 generation:generation];
+        return;
+    }
+    SKAskSessionLog(@"round %lu done: %lu calls, %lu notes taken back, %lu characters kept, ~%lu tokens read so far%@", (unsigned long)_toolRoundCount, (unsigned long)[toolUses count], (unsigned long)[_notes count], (unsigned long)[_keptText length], (unsigned long)[_dispatcher fetchedTokens], forced ? @"; next round must answer" : @"");
+    _roundBody = nextBody;
+    _requestBody = data;
+    _forcedRound = forced;
+    _retryCount = 0;
+    _deliveredUpdate = NO;
+    _roundHadToolUse = NO;
+    _roundWorkPageBase = [_answerWorkPages count];
+    [_client cancel];
+    _client = nil;
+    _accumulator = nil;
+    [self setActivityDescription:activity ?: NSLocalizedString(@"Reading the document\u2026", @"Find and Ask status while Claude decides what to read")];
+    if (generation != _generation)
+        return;
+    [self startAttemptForGeneration:generation];
+}
+
 #pragma mark Work pages
 
 - (void)postWorkPagesDidChange:(SKAskWorkPage *)page {
@@ -725,12 +1035,12 @@ static NSString *SKAskErrorSummary(NSError *error) {
 // the session, so the generation is checked after each.
 - (void)updateWorkPagesForGeneration:(NSUInteger)generation {
     NSArray<SKAskPageSection *> *sections = [_accumulator pageSections];
-    while ([_answerWorkPages count] < [sections count]) {
-        SKAskPageSection *section = [sections objectAtIndex:[_answerWorkPages count]];
+    while ([_answerWorkPages count] - MIN(_roundWorkPageBase, [_answerWorkPages count]) < [sections count] && [_answerWorkPages count] < SKAskMaximumWorkPagesPerAnswer + _roundWorkPageBase) {
+        SKAskPageSection *section = [sections objectAtIndex:[_answerWorkPages count] - _roundWorkPageBase];
         SKAskWorkPage *page = [[SKAskWorkPage alloc] initWithNumber:++_workPageCount title:[section title] ?: @"" content:[section content] question:_currentQuestion ?: @""];
         [_answerWorkPages addObject:page];
         [_workPages addObject:page];
-        [_accumulator setWorkPages:_answerWorkPages];
+        [_accumulator setWorkPages:[self roundWorkPages]];
         SKAskSessionLog(@"work page %lu made: title %lu characters, content %lu characters", (unsigned long)[page number], (unsigned long)[[page title] length], (unsigned long)[[page content] length]);
         [self typesetWorkPage:page];
         [self postWorkPagesDidChange:page];

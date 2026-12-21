@@ -118,6 +118,8 @@ if [ -z "$VERDICT" ]; then
     # -SKAskPageImagesMode 0 runs with page images in Automatic whatever is
     # stored; scenarios that need Always or Never change this launch argument
     # in memory, so the self-test never writes the mode to the preferences.
+    # -SKAskWorkPagesMode 0 and -SKAskReadingMode 0 (More When Needed: the
+    # map and the tools) do the same for Claude's pages and for reading.
     OS_ACTIVITY_DT_MODE=YES "$BIN" "$OUT/selftest.pdf" \
         -SKAskSelfTest YES \
         -SKAskTestEndpoint "http://127.0.0.1:$PORT/v1/messages" \
@@ -126,6 +128,7 @@ if [ -z "$VERDICT" ]; then
         -SKAskSelfTestTimeout "$APP_TIMEOUT" \
         -SKAskPageImagesMode 0 \
         -SKAskWorkPagesMode 0 \
+        -SKAskReadingMode 0 \
         ${ONLY_ARGS[@]+"${ONLY_ARGS[@]}"} \
         -SUEnableAutomaticChecks NO -SUHasLaunchedBefore YES -SUAutomaticallyUpdate NO -SUSendProfileInfo NO \
         -SKLastVersionLaunched 99999 -SKReopenLastOpenFiles 0 \
@@ -242,6 +245,11 @@ grep -aE ' probe ' "$SELFTEST_LINES" || true
 section "Page images (what the replay server received, and the self-test's checks)"
 grep -aE ' IMAGES #| REQ-EXPECT (PASS|FAIL) #[0-9]+ page images' "$REPLAY_LOG" || echo "(no IMAGES lines)"
 grep -aE '^SKASK-SELFTEST t=[0-9.]+ (PIX|MODE) ' "$SELFTEST_LINES" || echo "(no PIX/MODE lines)"
+
+section "Tool rounds (round 6: what the replay server validated, and the self-test's checks)"
+grep -aE ' TOOL-CALLS #| TOOL-ANSWER #' "$REPLAY_LOG" || echo "(no tool rounds were scripted)"
+grep -aE ' TOOLS #[0-9]+ round=[1-9]' "$REPLAY_LOG" | head -60 || true
+grep -aE '^SKASK-SELFTEST t=[0-9.]+ (TOOLS|STATUS|READ|NOTE) ' "$SELFTEST_LINES" || echo "(no tool lines from the self-test)"
 
 section "Claude's pages (replay server and self-test)"
 grep -aE ' PAGES #| PAGES-SENT #| BEACON | REQ-EXPECT (PASS|FAIL) #[0-9]+ (page instructions|an earlier)' "$REPLAY_LOG" || echo "(no page lines from the replay server)"

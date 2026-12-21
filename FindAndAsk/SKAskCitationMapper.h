@@ -47,6 +47,19 @@ NS_ASSUME_NONNULL_BEGIN
                                     documentChunks:(NSArray<SKAskChunk *> *)documentChunks
                                        answerRange:(NSRange)answerRange;
 
+/// The same, also for `search_result_location` citations of text a tool
+/// returned: `searchResultSources[i]` holds the passages of search_result i
+/// of the request (one SKAskChunk per text block of its content, text exactly
+/// the block's, pageRange locating it), or NSNull for a result that must not
+/// be cited (the note). The cited blocks [start_block_index,
+/// end_block_index) give the page range directly; blocks on different
+/// pages cite the first block's page. Other citation types go to the method
+/// above.
++ (nullable SKAskCitation *)citationForAPICitation:(NSDictionary *)citation
+                                    documentChunks:(NSArray<SKAskChunk *> *)documentChunks
+                               searchResultSources:(nullable NSArray *)searchResultSources
+                                       answerRange:(NSRange)answerRange;
+
 @end
 
 NS_ASSUME_NONNULL_END

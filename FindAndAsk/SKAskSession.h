@@ -23,7 +23,10 @@ extern NSString * const SKAskSessionWorkPageKey;
 /// document index; Streaming from the first answer text on. Each change is
 /// reported once, through askSessionDidChangeState:, on the main thread, in
 /// this order. A question asked while another is in flight goes straight to
-/// Indexing or Retrieving (no Idle in between).
+/// Indexing or Retrieving (no Idle in between). When Claude reads more of the
+/// document (round 6), each tool round goes back to Waiting, so Waiting and
+/// Streaming can alternate before Idle; `activityDescription` says what is
+/// being read meanwhile.
 typedef NS_ENUM(NSInteger, SKAskSessionState) {
     SKAskSessionStateIdle,       // nothing in flight (background indexing may still run, see `indexing`)
     SKAskSessionStateIndexing,   // the question waits for the document index
@@ -60,8 +63,10 @@ typedef NS_ERROR_ENUM(SKAskErrorDomain, SKAskErrorCode) {
 /// while the state is Idle.
 - (void)askSession:(SKAskSession *)session didUpdateIndexingProgress:(double)fraction;
 /// Called as answer text and citations arrive. `answer` is the full snapshot
-/// so far; each snapshot's text is a prefix of the next one's and of the
-/// final answer's (see SKAskStreamAccumulator.h). The first call may have
+/// so far. Within one reply each snapshot's text is a prefix of the next
+/// one's (see SKAskStreamAccumulator.h), but when Claude reads more of the
+/// document a short note written before a tool call is taken back, so a
+/// snapshot's text can get shorter than the previous one's. The first call may have
 /// empty text (citations only) while the state is still Waiting.
 - (void)askSession:(SKAskSession *)session didUpdateAnswer:(SKAskAnswer *)answer;
 /// The question finished. State is already Idle, and `answer` is already the
@@ -132,6 +137,23 @@ typedef NS_ERROR_ENUM(SKAskErrorDomain, SKAskErrorCode) {
 /// YES while a <skim_page> section is open in the stream (the bar says
 /// "Making a page…"). -askSessionDidChangeState: is sent when it flips.
 @property (nonatomic, readonly, getter=isMakingWorkPage) BOOL makingWorkPage;
+
+/// What the session is fetching for Claude right now, short and localized
+/// ("Reading pp. 12–30…", "Searching for “entropy”…", "Looking at p. 7…");
+/// nil when it is not. -askSessionDidChangeState: is sent when it changes.
+/// It is nil once the question has ended: when -askSession:didFinishAnswer:
+/// or -askSession:didFailWithError: is sent the reading is over (the state is
+/// already Idle). To know what was read, use the answer's readPageIndexes;
+/// to know which request failed, the error's SKAskErrorToolRoundKey.
+@property (nonatomic, readonly, copy, nullable) NSString *activityDescription;
+/// Tool rounds done by the question in flight or just ended (0 when none).
+/// It goes up by one as soon as a tool round's calls have been run, before
+/// the follow-up request is sent (so while that request is pending it is the
+/// number of that request in SKAskErrorToolRoundKey's sense), and does not
+/// wait for the follow-up to succeed. It is reset only by the next -ask:,
+/// never before -askSession:didFinishAnswer: or -askSession:didFailWithError:
+/// is sent, so the delegate can read it there; -cancel leaves it as it is.
+@property (nonatomic, readonly) NSUInteger toolRoundCount;
 
 /// The zero-based index of the page the reader is looking at, or NSNotFound
 /// (the default) when unknown. A hint, read when -ask: is called: set it

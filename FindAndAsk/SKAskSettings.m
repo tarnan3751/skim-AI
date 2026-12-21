@@ -15,6 +15,7 @@ NSString * const SKAskContextTokenBudgetKey = @"SKAskContextTokenBudget";
 NSString * const SKAskTestEndpointKey = @"SKAskTestEndpoint";
 NSString * const SKAskPageImagesModeKey = @"SKAskPageImagesMode";
 NSString * const SKAskWorkPagesModeKey = @"SKAskWorkPagesMode";
+NSString * const SKAskReadingModeKey = @"SKAskReadingMode";
 NSString * const SKAskAnswerHeightFractionKey = @"SKAskAnswerHeightFraction";
 const double SKAskDefaultAnswerHeightFraction = 0.18;
 const double SKAskMinimumAnswerHeightFraction = 0.08;
@@ -255,6 +256,21 @@ static NSMutableDictionary *SKAskKeychainQuery(void) {
         [[NSUserDefaults standardUserDefaults] setObject:[NSNumber numberWithInteger:mode] forKey:SKAskPageImagesModeKey];
     else
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:SKAskPageImagesModeKey];
+}
+
+#pragma mark Reading
+
++ (SKAskReadingMode)readingMode {
+    id value = [[NSUserDefaults standardUserDefaults] objectForKey:SKAskReadingModeKey];
+    NSInteger mode = [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : SKAskReadingModeMoreWhenNeeded;
+    return mode == SKAskReadingModePassagesOnly ? SKAskReadingModePassagesOnly : SKAskReadingModeMoreWhenNeeded;
+}
+
++ (void)setReadingMode:(SKAskReadingMode)mode {
+    if (mode == SKAskReadingModePassagesOnly)
+        [[NSUserDefaults standardUserDefaults] setObject:[NSNumber numberWithInteger:mode] forKey:SKAskReadingModeKey];
+    else
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:SKAskReadingModeKey];
 }
 
 #pragma mark Work pages

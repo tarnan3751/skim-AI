@@ -151,6 +151,22 @@ static NSInteger const SKAskDetailedMaxTokens = 16000;
     @"page reference you write yourself, since the app cannot link it.";
 }
 
++ (NSString *)readingPromptParagraph {
+    return
+    @"Reading more of the document: the passages come from a search on the question's words and are often not "
+    @"enough for questions about a whole section or chapter, the table of contents, comparisons, or pages the "
+    @"reader names. The message starts with a document map (the pages, the outline with section ids, where the "
+    @"reader is). When the passages are not enough, use the tools: read_pages and read_section for text, "
+    @"search_document to find where something is discussed, view_page to look at a figure, a chart or a scanned "
+    @"page. Page numbers in the tools are positions in the file, as in the map, not printed page numbers.\n"
+    @"\n"
+    @"Do all your reading first and write the answer afterwards, in your last reply. Anything you write before a "
+    @"tool call is shown only as a short status note and then removed, so keep it to a few words or write "
+    @"nothing. Read only what the question needs: you have a few reading rounds and a limited amount of text per "
+    @"question, and when a tool result says the limit is reached, answer with what you have. Cite text from the "
+    @"tools as you cite the passages. If the reader names pages, their text may already be among the passages.";
+}
+
 + (NSUInteger)maximumHistoryWorkPages {
     return 3;
 }
@@ -411,6 +427,11 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
 }
 
 + (NSDictionary *)requestBodyForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel pageImages:(NSArray<SKAskPageImage *> *)pageImages workPagesMode:(SKAskWorkPagesMode)workPagesMode typesetterAvailable:(BOOL)typesetterAvailable {
+    return [self requestBodyForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:readerPageLabel pageImages:pageImages workPagesMode:workPagesMode typesetterAvailable:typesetterAvailable documentMapText:nil tools:nil];
+}
+
++ (NSDictionary *)requestBodyForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel pageImages:(NSArray<SKAskPageImage *> *)pageImages workPagesMode:(SKAskWorkPagesMode)workPagesMode typesetterAvailable:(BOOL)typesetterAvailable documentMapText:(NSString *)documentMapText tools:(NSArray<NSDictionary *> *)tools {
+    BOOL reading = [tools count] > 0;
     BOOL workPagesEnabled = typesetterAvailable && (workPagesMode == SKAskWorkPagesModeAutomatic || workPagesMode == SKAskWorkPagesModeWhenAsked);
     NSArray<SKAskPageImage *> *images = [self orderedPageImages:pageImages];
     NSMutableArray *messages = [NSMutableArray array];
@@ -435,8 +456,10 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
         [messages addObject:@{@"role": @"assistant", @"content": [turn objectAtIndex:1]}];
     }
 
-    // The question, with its passages first.
+    // The question, with its passages first (and the map before them).
     NSMutableArray *content = [NSMutableArray array];
+    if (reading && [documentMapText length] > 0)
+        [content addObject:@{@"type": @"text", @"text": documentMapText}];
     NSArray *documentChunks = [self documentChunksForChunks:chunks];
     for (SKAskChunk *chunk in documentChunks)
         [content addObject:[self documentBlockForChunk:chunk]];
@@ -475,7 +498,11 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
     NSString *system = [self systemPromptWithPageImages:[images count] > 0];
     if (workPagesEnabled)
         system = [NSString stringWithFormat:@"%@\n\n%@", system, [self workPagesPromptParagraphForMode:workPagesMode]];
+    if (reading)
+        system = [NSString stringWithFormat:@"%@\n\n%@", system, [self readingPromptParagraph]];
     [body setObject:system forKey:@"system"];
+    if (reading)
+        [body setObject:tools forKey:@"tools"];
     [body setObject:messages forKey:@"messages"];
     if ([self usesAdaptiveThinkingForModel:model])
         [body setObject:@{@"type": @"adaptive", @"display": @"omitted"} forKey:@"thinking"];
@@ -483,6 +510,21 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
     if (effort)
         [body setObject:@{@"effort": effort} forKey:@"output_config"];
     return body;
+}
+
++ (NSDictionary *)requestBodyByAppendingRoundToBody:(NSDictionary *)body assistantContent:(NSArray<NSDictionary *> *)assistantContent toolResults:(NSArray<NSDictionary *> *)toolResults lastRound:(BOOL)lastRound {
+    NSMutableDictionary *next = [body mutableCopy];
+    NSMutableArray *messages = [[body objectForKey:@"messages"] mutableCopy] ?: [NSMutableArray array];
+    [messages addObject:@{@"role": @"assistant", @"content": [assistantContent copy] ?: @[]}];
+    [messages addObject:@{@"role": @"user", @"content": [toolResults copy] ?: @[]}];
+    [next setObject:messages forKey:@"messages"];
+    // automatic prompt caching from the second round on: the conversation is
+    // re-sent each round; markers are not compared by the prefix check
+    [next setObject:@{@"type": @"ephemeral"} forKey:@"cache_control"];
+    // tools stay exactly as they were; the last round may not call them
+    if (lastRound)
+        [next setObject:@{@"type": @"none"} forKey:@"tool_choice"];
+    return next;
 }
 
 + (NSData *)requestDataForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model error:(NSError **)error {

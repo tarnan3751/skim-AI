@@ -186,4 +186,44 @@ static BOOL SKAskIsHighSurrogate(unichar c) {
                                             citedText:shownText];
 }
 
++ (SKAskCitation *)citationForAPICitation:(NSDictionary *)citation documentChunks:(NSArray<SKAskChunk *> *)documentChunks searchResultSources:(NSArray *)searchResultSources answerRange:(NSRange)answerRange {
+    if ([citation isKindOfClass:[NSDictionary class]] == NO)
+        return nil;
+    if ([[citation objectForKey:@"type"] isEqual:@"search_result_location"] == NO)
+        return [self citationForAPICitation:citation documentChunks:documentChunks answerRange:answerRange];
+    id indexValue = [citation objectForKey:@"search_result_index"];
+    id startValue = [citation objectForKey:@"start_block_index"];
+    id endValue = [citation objectForKey:@"end_block_index"];
+    if ([indexValue isKindOfClass:[NSNumber class]] == NO || [indexValue integerValue] < 0 || (NSUInteger)[indexValue integerValue] >= [searchResultSources count])
+        return nil;
+    id source = [searchResultSources objectAtIndex:(NSUInteger)[indexValue integerValue]];
+    if ([source isKindOfClass:[NSArray class]] == NO || [(NSArray *)source count] == 0)
+        return nil; // the note, or nothing citable
+    NSArray<SKAskChunk *> *passages = source;
+    NSInteger start = [startValue isKindOfClass:[NSNumber class]] ? [startValue integerValue] : 0;
+    NSInteger end = [endValue isKindOfClass:[NSNumber class]] ? [endValue integerValue] : start + 1;
+    if (start < 0 || (NSUInteger)start >= [passages count])
+        return nil;
+    if (end <= start)
+        end = start + 1;
+    if ((NSUInteger)end > [passages count])
+        end = (NSInteger)[passages count];
+    SKAskChunk *first = [passages objectAtIndex:(NSUInteger)start];
+    NSRange pageRange = [first pageRange];
+    NSInteger i;
+    for (i = start + 1; i < end; i++) {
+        SKAskChunk *passage = [passages objectAtIndex:(NSUInteger)i];
+        if ([passage pageIndex] != [first pageIndex] || NSMaxRange([passage pageRange]) < pageRange.location)
+            break;
+        pageRange = NSUnionRange(pageRange, [passage pageRange]);
+    }
+    id citedValue = [citation objectForKey:@"cited_text"];
+    NSString *citedText = [citedValue isKindOfClass:[NSString class]] && [(NSString *)citedValue length] > 0 ? citedValue : [first text];
+    return [[SKAskCitation alloc] initWithAnswerRange:answerRange
+                                            pageIndex:[first pageIndex]
+                                            pageRange:pageRange
+                                            pageLabel:[first pageLabel]
+                                            citedText:citedText];
+}
+
 @end

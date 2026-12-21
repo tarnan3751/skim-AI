@@ -58,7 +58,7 @@
 
 @implementation SKAskAnswer
 
-@synthesize question = _question, text = _text, citations = _citations, complete = _complete, imagePageIndexes = _imagePageIndexes, imagePageLabels = _imagePageLabels, workPages = _workPages, rawText = _rawText;
+@synthesize question = _question, text = _text, citations = _citations, complete = _complete, imagePageIndexes = _imagePageIndexes, imagePageLabels = _imagePageLabels, workPages = _workPages, rawText = _rawText, readPageIndexes = _readPageIndexes, readPageLabels = _readPageLabels;
 
 - (instancetype)initWithQuestion:(NSString *)question
                             text:(NSString *)text
@@ -94,6 +94,34 @@
                  imagePageLabels:(NSArray<NSString *> *)imagePageLabels
                        workPages:(NSArray<SKAskWorkPage *> *)workPages
                          rawText:(NSString *)rawText {
+    return [self initWithQuestion:question text:text citations:citations complete:complete imagePageIndexes:imagePageIndexes imagePageLabels:imagePageLabels workPages:workPages rawText:rawText readPageIndexes:nil readPageLabels:nil];
+}
+
+// Indexes with labels aligned to them: a missing label is the page number.
+static void SKAskAlignedPages(NSArray *pageIndexes, NSArray *pageLabels, NSArray **outIndexes, NSArray **outLabels) {
+    NSMutableArray *indexes = [NSMutableArray array], *labels = [NSMutableArray array];
+    for (NSNumber *pageIndex in pageIndexes ?: @[]) {
+        NSUInteger i = [indexes count];
+        id label = i < [pageLabels count] ? [pageLabels objectAtIndex:i] : nil;
+        if ([label isKindOfClass:[NSString class]] == NO || [(NSString *)label length] == 0)
+            label = [NSString stringWithFormat:@"%lu", (unsigned long)([pageIndex unsignedIntegerValue] + 1)];
+        [indexes addObject:pageIndex];
+        [labels addObject:label];
+    }
+    *outIndexes = [indexes copy];
+    *outLabels = [labels copy];
+}
+
+- (instancetype)initWithQuestion:(NSString *)question
+                            text:(NSString *)text
+                       citations:(NSArray<SKAskCitation *> *)citations
+                        complete:(BOOL)complete
+                imagePageIndexes:(NSArray<NSNumber *> *)imagePageIndexes
+                 imagePageLabels:(NSArray<NSString *> *)imagePageLabels
+                       workPages:(NSArray<SKAskWorkPage *> *)workPages
+                         rawText:(NSString *)rawText
+                 readPageIndexes:(NSArray<NSNumber *> *)readPageIndexes
+                  readPageLabels:(NSArray<NSString *> *)readPageLabels {
     self = [super init];
     if (self) {
         _question = [(question ?: @"") copy];
@@ -122,6 +150,10 @@
         _imagePageLabels = [labels copy];
         _workPages = [(workPages ?: @[]) copy];
         _rawText = [(rawText ?: _text) copy];
+        NSArray *readIndexes = nil, *readLabels = nil;
+        SKAskAlignedPages(readPageIndexes, readPageLabels, &readIndexes, &readLabels);
+        _readPageIndexes = readIndexes;
+        _readPageLabels = readLabels;
     }
     return self;
 }

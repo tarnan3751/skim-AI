@@ -46,6 +46,10 @@
 #define MAX_TOOLTIP_LENGTH  300
 #define PAGE_IMAGES_MODE_TAG_BASE 100
 #define WORK_PAGES_MODE_TAG_BASE  200
+#define READING_MODE_TAG_BASE     300
+// The status label never gets wider than this (or than Find's "Not found"),
+// so a long "Reading pp. 12–30…" truncates instead of squeezing the field.
+#define MAX_STATUS_WIDTH    160.0
 
 #define BODY_FONT_SIZE      13.0
 #define LINE_SPACING        2.0
@@ -172,6 +176,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 - (IBAction)askOrStop:(id)sender;
 - (IBAction)selectModel:(id)sender;
 - (IBAction)selectPageImagesMode:(id)sender;
+- (IBAction)selectReadingMode:(id)sender;
 - (IBAction)selectWorkPagesMode:(id)sender;
 - (IBAction)showAPIKeySheet:(id)sender;
 - (IBAction)newConversation:(id)sender;
@@ -380,6 +385,18 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     }
     [menu addItem:[NSMenuItem separatorItem]];
     // no action, so it is a disabled section title, like "Model"
+    [menu addItemWithTitle:NSLocalizedString(@"Reading", @"Menu item title") action:NULL target:nil];
+    NSArray<NSArray *> *readingModes = @[
+        @[@(SKAskReadingModeMoreWhenNeeded), NSLocalizedString(@"More When Needed", @"Menu item title"), NSLocalizedString(@"Claude can read more of the document, such as whole pages, sections, or search results, when the passages sent with the question are not enough (uses more tokens)", @"Tool tip message")],
+        @[@(SKAskReadingModePassagesOnly), NSLocalizedString(@"Passages Only", @"Menu item title"), NSLocalizedString(@"Send only the passages that best match the question", @"Tool tip message")]];
+    for (NSArray *modeInfo in readingModes) {
+        NSNumber *mode = [modeInfo objectAtIndex:0];
+        NSMenuItem *item = [menu addItemWithTitle:[modeInfo objectAtIndex:1] action:@selector(selectReadingMode:) target:self tag:READING_MODE_TAG_BASE + [mode integerValue]];
+        [item setRepresentedObject:mode];
+        [item setIndentationLevel:1];
+        [item setToolTip:[modeInfo objectAtIndex:2]];
+    }
+    [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:NSLocalizedString(@"Page Images", @"Menu item title") action:NULL target:nil];
     NSArray<NSArray *> *pageImagesModes = @[
         @[@(SKAskPageImagesModeAutomatic), NSLocalizedString(@"Automatic", @"Menu item title"), NSLocalizedString(@"Send images of pages when a question is about a figure, table, or equation, about this page, or when a page has very little text", @"Tool tip message")],
@@ -489,6 +506,15 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
     // where Find says "Not found": the short status, shown and hidden the same way
     idleStatusText = [statusLabel stringValue];
+    if (statusLabel) {
+        // A status can be longer than "Not found": it truncates (the tool tip
+        // has it whole) at a width that is never below the idle text's, so
+        // the idle strip measures exactly like Find's.
+        [[statusLabel cell] setScrollable:NO];
+        [[statusLabel cell] setLineBreakMode:NSLineBreakByTruncatingTail];
+        CGFloat maxWidth = MAX(MAX_STATUS_WIDTH, ceil([statusLabel intrinsicContentSize].width));
+        [[[statusLabel widthAnchor] constraintLessThanOrEqualToConstant:maxWidth] setActive:YES];
+    }
     [statusLabel setIdentifier:SKAskStatusLabelIdentifier];
     [statusLabel setHidden:YES];
 
@@ -780,6 +806,12 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     return [model isKindOfClass:[NSString class]] ? model : nil;
 }
 
+- (IBAction)selectReadingMode:(id)sender {
+    id mode = [sender respondsToSelector:@selector(representedObject)] ? [sender representedObject] : nil;
+    if ([mode isKindOfClass:[NSNumber class]])
+        [SKAskSettings setReadingMode:(SKAskReadingMode)[mode integerValue]];
+}
+
 - (IBAction)selectPageImagesMode:(id)sender {
     id mode = [sender respondsToSelector:@selector(representedObject)] ? [sender representedObject] : nil;
     if ([mode isKindOfClass:[NSNumber class]])
@@ -852,7 +884,12 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
 - (BOOL)validateMenuItem:(NSMenuItem *)menuItem {
     SEL action = [menuItem action];
-    if (action == @selector(selectPageImagesMode:)) {
+    if (action == @selector(selectReadingMode:)) {
+        id mode = [menuItem representedObject];
+        BOOL isCurrent = [mode isKindOfClass:[NSNumber class]] && [mode integerValue] == (NSInteger)[SKAskSettings readingMode];
+        [menuItem setState:isCurrent ? NSControlStateValueOn : NSControlStateValueOff];
+        return YES;
+    } else if (action == @selector(selectPageImagesMode:)) {
         id mode = [menuItem representedObject];
         BOOL isCurrent = [mode isKindOfClass:[NSNumber class]] && [mode integerValue] == (NSInteger)[SKAskSettings pageImagesMode];
         [menuItem setState:isCurrent ? NSControlStateValueOn : NSControlStateValueOff];
@@ -1084,6 +1121,10 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 // The status label in the strip: a word or two, like Find's "Not found". The
 // answer panel says more.
 - (NSString *)shortStatusString {
+    // what Claude asked to read, while the app fetches it
+    NSString *activity = awaitingAnswer ? [session activityDescription] : nil;
+    if ([activity length] > 0)
+        return activity;
     if (awaitingAnswer && [session isMakingWorkPage])
         return NSLocalizedString(@"Making a page…", @"Short status message");
     switch ([session state]) {
@@ -1385,6 +1426,46 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     return sources;
 }
 
+// "Claude also read: pp. 12–30, p. 41": the pages Claude fetched with its
+// tools, consecutive pages as one range, each range a link to its first page
+// (a citation without a passage reveals just its page).
+- (NSAttributedString *)readPagesLineForAnswer:(SKAskAnswer *)answer attributes:(NSDictionary *)attributes forCopying:(BOOL)forCopying {
+    NSArray<NSNumber *> *pageIndexes = [answer readPageIndexes];
+    NSArray<NSString *> *pageLabels = [answer readPageLabels];
+    NSUInteger count = [pageIndexes count];
+    if (count == 0)
+        return nil;
+    NSString *(^labelAt)(NSUInteger) = ^NSString *(NSUInteger i){
+        NSString *label = i < [pageLabels count] ? [pageLabels objectAtIndex:i] : nil;
+        if ([label length] == 0)
+            label = [NSString stringWithFormat:@"%lu", (unsigned long)([[pageIndexes objectAtIndex:i] unsignedIntegerValue] + 1)];
+        return label;
+    };
+    NSMutableAttributedString *line = [[NSMutableAttributedString alloc] initWithString:NSLocalizedString(@"Claude also read:", @"Label before the list of pages Claude read with its tools") attributes:attributes];
+    NSUInteger start = 0;
+    while (start < count) {
+        // the run of consecutive page indexes from start
+        NSUInteger end = start;
+        while (end + 1 < count && [[pageIndexes objectAtIndex:end + 1] unsignedIntegerValue] == [[pageIndexes objectAtIndex:end] unsignedIntegerValue] + 1)
+            end++;
+        NSString *reference = nil;
+        if (end == start)
+            reference = [NSString stringWithFormat:NSLocalizedString(@"p. %@", @"Citation page reference, e.g. p. 12"), labelAt(start)];
+        else
+            reference = [NSString stringWithFormat:NSLocalizedString(@"pp. %@–%@", @"Page range, e.g. pp. 12–30"), labelAt(start), labelAt(end)];
+        reference = [reference stringByReplacingOccurrencesOfString:@" " withString:@"\u00A0"];
+        [line appendAttributedString:[[NSAttributedString alloc] initWithString:start == 0 ? @" " : @", " attributes:attributes]];
+        NSMutableDictionary *linkAttributes = [attributes mutableCopy];
+        if (forCopying == NO) {
+            SKAskCitation *page = [[SKAskCitation alloc] initWithAnswerRange:NSMakeRange(0, 0) pageIndex:[[pageIndexes objectAtIndex:start] unsignedIntegerValue] pageRange:NSMakeRange(0, 0) pageLabel:labelAt(start) citedText:@""];
+            [linkAttributes setObject:[self linkForTarget:page] forKey:NSLinkAttributeName];
+        }
+        [line appendAttributedString:[[NSAttributedString alloc] initWithString:reference attributes:linkAttributes]];
+        start = end + 1;
+    }
+    return line;
+}
+
 // "Claude made: Title, Title", each a link that shows the page over the PDF.
 // A page still being typeset is not a link yet, but takes its link number
 // already, so the exchange's links keep their numbers when it is ready.
@@ -1434,6 +1515,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 }
 
 - (NSString *)statusString {
+    NSString *activity = awaitingAnswer ? [session activityDescription] : nil;
+    if ([activity length] > 0)
+        return activity;
     switch ([session state]) {
         case SKAskSessionStateIndexing:
             if (indexingProgress > 0.0)
@@ -1507,6 +1591,10 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if ([answer isComplete] && [[answer citations] count] > 0)
         appendParagraph([self sourcesForCitations:[answer citations] attributes:secondaryAttributes forCopying:NO]);
 
+    NSAttributedString *readPagesLine = [self readPagesLineForAnswer:answer attributes:secondaryAttributes forCopying:NO];
+    if (readPagesLine)
+        appendParagraph(readPagesLine);
+
     NSAttributedString *workPagesLine = [self workPagesLineForAnswer:answer attributes:secondaryAttributes forCopying:NO];
     if (workPagesLine)
         appendParagraph(workPagesLine);
@@ -1553,6 +1641,11 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if ([answer isComplete] && [[answer citations] count] > 0) {
         [result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:attributes]];
         [result appendAttributedString:[self sourcesForCitations:[answer citations] attributes:attributes forCopying:YES]];
+    }
+    NSAttributedString *readPagesLine = [self readPagesLineForAnswer:answer attributes:attributes forCopying:YES];
+    if (readPagesLine) {
+        [result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:attributes]];
+        [result appendAttributedString:readPagesLine];
     }
     NSAttributedString *workPagesLine = [self workPagesLineForAnswer:answer attributes:attributes forCopying:YES];
     if (workPagesLine) {
@@ -1629,9 +1722,20 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     NSRange replaceRange = NSMakeRange(frozenLength + prefixLength, oldLength - prefixLength);
     NSAttributedString *replacement = [attrString attributedSubstringFromRange:NSMakeRange(prefixLength, [attrString length] - prefixLength)];
     if (replaceRange.length > 0 || [replacement length] > 0) {
+        // The text can also get shorter: a progress note Claude wrote before
+        // reading more is taken back out of the answer. Only the replaced
+        // tail changes either way; a selection that ran into it is cut back
+        // to the text that is left.
+        NSTextView *textView = [answerArea textView];
+        NSRange selection = [textView selectedRange];
         [textStorage beginEditing];
         [textStorage replaceCharactersInRange:replaceRange withAttributedString:replacement];
         [textStorage endEditing];
+        NSUInteger newLength = [textStorage length];
+        if (NSMaxRange(selection) > newLength || NSMaxRange([textView selectedRange]) > newLength) {
+            NSUInteger location = MIN(selection.location, newLength);
+            [textView setSelectedRange:NSMakeRange(location, MIN(NSMaxRange(selection), newLength) - location)];
+        }
     }
     renderedExchange = [attrString copy];
 

@@ -175,6 +175,36 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
                         typesetterAvailable:(BOOL)typesetterAvailable
                                       error:(NSError **)error;
 
+/// Round 6, reading more of the document (Tests/tool-loop-shapes.md). With
+/// `tools` (More When Needed): the request carries them, the system prompt
+/// gains +readingPromptParagraph, and `documentMapText` is the first block of
+/// the question's message. nil or empty `tools`: exactly the method above
+/// (Passages Only, the round-5 request). Build this once per question; later
+/// rounds append with +requestBodyByAppendingRoundToBody:… so that system,
+/// tools and every earlier message stay byte for byte the same.
++ (NSDictionary<NSString *, id> *)requestBodyForQuestion:(NSString *)question
+                                                  chunks:(NSArray<SKAskChunk *> *)chunks
+                                         previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers
+                                                   model:(NSString *)model
+                                         readerPageLabel:(nullable NSString *)readerPageLabel
+                                              pageImages:(nullable NSArray<SKAskPageImage *> *)pageImages
+                                           workPagesMode:(SKAskWorkPagesMode)workPagesMode
+                                     typesetterAvailable:(BOOL)typesetterAvailable
+                                         documentMapText:(nullable NSString *)documentMapText
+                                                   tools:(nullable NSArray<NSDictionary *> *)tools;
+
+/// The paragraph about the map and the tools.
++ (NSString *)readingPromptParagraph;
+
+/// The next round of a tool loop: `body` (the previous round's request, not
+/// modified) with the assistant turn exactly as received and a user turn of
+/// tool_result blocks appended, a top-level automatic `cache_control`, and,
+/// for the last round, `tool_choice` none (tools stay as they were).
++ (NSDictionary<NSString *, id> *)requestBodyByAppendingRoundToBody:(NSDictionary<NSString *, id> *)body
+                                                   assistantContent:(NSArray<NSDictionary *> *)assistantContent
+                                                        toolResults:(NSArray<NSDictionary *> *)toolResults
+                                                          lastRound:(BOOL)lastRound;
+
 /// The same, serialized as UTF-8 JSON.
 + (nullable NSData *)requestDataForQuestion:(NSString *)question
                                      chunks:(NSArray<SKAskChunk *> *)chunks

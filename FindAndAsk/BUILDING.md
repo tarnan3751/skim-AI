@@ -76,6 +76,29 @@ whether Skim may use the "Skim Find and Ask" Keychain item. Click "Always
 Allow" (you may need your login password). This is expected and does not
 happen with a developer-signed build.
 
+## Checking against the real API
+
+Nothing in CI calls the real API. To check that it accepts what the app
+sends, above all the tool loop, run the built app from Terminal (it uses
+the key stored in the Keychain and costs a few cents; macOS asks once
+whether Skim may use the key):
+
+```sh
+"/Applications/Skim (Find and Ask).app/Contents/MacOS/Skim" -SKAskLiveCheck YES 2>&1 | grep SKASK-LIVECHECK
+```
+
+It builds a seven-page PDF in memory, asks six questions through
+`SKAskSession` (plain, whole pages, a section, a drawing-only page, a
+follow-up, Passages Only) and prints one `SKASK-LIVECHECK` line per step
+and a `VERDICT` line. A warning means Claude did not do what the question
+invited (for example it answered without fetching); a failure means the
+API or the app rejected something, and the line carries the API's own
+message and which request of the question it was. The key and the
+document's text are never printed. `-SKAskLiveCheckPDF <path>` asks generic
+questions about a file of yours instead; `-SKAskModel <id>` picks the
+model; `-SKAskDebugLog YES` adds the session's log lines (drop the grep to
+see them).
+
 ## Pure Foundation tests
 
 The parts of Find and Ask that need only Foundation (chunking, BM25, SSE

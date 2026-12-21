@@ -10,6 +10,13 @@
 #import "SKAskDocumentIndex.h"
 #import <Quartz/Quartz.h>
 #import "PDFPage_SKExtensions.h"
+#import "PDFOutline_SKExtensions.h"
+#import "SKAskDocumentIndex_Private.h"
+#import "SKAskDocumentMap.h"
+
+// The outline is read whole into the map; a pathological one is cut here.
+static const NSUInteger SKAskMaximumOutlineNodes = 3000;
+static const NSUInteger SKAskMaximumOutlineDepth = 12;
 
 // Share of the overall progress for reading page text on the main thread;
 // the rest is building the index (mostly embeddings) in the background.
@@ -126,7 +133,38 @@ static const int64_t SKAskIndexingProgressUnits = 1000;
         [self buildIndex];
 }
 
+// The document's outline as plain dictionaries (title, zero-based page,
+// children) for SKAskDocumentMap: read on the main thread, like the page
+// text, using Skim's PDFOutline additions (-page follows a GoTo action too,
+// -cleanedLabel is the title without line breaks).
+- (NSArray *)outlineNodesOfChildren:(PDFOutline *)parent depth:(NSUInteger)depth count:(NSUInteger *)count {
+    NSMutableArray *nodes = [NSMutableArray array];
+    NSUInteger i, n = [parent numberOfChildren];
+    for (i = 0; i < n && *count < SKAskMaximumOutlineNodes; i++) {
+        PDFOutline *child = [parent childAtIndex:i];
+        if (child == nil)
+            continue;
+        (*count)++;
+        NSMutableDictionary *node = [NSMutableDictionary dictionary];
+        NSString *title = [child cleanedLabel] ?: [child label];
+        [node setObject:title ?: @"" forKey:@"title"];
+        PDFPage *page = [child page];
+        if (page && [page document] == _document) {
+            NSUInteger pageIndex = [_document indexForPage:page];
+            if (pageIndex != NSNotFound)
+                [node setObject:[NSNumber numberWithUnsignedInteger:pageIndex] forKey:@"page"];
+        }
+        if (depth < SKAskMaximumOutlineDepth && [child numberOfChildren] > 0)
+            [node setObject:[self outlineNodesOfChildren:child depth:depth + 1 count:count] forKey:@"children"];
+        [nodes addObject:node];
+    }
+    return nodes;
+}
+
 - (void)buildIndex {
+    NSUInteger outlineCount = 0;
+    PDFOutline *outlineRoot = [_document outlineRoot];
+    NSArray *outline = outlineRoot ? [self outlineNodesOfChildren:outlineRoot depth:1 count:&outlineCount] : nil;
     NSArray *pageStrings = [_pageStrings copy];
     NSArray *pageLabels = [_pageLabels copy];
     NSProgress *progress = _progress;
@@ -151,8 +189,10 @@ static const int64_t SKAskIndexingProgressUnits = 1000;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (index == nil || [progress isCancelled])
                 [self finishWithIndex:nil error:[self cancellationError]];
-            else
+            else {
+                [index setDocumentMap:[[SKAskDocumentMap alloc] initWithPageCount:[pageStrings count] pageLabels:pageLabels outline:outline]];
                 [self finishWithIndex:index error:nil];
+            }
         });
     });
 }

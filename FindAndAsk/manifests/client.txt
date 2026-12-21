@@ -38,3 +38,9 @@ FindAndAsk/SKAskPageTypesetter.m                 source
 # the web bundle the typesetter renders with (KaTeX, marked, DOMPurify): copied whole into Resources/PageKit
 FindAndAsk/PageKit                               resource
 framework WebKit
+# round 6: Claude can read more of the document (map, tools, the tool loop)
+FindAndAsk/SKAskDocumentMap.h                    header
+FindAndAsk/SKAskDocumentMap.m                    source pure
+FindAndAsk/SKAskDocumentTools.h                  header
+FindAndAsk/SKAskDocumentTools.m                  source pure
+FindAndAsk/Tests/SKAskToolLoopTests.m            test

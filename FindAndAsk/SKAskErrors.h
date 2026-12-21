@@ -31,6 +31,14 @@ extern NSString * const SKAskShouldRetryErrorKey;   // NSNumber (BOOL), from an 
 /// already started when the connection failed (absent when no response had
 /// arrived yet).
 extern NSString * const SKAskResponseStatusErrorKey;
+/// On every error the session sends to its delegate for a question:
+/// NSNumber, the request of the question that failed, counted in tool rounds
+/// done before it: 0 for the first request of a question, n for the request
+/// that follows the n-th tool round (always 0 with SKAskReadingMode Passages
+/// Only). Retries of a request keep its number. The API's own message is in
+/// localizedDescription (or NSLocalizedFailureReasonErrorKey) and its error
+/// type under SKAskAPIErrorTypeErrorKey, as for every API error.
+extern NSString * const SKAskErrorToolRoundKey;
 
 /// Turns everything that can go wrong between "we have retrieved chunks" and
 /// "the answer is complete" into SKAskErrorDomain errors with friendly,

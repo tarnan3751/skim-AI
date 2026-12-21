@@ -110,10 +110,70 @@ delegate (the bar) renders text, citation links, state, errors
 - A 429, 529, 5xx or dropped connection before any answer text is retried up
   to twice with backoff (`SKAskRetryPolicy`), honouring `retry-after`. Nothing
   is retried once text has arrived.
-- Each answer snapshot's text is a prefix of the next, so the bar can render
-  incrementally.
+- Each answer snapshot's text is normally a prefix of the next, so the bar
+  renders incrementally; it can get shorter once, when a progress note is
+  taken back (see Reading more of the document).
 - Errors map to `SKAskErrorCode` (`SKAskSession.h`) with a localized
   description and recovery suggestion (`SKAskErrors`).
+
+### Reading more of the document
+
+Retrieval answers "what does it say about X". It cannot answer "read this
+section", "compare chapters 1 and 2" or "what is in the table of contents",
+because Claude cannot ask for what it was not shown. In the default reading
+mode (`SKAskReadingMode`, More When Needed) Claude can.
+
+- **A map in every request**: page count, printed page labels where they
+  differ, the reader's page, and the PDF's outline as ids (`s1`, `s2.3`)
+  with titles and page ranges (`SKAskDocumentMap`, built by the indexer).
+- **Four client tools** the app runs itself (`SKAskDocumentTools`):
+  `read_pages`, `read_section` (only when there is an outline),
+  `search_document`, `view_page` (a page as an image). Not MCP: the API's
+  MCP connector only reaches servers on the public internet, and the PDF is
+  already in the app's memory.
+- **The loop** (`SKAskSession`): a response that ends with tool calls is
+  answered with their results and asked again, until Claude answers.
+  Limits: 6 tool rounds, about 15,000 tokens per call and 60,000 per
+  question, 6 page images per question. When a limit is reached the result
+  says so and the next request sends the same tools with
+  `tool_choice: none`.
+- **Nothing before the newest message changes within a question.** Sonnet
+  5.5, Opus 5.5 and Haiku 5.5 check, on every request that sends thinking
+  blocks back, that `system`, `tools` and all earlier messages are what they
+  were; a mismatch can be a 400. So the first request's body is built once,
+  later rounds only append, each assistant turn goes back exactly as
+  received (thinking with its signature, redacted thinking, text, tool
+  calls), a retry resends its round unchanged, and limits are stated in tool
+  results, never by changing the system prompt or dropping `tools`. Forced
+  tool choice is a 400 with adaptive thinking; only `auto` and `none` are
+  used. From the second round on a top-level `cache_control` asks the API to
+  cache what was already sent.
+- **Citations survive.** Tool text goes back as `search_result` blocks, one
+  per page, each passage a text block; citations into them come back as
+  `search_result_location` and `SKAskCitationMapper` maps the cited blocks
+  to a page and character range. The passages of the first request stay
+  `document` blocks. Notes from the app (pages cut, pages without text,
+  limits) travel in a last result titled "Note".
+- **Notes are not the answer.** Text before a tool call is a progress note:
+  up to 400 characters it is taken back out of the answer when the call
+  starts (the bar shows `activityDescription`, "Reading pp. 12–30…",
+  instead); longer text stays. If the final round has no text the notes
+  stand in. Across questions nothing fetched is carried over: earlier turns
+  are plain text as before.
+- **Pages named outright** in the question ("pages 40-55", "p. ii"; digits
+  and printed labels only) are added to the first request, which saves a
+  round.
+- The answer records what was fetched (`readPageIndexes`), shown as "Claude
+  also read: pp. 12–30". **Passages Only** sends no map and no tools: byte
+  for byte the earlier request.
+- `FindAndAsk/Tests/tool-loop-shapes.md` has the exact request and stream
+  shapes with the documentation rule behind each. The replay server's
+  validator was written from the documentation independently, and the two
+  readings were compared; where they differ the design is the stricter one.
+- No test here can call the live API. `SKAskLiveCheck` (launch with
+  `-SKAskLiveCheck YES`) asks six real questions through `SKAskSession`
+  with the stored key against a PDF it builds in memory and prints one line
+  per step; see BUILDING.md.
 
 ### Page images
 
@@ -361,6 +421,9 @@ test Makefile builds from the same lists.
   that is only a picture is found when the reader is on it, when it is the
   top match, or when its caption matches the question.
 - There is no way yet to ask about the selected text.
+- What Claude fetched for one question is not carried into the next; it
+  fetches again if it needs to.
+- `search_document` is coarse (keyword hits first, at most 12 passages).
 - Claude's pages are drawn and typeset, not computed: a plot is a sketch.
   They are not kept after the window closes.
 - A typeset page is one continuous PDF page (612 pt wide, as tall as its

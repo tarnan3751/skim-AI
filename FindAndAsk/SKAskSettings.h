@@ -31,6 +31,13 @@ typedef NS_ENUM(NSInteger, SKAskWorkPagesMode) {
 };
 extern NSString * const SKAskWorkPagesModeKey;          // @"SKAskWorkPagesMode"
 
+/// How much of the document Claude can get beyond the retrieved passages.
+typedef NS_ENUM(NSInteger, SKAskReadingMode) {
+    SKAskReadingModeMoreWhenNeeded = 0,   // map + tools
+    SKAskReadingModePassagesOnly          // the round-5 request
+};
+extern NSString * const SKAskReadingModeKey;   // @"SKAskReadingMode"
+
 /// The answer area's height cap, as a fraction of the content height.
 extern NSString * const SKAskAnswerHeightFractionKey;   // @"SKAskAnswerHeightFraction"
 extern const double SKAskDefaultAnswerHeightFraction;   // 0.18
@@ -63,6 +70,10 @@ extern NSNotificationName const SKAskAPIKeyDidChangeNotification;
 /// Automatic when unset or out of range.
 + (SKAskPageImagesMode)pageImagesMode;
 + (void)setPageImagesMode:(SKAskPageImagesMode)mode;
+
+/// More When Needed when unset or out of range.
++ (SKAskReadingMode)readingMode;
++ (void)setReadingMode:(SKAskReadingMode)mode;
 
 /// Automatic when unset or out of range.
 + (SKAskWorkPagesMode)workPagesMode;

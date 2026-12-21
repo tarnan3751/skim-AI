@@ -45,12 +45,21 @@ static id SKAskObjectOfClass(id object, Class aClass) {
     NSMutableDictionary<NSNumber *, SKAskStreamBlock *> *_blocksByIndex;
     NSMutableArray<SKAskStreamBlock *> *_textBlocks; // in text order
     NSString *_stopReason;
+    NSMutableDictionary<NSString *, NSNumber *> *_usage;
     NSString *_refusalExplanation;
     NSError *_streamError;
     BOOL _finished;
+
+    // The assistant turn as received, for replaying it in the next round of
+    // a tool loop: each content block's start object with its deltas applied.
+    NSMutableDictionary<NSNumber *, NSMutableDictionary *> *_replayBlocks;
+    NSMutableDictionary<NSNumber *, NSMutableString *> *_partialJSON;
+    NSMutableArray<NSDictionary *> *_completedToolUses;
+    BOOL _hasToolUse;
+    NSArray *_searchResultSources;
 }
 
-@synthesize finished = _finished, stopReason = _stopReason, streamError = _streamError, imagePageIndexes = _imagePageIndexes, imagePageLabels = _imagePageLabels, splitsWorkPages = _splitsWorkPages, workPages = _workPages;
+@synthesize finished = _finished, stopReason = _stopReason, streamError = _streamError, imagePageIndexes = _imagePageIndexes, imagePageLabels = _imagePageLabels, splitsWorkPages = _splitsWorkPages, workPages = _workPages, hasToolUse = _hasToolUse, searchResultSources = _searchResultSources;
 
 - (instancetype)initWithDocumentChunks:(NSArray<SKAskChunk *> *)documentChunks {
     self = [super init];
@@ -58,6 +67,9 @@ static id SKAskObjectOfClass(id object, Class aClass) {
         _documentChunks = [documentChunks copy] ?: @[];
         _mutableText = [[NSMutableString alloc] init];
         _blocksByIndex = [[NSMutableDictionary alloc] init];
+        _replayBlocks = [[NSMutableDictionary alloc] init];
+        _partialJSON = [[NSMutableDictionary alloc] init];
+        _completedToolUses = [[NSMutableArray alloc] init];
         _textBlocks = [[NSMutableArray alloc] init];
     }
     return self;
@@ -142,11 +154,98 @@ static id SKAskObjectOfClass(id object, Class aClass) {
 - (BOOL)addAPICitation:(id)citation toBlock:(SKAskStreamBlock *)block {
     if ([citation isKindOfClass:[NSDictionary class]] == NO)
         return NO;
-    SKAskCitation *mapped = [SKAskCitationMapper citationForAPICitation:citation documentChunks:_documentChunks answerRange:NSMakeRange(0, 0)];
+    SKAskCitation *mapped = [SKAskCitationMapper citationForAPICitation:citation documentChunks:_documentChunks searchResultSources:_searchResultSources answerRange:NSMakeRange(0, 0)];
     if (mapped == nil)
         return NO;
     [[block citations] addObject:mapped];
     return YES;
+}
+
+#pragma mark Replay
+
+// Builds each content block as the API's final message would hold it: the
+// content_block_start object, with text, citations, thinking and signature
+// deltas applied, and a tool_use's partial JSON parsed into its input at
+// content_block_stop. Block types and fields this code does not know are
+// kept as they started (redacted_thinking arrives whole).
+- (void)recordReplayEventOfType:(NSString *)type json:(NSDictionary *)json {
+    NSNumber *index = SKAskObjectOfClass([json objectForKey:@"index"], [NSNumber class]);
+    if (index == nil)
+        return;
+    if ([type isEqualToString:@"content_block_start"]) {
+        NSDictionary *contentBlock = SKAskObjectOfClass([json objectForKey:@"content_block"], [NSDictionary class]);
+        if (contentBlock == nil || [_replayBlocks objectForKey:index])
+            return;
+        [_replayBlocks setObject:[contentBlock mutableCopy] forKey:index];
+        if ([[contentBlock objectForKey:@"type"] isEqual:@"tool_use"]) {
+            _hasToolUse = YES;
+            [_partialJSON setObject:[NSMutableString string] forKey:index];
+        }
+    } else if ([type isEqualToString:@"content_block_delta"]) {
+        NSMutableDictionary *block = [_replayBlocks objectForKey:index];
+        NSDictionary *delta = SKAskObjectOfClass([json objectForKey:@"delta"], [NSDictionary class]);
+        NSString *deltaType = SKAskObjectOfClass([delta objectForKey:@"type"], [NSString class]);
+        if (block == nil || deltaType == nil)
+            return;
+        NSString *field = nil, *value = nil;
+        if ([deltaType isEqualToString:@"text_delta"]) {
+            field = @"text";
+            value = SKAskObjectOfClass([delta objectForKey:@"text"], [NSString class]);
+        } else if ([deltaType isEqualToString:@"thinking_delta"]) {
+            field = @"thinking";
+            value = SKAskObjectOfClass([delta objectForKey:@"thinking"], [NSString class]);
+        } else if ([deltaType isEqualToString:@"signature_delta"]) {
+            field = @"signature";
+            value = SKAskObjectOfClass([delta objectForKey:@"signature"], [NSString class]);
+        } else if ([deltaType isEqualToString:@"citations_delta"]) {
+            id citation = [delta objectForKey:@"citation"];
+            if (citation) {
+                NSArray *existing = SKAskObjectOfClass([block objectForKey:@"citations"], [NSArray class]);
+                [block setObject:[(existing ?: @[]) arrayByAddingObject:citation] forKey:@"citations"];
+            }
+        } else if ([deltaType isEqualToString:@"input_json_delta"]) {
+            NSString *partial = SKAskObjectOfClass([delta objectForKey:@"partial_json"], [NSString class]);
+            if (partial)
+                [[_partialJSON objectForKey:index] appendString:partial];
+        }
+        if (field && value) {
+            NSString *existing = SKAskObjectOfClass([block objectForKey:field], [NSString class]) ?: @"";
+            [block setObject:[existing stringByAppendingString:value] forKey:field];
+        }
+    } else if ([type isEqualToString:@"content_block_stop"]) {
+        NSMutableDictionary *block = [_replayBlocks objectForKey:index];
+        if ([[block objectForKey:@"type"] isEqual:@"tool_use"]) {
+            NSString *partial = [_partialJSON objectForKey:index];
+            if ([partial length] > 0) {
+                id input = [NSJSONSerialization JSONObjectWithData:[partial dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL];
+                if ([input isKindOfClass:[NSDictionary class]])
+                    [block setObject:input forKey:@"input"];
+            }
+            if ([[block objectForKey:@"input"] isKindOfClass:[NSDictionary class]] == NO)
+                [block setObject:@{} forKey:@"input"];
+            [_completedToolUses addObject:[block copy]];
+        }
+    }
+}
+
+- (NSArray<NSDictionary *> *)replayContent {
+    NSArray *indexes = [[_replayBlocks allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableArray *content = [NSMutableArray arrayWithCapacity:[indexes count]];
+    for (NSNumber *index in indexes)
+        [content addObject:[[_replayBlocks objectForKey:index] copy]];
+    return content;
+}
+
+- (NSArray<NSDictionary *> *)completedToolUseBlocks {
+    return [_completedToolUses copy];
+}
+
+- (NSDictionary<NSString *, NSNumber *> *)usage {
+    return [_usage copy] ?: @{};
+}
+
+- (BOOL)endedWithToolUse {
+    return _finished && [_stopReason isEqualToString:@"tool_use"] && [_completedToolUses count] > 0;
 }
 
 #pragma mark Events
@@ -187,6 +286,8 @@ static id SKAskObjectOfClass(id object, Class aClass) {
     }
     if (json == nil)
         return NO; // ping with no data, malformed or unknown event: ignore
+
+    [self recordReplayEventOfType:type json:json];
 
     if ([type isEqualToString:@"content_block_start"]) {
         NSNumber *index = SKAskObjectOfClass([json objectForKey:@"index"], [NSNumber class]);
@@ -239,6 +340,21 @@ static id SKAskObjectOfClass(id object, Class aClass) {
         if (index)
             [[_blocksByIndex objectForKey:index] setClosed:YES];
         return NO;
+    }
+
+    if ([type isEqualToString:@"message_start"] || [type isEqualToString:@"message_delta"]) {
+        // usage: message_start has the input numbers, message_delta the
+        // cumulative ones at the end; later values replace earlier ones
+        NSDictionary *message = SKAskObjectOfClass([json objectForKey:@"message"], [NSDictionary class]);
+        NSDictionary *usage = SKAskObjectOfClass([(message ?: json) objectForKey:@"usage"], [NSDictionary class]);
+        for (NSString *key in @[@"input_tokens", @"output_tokens", @"cache_read_input_tokens", @"cache_creation_input_tokens"]) {
+            NSNumber *value = SKAskObjectOfClass([usage objectForKey:key], [NSNumber class]);
+            if (value) {
+                if (_usage == nil)
+                    _usage = [NSMutableDictionary dictionary];
+                [_usage setObject:value forKey:key];
+            }
+        }
     }
 
     if ([type isEqualToString:@"message_delta"]) {
@@ -330,7 +446,7 @@ static id SKAskObjectOfClass(id object, Class aClass) {
         return [SKAskErrors refusalErrorWithExplanation:_refusalExplanation];
     if (_finished == NO)
         return [SKAskErrors incompleteResponseError];
-    if ([self hasVisibleText] == NO && [[self pageSections] count] == 0)
+    if ([self hasVisibleText] == NO && [[self pageSections] count] == 0 && [self endedWithToolUse] == NO)
         return [SKAskErrors emptyAnswerError];
     return nil;
 }

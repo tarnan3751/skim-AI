@@ -61,6 +61,11 @@ set_key "$INFO" CFBundleIdentifier string "$BUNDLE_ID"
 set_key "$INFO" CFBundleDisplayName string "$DISPLAY_NAME"
 "$PB" -c "Delete :SUFeedURL" "$INFO" 2>/dev/null || true
 set_key "$INFO" SUEnableAutomaticChecks bool false
+# Which commit this build is, for the live check's report (-SKAskLiveCheck YES)
+COMMIT="${GITHUB_SHA:-$(git rev-parse HEAD 2>/dev/null || true)}"
+if [ -n "$COMMIT" ]; then
+    set_key "$INFO" SKAskGitCommit string "$(printf '%s' "$COMMIT" | cut -c1-7)"
+fi
 
 CONTENTS="$APP/Contents"
 

@@ -79,6 +79,9 @@ static NSString * const SKSTOverlayTitleID = @"SKAskPageOverlayTitle";
 static NSString * const SKSTOverlayPDFID = @"SKAskPageOverlayPDFView";
 static NSString * const SKSTOverlayCloseID = @"SKAskPageOverlayCloseButton";
 static NSString * const SKSTWorkFooterText = @"Claude made:";
+static NSString * const SKSTReadFooterText = @"Claude also read:";   // round 6
+static NSString * const SKSTReadingModeKey = @"SKAskReadingMode";    // 0 More When Needed, 1 Passages Only
+static const NSInteger SKSTReadingTagBase = 300;                     // the Reading group's items: 300, 301
 // the footer under an answer listing the pages whose images were sent
 static NSString * const SKSTPageFooterText = @"Pages shown to Claude";
 
@@ -193,6 +196,62 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 @synthesize name, timeout, steps, result, failCount, started, ended, note;
 @end
 
+// Records every value set through a KVO-compliant setter (the status label's
+// -setStringValue:, the session's activityDescription), so a value that is
+// shown only between two samples is still seen.
+@interface SKSTValueRecorder : NSObject
+@property (nonatomic, strong) NSMutableArray<NSString *> *values;
+@property (nonatomic, strong) id observed;
+@property (nonatomic, copy) NSString *observedKeyPath;
+- (instancetype)initWithObject:(id)object keyPath:(NSString *)keyPath;
+- (void)stop;
+@end
+
+@implementation SKSTValueRecorder
+
+- (instancetype)initWithObject:(id)object keyPath:(NSString *)keyPath {
+    self = [super init];
+    if (self) {
+        _values = [NSMutableArray array];
+        _observedKeyPath = [keyPath copy];
+        if (object) {
+            @try {
+                [object addObserver:self forKeyPath:keyPath options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionInitial context:NULL];
+                _observed = object;
+            }
+            @catch (id exception) {
+                SKSTLog(@"WARN could not observe %@ of %@: %@", keyPath, [object className], SKSTOneLine([exception description], 200));
+            }
+        }
+    }
+    return self;
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey, id> *)change context:(void *)context {
+    id value = [change objectForKey:NSKeyValueChangeNewKey];
+    NSString *text = [value isKindOfClass:[NSString class]] ? value : nil;
+    if ([text length] > 0 && [[[self values] lastObject] isEqualToString:text] == NO)
+        [[self values] addObject:text];
+}
+
+- (void)stop {
+    id object = [self observed];
+    if (object == nil)
+        return;
+    [self setObserved:nil];
+    @try {
+        [object removeObserver:self forKeyPath:[self observedKeyPath]];
+    }
+    @catch (id exception) {
+    }
+}
+
+- (void)dealloc {
+    [self stop];
+}
+
+@end
+
 #pragma mark - Self-test
 
 @interface SKAskSelfTest ()
@@ -269,6 +328,7 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 // the current answer's text is arriving (not only the question and status lines)
 @property (nonatomic) BOOL answerGrowing;
 @property (nonatomic) NSUInteger minLengthSinceAsk;
+@property (nonatomic) NSUInteger lastStreamLength;   // round 6: the text may get shorter (a note taken back)
 // page images: what the replay server saw for the last question
 @property (nonatomic, copy) NSArray<NSString *> *serverImages;
 @property (nonatomic, copy) NSArray<NSString *> *serverImageProblems;
@@ -280,6 +340,9 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 @property (nonatomic) BOOL serverPagePrompt;
 @property (nonatomic) NSInteger serverHistoryPages;
 @property (nonatomic) NSInteger serverBeacons;
+@property (nonatomic, copy) NSDictionary *serverToolLoop;            // round 6: the tool loop the replay server saw for the question
+@property (nonatomic, strong) SKSTValueRecorder *labelRecorder;      // values set on the status label
+@property (nonatomic, strong) SKSTValueRecorder *activityRecorder;   // the session's activityDescription values
 @property (nonatomic) CGFloat heightBeforeDrag;
 @property (nonatomic) CGFloat heightAfterDrag;
 @property (nonatomic) BOOL paneWasOpen;
@@ -383,6 +446,7 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 
     SKSTOriginalModeArgument = SKSTArgument(SKSTPageImagesModeKey);
     SKSTOriginalWorkPagesArgument = SKSTArgument(SKSTWorkPagesModeKey);
+    SKSTOriginalReadingArgument = SKSTArgument(SKSTReadingModeKey);
     [self clearStoredAnswerHeight];
     SKSTLog(@"ENV page images mode at launch: argument %@, user defaults %@", SKSTOriginalModeArgument ?: @"(none)", [[NSUserDefaults standardUserDefaults] objectForKey:SKSTPageImagesModeKey] ?: @"(unset)");
     [self buildScenarios];
@@ -1181,6 +1245,16 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
             // line for the answer, so the panel may shrink before the answer
             // text arrives: heights are compared only once it grows.
             NSUInteger length = [[self transcript] length];
+            // Round 6: a progress note written before a tool call is taken
+            // back out of the answer, so the text (and the panel) may get
+            // shorter mid-answer; heights are compared again once it grows.
+            if (length < [self lastStreamLength] && [self answerGrowing]) {
+                SKSTLog(@"INFO %@ the answer text got shorter while streaming (%lu -> %lu characters): a note taken back; answer heights are compared again once it grows", [self scn], (unsigned long)[self lastStreamLength], (unsigned long)length);
+                [self setAnswerGrowing:NO];
+                [self setMinLengthSinceAsk:length];
+                [self setStreamAreaHeight:NAN];
+            }
+            [self setLastStreamLength:length];
             if (length < [self minLengthSinceAsk])
                 [self setMinLengthSinceAsk:length];
             if ([self answerGrowing] == NO && length > [self minLengthSinceAsk] + 20)
@@ -1774,6 +1848,7 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
     [self setStreamAreaHeight:NAN];
     [self setAnswerGrowing:NO];
     [self setMinLengthSinceAsk:[[self transcript] length]];
+    [self setLastStreamLength:[[self transcript] length]];
     [self setStreamWindowFrame:[[self window] frame]];
     NSView *superview = [[self barView] superview] ?: [self lastBarSuperview];
     [self setStreamSuperviewSize:superview ? [superview frame].size : NSZeroSize];
@@ -2204,6 +2279,8 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
         [t setServerPagePrompt:[prompt respondsToSelector:@selector(boolValue)] ? [prompt boolValue] : NO];
         [t setServerHistoryPages:[history respondsToSelector:@selector(integerValue)] ? [history integerValue] : -1];
         [t setServerBeacons:[beacons respondsToSelector:@selector(integerValue)] ? [beacons integerValue] : -1];
+        id loop = [json isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)json objectForKey:@"tool_loop"] : nil;
+        [t setServerToolLoop:[loop isKindOfClass:[NSDictionary class]] ? loop : nil];
         if (error)
             SKSTLog(@"WARN count query failed: %@", [error localizedDescription]);
     }] resume];
@@ -2323,6 +2400,18 @@ static BOOL SKSTContains(NSString *text, NSString *fragment) {
             [t setKnownWindowFrame];
             [t observeWindow];
             [t setOriginalWindowFrame:[[t window] frame]];
+            // Round 6: the fixture has an outline, so Skim opens the left pane
+            // on Outline; the earlier rounds' scenarios were written for the
+            // Thumbnails tab it showed before. Put it back there.
+            @try {
+                NSInteger state = [[[t windowController] valueForKey:@"leftSidePaneState"] integerValue];
+                if (state == 1)
+                    [[t windowController] setValue:[NSNumber numberWithInteger:0] forKey:@"leftSidePaneState"];
+                SKSTLog(@"INFO left pane state at launch %ld (1 = Outline: the PDF has one)%@", (long)state, state == 1 ? @"; set to Thumbnails as in earlier rounds" : @"");
+            }
+            @catch (id exception) {
+                SKSTLog(@"WARN %@ leftSidePaneState raised %@", [t scn], SKSTOneLine([exception description], 200));
+            }
             SKSTLog(@"INFO window under test: %@ frame=%@ contentLayoutRect=%@ fullSizeContent=%d document=%@", [[t window] className], NSStringFromRect([[t window] frame]), NSStringFromRect([[t window] contentLayoutRect]), ([[t window] styleMask] & NSWindowStyleMaskFullSizeContentView) != 0, [[[[t windowController] document] fileURL] lastPathComponent]);
             [t startProbes];
             [t setSampling:YES];
@@ -2735,6 +2824,8 @@ static BOOL SKSTContains(NSString *text, NSString *fragment) {
 
     [self buildPageImageScenarios];
     [self buildClaudePagesScenarios];
+    // round 6: Claude reads more of the document (tools)
+    [self buildToolScenarios];
 
     // close for good
     steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
@@ -2748,6 +2839,8 @@ static BOOL SKSTContains(NSString *text, NSString *fragment) {
 static id SKSTOriginalModeArgument = nil;
 // The value of -SKAskWorkPagesMode given at launch (run-selftest.sh passes 0).
 static id SKSTOriginalWorkPagesArgument = nil;
+// The value of -SKAskReadingMode given at launch (run-selftest.sh passes 0).
+static id SKSTOriginalReadingArgument = nil;
 // The answer height the user had saved before the run (removed for the run, put back at the end).
 static id SKSTOriginalFraction = nil;
 
@@ -2808,6 +2901,7 @@ static id SKSTOriginalFraction = nil;
     BOOL ok = [self setPageImagesMode:[original respondsToSelector:@selector(integerValue)] ? [original integerValue] : -1];
     id originalWork = SKSTOriginalWorkPagesArgument;
     BOOL okWork = [self setWorkPagesMode:[originalWork respondsToSelector:@selector(integerValue)] ? [originalWork integerValue] : -1];
+    [self restoreReadingMode];
     [self setModeChanged:NO];
     SKSTLog(@"MODE %@ modes restored to the launch values: page images %@ (%@), Claude's pages %@ (%@)", [self scn], original ?: @"(none: Automatic)", ok ? @"ok" : @"NOT CONFIRMED", originalWork ?: @"(none: Automatic)", okWork ? @"ok" : @"NOT CONFIRMED");
 }
@@ -3585,7 +3679,7 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
     NSRange tagRange = [tag length] > 0 ? [text rangeOfString:tag options:NSLiteralSearch | NSBackwardsSearch] : NSMakeRange(NSNotFound, 0);
     NSUInteger start = tagRange.location == NSNotFound ? 0 : NSMaxRange(tagRange);
     NSUInteger end = [text length];
-    for (NSString *label in @[@"Sources:", SKSTWorkFooterText, SKSTPageFooterText]) {
+    for (NSString *label in @[@"Sources:", SKSTReadFooterText, SKSTWorkFooterText, SKSTPageFooterText]) {
         NSRange r = [text rangeOfString:label options:NSLiteralSearch range:NSMakeRange(start, [text length] - start)];
         if (r.location != NSNotFound && r.location < end)
             end = r.location;
@@ -4912,6 +5006,394 @@ static NSString *SKSTFrameString(NSRect r) {
         _exit(0);
     });
     [NSApp terminate:nil];
+}
+
+- (id)lastAnswer {
+    @try {
+        id answers = [[self askSession] valueForKey:@"answers"];
+        return [answers isKindOfClass:[NSArray class]] ? [(NSArray *)answers lastObject] : nil;
+    }
+    @catch (id exception) {
+        SKSTLog(@"WARN %@ valueForKey:answers raised %@", [self scn], SKSTOneLine([exception description], 200));
+        return nil;
+    }
+}
+
+- (NSArray *)lastAnswerArray:(NSString *)key {
+    @try {
+        id value = [[self lastAnswer] valueForKey:key];
+        return [value isKindOfClass:[NSArray class]] ? value : nil;
+    }
+    @catch (id exception) {
+        SKSTLog(@"WARN %@ the answer has no %@ (%@)", [self scn], key, SKSTOneLine([exception description], 120));
+        return nil;
+    }
+}
+
+- (NSInteger)sessionToolRoundCount {
+    @try {
+        id value = [[self askSession] valueForKey:@"toolRoundCount"];
+        return [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : -1;
+    }
+    @catch (id exception) {
+        return -1;
+    }
+}
+
+- (void)startActivityRecorders {
+    [[self labelRecorder] stop];
+    [[self activityRecorder] stop];
+    [self setLabelRecorder:[[SKSTValueRecorder alloc] initWithObject:[self barSubview:SKSTStatusLabelID] keyPath:@"stringValue"]];
+    [self setActivityRecorder:[[SKSTValueRecorder alloc] initWithObject:[self askSession] keyPath:@"activityDescription"]];
+}
+
+// The status label showed what the session was fetching: a value the session
+// reported as its activityDescription (or, if the session's changes could
+// not be observed, a "Reading ..." text) went through the label.
+- (void)checkStatusShowedActivity:(NSString *)pageWord {
+    NSArray *labels = [[self labelRecorder] values] ?: @[];
+    NSArray *activities = [[self activityRecorder] values] ?: @[];
+    [[self labelRecorder] stop];
+    [[self activityRecorder] stop];
+    SKSTLog(@"STATUS %@ label values: [%@]; session activityDescription values: [%@]", [self scn], [labels componentsJoinedByString:@" | "], [activities componentsJoinedByString:@" | "]);
+    BOOL shown = NO;
+    for (NSString *activity in activities) {
+        if ([labels containsObject:activity])
+            shown = YES;
+    }
+    if ([activities count] == 0) {
+        for (NSString *label in labels) {
+            if (SKSTContains(label, @"Read") && SKSTContains(label, pageWord))
+                shown = YES;
+        }
+    }
+    if ([activities count] == 0)
+        SKSTLog(@"INFO %@ no activityDescription change was observed through KVO (the contract promises -askSessionDidChangeState:, not KVO); checking the label alone", [self scn]);
+    [self check:shown name:@"status-label-shows-activity" detail:[NSString stringWithFormat:@"label values [%@], activities [%@]", [labels componentsJoinedByString:@" | "], [activities componentsJoinedByString:@" | "]]];
+}
+
+// "Claude also read:" footer: its link count and text, and readPageIndexes.
+- (void)checkReadFooterLinks:(NSUInteger)links pages:(NSArray<NSNumber *> *)pages {
+    NSArray *ranges = [self linkRangesAfterLabel:SKSTReadFooterText];
+    NSString *text = [[[self answerTextView] textStorage] string] ?: @"";
+    NSRange footer = [text rangeOfString:SKSTReadFooterText options:NSLiteralSearch | NSBackwardsSearch];
+    NSString *line = footer.location == NSNotFound ? @"(none)" : SKSTOneLine([text substringFromIndex:footer.location], 80);
+    NSArray *read = [self lastAnswerArray:@"readPageIndexes"];
+    SKSTLog(@"READ %@ footer \"%@\" with %lu link(s); readPageIndexes %@; readPageLabels %@", [self scn], line, (unsigned long)[ranges count], [read componentsJoinedByString:@","] ?: @"nil", [[self lastAnswerArray:@"readPageLabels"] componentsJoinedByString:@","] ?: @"nil");
+    [self check:[ranges count] == links name:@"read-footer-links" detail:[NSString stringWithFormat:@"%lu link(s) after \"%@\", expected %lu: %@", (unsigned long)[ranges count], SKSTReadFooterText, (unsigned long)links, line]];
+    [self check:[read isEqualToArray:pages] name:@"read-page-indexes" detail:[NSString stringWithFormat:@"%@, expected %@", [read componentsJoinedByString:@","] ?: @"nil", [pages componentsJoinedByString:@","]]];
+}
+
+- (NSInteger)currentPageIndex {
+    PDFView *pdf = [self pdfView];
+    PDFPage *page = [pdf currentPage];
+    return page ? (NSInteger)[[pdf document] indexForPage:page] : -1;
+}
+
+- (NSDictionary *)toolResultAt:(NSUInteger)index {
+    NSArray *results = [[self serverToolLoop] objectForKey:@"results"];
+    id result = [results isKindOfClass:[NSArray class]] && index < [results count] ? [results objectAtIndex:index] : nil;
+    return [result isKindOfClass:[NSDictionary class]] ? result : nil;
+}
+
+- (NSString *)describeToolLoop {
+    NSDictionary *loop = [self serverToolLoop];
+    if (loop == nil)
+        return @"(the server saw no tool loop for this question)";
+    NSMutableArray *results = [NSMutableArray array];
+    for (NSDictionary *r in [loop objectForKey:@"results"]) {
+        if ([r isKindOfClass:[NSDictionary class]])
+            [results addObject:[NSString stringWithFormat:@"%@%@ %@", [r objectForKey:@"name"], [[r objectForKey:@"error"] boolValue] ? @" ERROR" : @"", [[r objectForKey:@"kinds"] componentsJoinedByString:@"+"] ?: @""]];
+    }
+    return [NSString stringWithFormat:@"rounds %@, forced round %@, map %@, tools [%@], results [%@], fetched %@ chars", [loop objectForKey:@"rounds"], [loop objectForKey:@"forced_round"], [loop objectForKey:@"map"], [[loop objectForKey:@"tools"] componentsJoinedByString:@","], [results componentsJoinedByString:@"; "], [loop objectForKey:@"fetched_chars"]];
+}
+
+- (void)checkToolResult:(NSUInteger)index name:(NSString *)name error:(BOOL)error check:(NSString *)check {
+    NSDictionary *r = [self toolResultAt:index];
+    BOOL ok = [[r objectForKey:@"name"] isEqual:name] && [[r objectForKey:@"error"] boolValue] == error;
+    [self check:ok name:check detail:[NSString stringWithFormat:@"result %lu: %@ (expected %@%@); %@", (unsigned long)index, r ?: @"none", name, error ? @" with is_error" : @"", [self describeToolLoop]]];
+}
+
+- (void)checkNoteGone:(NSString *)note {
+    NSString *segment = [self currentExchangeText];
+    [self check:SKSTContains(segment, note) == NO name:@"note-taken-back" detail:[NSString stringWithFormat:@"\"%@\" %@ in the answer (tail: %@)", SKSTOneLine(note, 50), SKSTContains(segment, note) ? @"STILL" : @"not", SKSTTail(segment, 120)]];
+}
+
+// Reading mode through the launch-argument domain (nothing stored).
+- (BOOL)setReadingMode:(NSInteger)mode {
+    return [self setLaunchArgument:SKSTReadingModeKey integer:mode getter:@"readingMode"];
+}
+
+// Back to the value given at launch (run-selftest.sh passes 0).
+- (void)restoreReadingMode {
+    id original = SKSTOriginalReadingArgument;
+    BOOL ok = [self setReadingMode:[original respondsToSelector:@selector(integerValue)] ? [original integerValue] : -1];
+    SKSTLog(@"MODE %@ reading mode restored to the launch value %@ (%@)", [self scn], original ?: @"(none: More When Needed)", ok ? @"ok" : @"NOT CONFIRMED");
+}
+
+- (NSMenu *)fieldMenu {
+    NSView *fieldView = [self barSubview:SKSTFieldID];
+    return [fieldView isKindOfClass:[NSSearchField class]] ? [(NSSearchField *)fieldView searchMenuTemplate] : nil;
+}
+
+- (NSString *)readingMenuState {
+    NSMenu *menu = [self fieldMenu];
+    [menu update];
+    NSMenuItem *more = [menu itemWithTag:SKSTReadingTagBase];
+    NSMenuItem *passages = [menu itemWithTag:SKSTReadingTagBase + 1];
+    return [NSString stringWithFormat:@"More When Needed %@, Passages Only %@ (+readingMode %ld)", [more state] == NSControlStateValueOn ? @"ON" : @"off", [passages state] == NSControlStateValueOn ? @"ON" : @"off", (long)[self reportedIntegerSetting:@"readingMode"]];
+}
+
+- (void)checkReadingMenu {
+    NSMenu *menu = [self fieldMenu];
+    [menu update];
+    NSMutableArray *titles = [NSMutableArray array];
+    for (NSMenuItem *item in [menu itemArray])
+        [titles addObject:[item isSeparatorItem] ? @"—" : [NSString stringWithFormat:@"%@%@", [item title], [item tag] ? [NSString stringWithFormat:@"#%ld", (long)[item tag]] : @""]];
+    SKSTLog(@"MENU %@ %@", [self scn], [titles componentsJoinedByString:@" | "]);
+    NSMenuItem *header = nil;
+    for (NSMenuItem *item in [menu itemArray]) {
+        if ([[item title] isEqualToString:@"Reading"])
+            header = item;
+    }
+    NSMenuItem *more = [menu itemWithTag:SKSTReadingTagBase];
+    NSMenuItem *passages = [menu itemWithTag:SKSTReadingTagBase + 1];
+    NSInteger readingIndex = more ? [menu indexOfItem:more] : -1;
+    NSInteger imagesIndex = [menu indexOfItemWithTag:100];
+    [self check:header != nil && [header isEnabled] == NO && [header action] == NULL name:@"reading-menu-header" detail:header ? [NSString stringWithFormat:@"\"%@\" enabled=%d", [header title], [header isEnabled]] : @"no \"Reading\" item"];
+    [self check:[[more title] isEqualToString:@"More When Needed"] && [[passages title] isEqualToString:@"Passages Only"] && [more action] == NSSelectorFromString(@"selectReadingMode:") && [passages action] == [more action] name:@"reading-menu-items" detail:[NSString stringWithFormat:@"#300 \"%@\", #301 \"%@\"", [more title] ?: @"missing", [passages title] ?: @"missing"]];
+    [self check:readingIndex >= 0 && imagesIndex >= 0 && readingIndex < imagesIndex name:@"reading-menu-above-page-images" detail:[NSString stringWithFormat:@"More When Needed at %ld, first Page Images item at %ld", (long)readingIndex, (long)imagesIndex]];
+}
+
+// Performs the Passages Only item as a click does; its action stores the
+// mode, so the stored value is put back right after (launch-argument value
+// set aside meanwhile, then restored).
+- (void)chooseReadingItemThenRestore:(NSInteger)tag {
+    NSMenu *menu = [self fieldMenu];
+    [menu update];
+    NSInteger index = [menu indexOfItemWithTag:tag];
+    if (index < 0) {
+        [self fail:@"reading-menu-choose" detail:[NSString stringWithFormat:@"no item #%ld", (long)tag]];
+        return;
+    }
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *domain = [[NSBundle mainBundle] bundleIdentifier];
+    id stored = domain ? [[defaults persistentDomainForName:domain] objectForKey:SKSTReadingModeKey] : nil;
+    [self setReadingMode:-1];
+    [menu performActionForItemAtIndex:index];
+    NSInteger chosen = [self reportedIntegerSetting:@"readingMode"];
+    NSString *state = [self readingMenuState];
+    if (stored)
+        [defaults setObject:stored forKey:SKSTReadingModeKey];
+    else
+        [defaults removeObjectForKey:SKSTReadingModeKey];
+    [self restoreReadingMode];
+    SKSTLog(@"MENU %@ chose #%ld: +readingMode %ld, menu %@; stored value put back to %@; now +readingMode %ld", [self scn], (long)tag, (long)chosen, state, stored ?: @"(unset)", (long)[self reportedIntegerSetting:@"readingMode"]);
+    [self check:chosen == tag - SKSTReadingTagBase && SKSTContains(state, @"Passages Only ON") name:@"reading-menu-choose-passages-only" detail:state];
+}
+
+- (void)buildToolScenarios {
+    NSMutableArray *steps;
+
+    // one round: status, note taken back, footer, map
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObject:[SKAskSelfTest action:@"watch the status label and the session" run:^(SKAskSelfTest *t) { [t startActivityRecorders]; }]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:@"SKTEST-TOOLONE How do glaciers shape valleys, and how is the bakery's sourdough kept?" label:@"one tool round" timeout:20.0]];
+    [steps addObject:[SKAskSelfTest action:@"status, note, answer, footer" run:^(SKAskSelfTest *t) {
+        [t checkStatusShowedActivity:@"2"];
+        [t checkNoteGone:@"Let me read pages 2 and 3 first"];
+        [t checkTranscriptTailContains:@"terminal moraines" name:@"answer-from-fetched-pages"];
+        [t checkReadFooterLinks:1 pages:@[@1, @2]];
+        [t check:[t sessionToolRoundCount] == 1 name:@"tool-round-count-one" detail:[NSString stringWithFormat:@"toolRoundCount %ld", (long)[t sessionToolRoundCount]]];
+        [t goToPageIndex:5];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest serverCheck:^(SKAskSelfTest *t) {
+        SKSTLog(@"TOOLS %@ server: %@", [t scn], [t describeToolLoop]);
+        [t check:[[[t serverToolLoop] objectForKey:@"map"] boolValue] name:@"map-sent-in-more-when-needed" detail:[t describeToolLoop]];
+        [t check:[[[t serverToolLoop] objectForKey:@"rounds"] integerValue] == 2 name:@"two-requests-for-one-tool-round" detail:[t describeToolLoop]];
+        [t checkToolResult:0 name:@"read_pages" error:NO check:@"read-pages-result"];
+        NSArray *ranges = [t linkRangesAfterLabel:SKSTReadFooterText];
+        if ([ranges count] > 0)
+            [t clickLinkRange:[[ranges firstObject] rangeValue] what:@"the \"Claude also read\" link"];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:1.0]];
+    [steps addObject:[SKAskSelfTest action:@"the footer link went to the first page read" run:^(SKAskSelfTest *t) {
+        [t check:[t currentPageIndex] == 1 name:@"read-footer-link-goes-to-page" detail:[NSString stringWithFormat:@"current page index %ld, expected 1", (long)[t currentPageIndex]]];
+    }]];
+    [self addScenario:@"tool-one-round" timeout:40.0 steps:steps];
+
+    // two rounds, two calls in parallel; a citation into fetched text
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:@"SKTEST-TOOLTWO Read the section on the trades and tell me about the clock maker's trick." label:@"two tool rounds" timeout:20.0]];
+    [steps addObject:[SKAskSelfTest action:@"answer, footer; click the first citation" run:^(SKAskSelfTest *t) {
+        [t checkTranscriptTailContains:@"gridiron" name:@"answer-from-section-and-search"];
+        [t checkReadFooterLinks:2 pages:@[@0, @2, @3]];
+        [t goToPageIndex:6];
+        if ([t clickFirstCitationOfLastAnswer] == NO)
+            [t fail:@"citation-into-fetched-text-present" detail:@"no citation link in the answer"];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:1.2]];
+    [steps addObject:[SKAskSelfTest action:@"the citation revealed the fetched passage" run:^(SKAskSelfTest *t) {
+        NSString *selection = [[[t pdfView] currentSelection] string] ?: @"";
+        SKSTLog(@"INFO %@ after the citation: page index %ld, selection \"%@\"", [t scn], (long)[t currentPageIndex], SKSTOneLine(selection, 160));
+        [t check:[t currentPageIndex] == 3 && SKSTContains(selection, @"gridiron") name:@"citation-into-fetched-text-reveals-passage" detail:[NSString stringWithFormat:@"page index %ld (expected 3), selection \"%@\"", (long)[t currentPageIndex], SKSTOneLine(selection, 100)]];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest serverCheck:^(SKAskSelfTest *t) {
+        SKSTLog(@"TOOLS %@ server: %@", [t scn], [t describeToolLoop]);
+        [t check:[[[t serverToolLoop] objectForKey:@"rounds"] integerValue] == 3 name:@"three-requests-for-two-tool-rounds" detail:[t describeToolLoop]];
+        [t checkToolResult:0 name:@"read_section" error:NO check:@"read-section-result"];
+        [t checkToolResult:1 name:@"search_document" error:NO check:@"search-result"];
+        [t checkToolResult:2 name:@"read_pages" error:NO check:@"parallel-read-pages-result"];
+    }]];
+    [self addScenario:@"tool-two-rounds" timeout:45.0 steps:steps];
+
+    // view_page: an image comes back; it joins the pages shown, not the pages read
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:@"SKTEST-TOOLVIEW Look at the rainfall chart and tell me the wettest month." label:@"view a page" timeout:20.0]];
+    [steps addObject:[SKAskSelfTest action:@"pages shown, not read" run:^(SKAskSelfTest *t) {
+        NSArray *images = [t lastAnswerArray:@"imagePageIndexes"];
+        NSArray *read = [t lastAnswerArray:@"readPageIndexes"];
+        [t check:[images containsObject:@6] name:@"viewed-page-joins-image-pages" detail:[NSString stringWithFormat:@"imagePageIndexes %@", [images componentsJoinedByString:@","] ?: @"nil"]];
+        [t check:read != nil && [read count] == 0 && [[t linkRangesAfterLabel:SKSTReadFooterText] count] == 0 name:@"viewed-page-not-in-read-footer" detail:[NSString stringWithFormat:@"readPageIndexes %@", [read componentsJoinedByString:@","] ?: @"nil"]];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest serverCheck:^(SKAskSelfTest *t) {
+        SKSTLog(@"TOOLS %@ server: %@", [t scn], [t describeToolLoop]);
+        NSDictionary *r = [t toolResultAt:0];
+        NSString *size = [[r objectForKey:@"image_sizes"] firstObject];
+        NSArray *parts = [size componentsSeparatedByString:@"x"];
+        NSInteger longEdge = [parts count] == 2 ? MAX([[parts objectAtIndex:0] integerValue], [[parts objectAtIndex:1] integerValue]) : 0;
+        [t checkToolResult:0 name:@"view_page" error:NO check:@"view-page-result"];
+        [t check:[[r objectForKey:@"images"] integerValue] == 1 && longEdge >= 1300 && longEdge <= 1500 name:@"view-page-image" detail:[NSString stringWithFormat:@"%@ image(s), size %@ (long edge 1300-1500 expected)", [r objectForKey:@"images"], size ?: @"-"]];
+    }]];
+    [self addScenario:@"tool-view-page" timeout:40.0 steps:steps];
+
+    // bad input: an is_error result, then a good call, then the answer
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:@"SKTEST-TOOLBAD How does the escapement of the clock work?" label:@"bad tool input" timeout:20.0]];
+    [steps addObject:[SKAskSelfTest action:@"recovered" run:^(SKAskSelfTest *t) {
+        [t checkTranscriptTailContains:@"one tooth at a time" name:@"answer-after-bad-input"];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest serverCheck:^(SKAskSelfTest *t) {
+        SKSTLog(@"TOOLS %@ server: %@", [t scn], [t describeToolLoop]);
+        [t checkToolResult:0 name:@"read_pages" error:YES check:@"bad-input-is-error-result"];
+        [t checkToolResult:1 name:@"read_pages" error:NO check:@"good-input-after-error"];
+    }]];
+    [self addScenario:@"tool-bad-input" timeout:40.0 steps:steps];
+
+    // the round limit: the last allowed round answers
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:@"SKTEST-TOOLLIMIT Read everything about the tea before you answer." label:@"until the round limit" timeout:30.0]];
+    [steps addObject:[SKAskSelfTest action:@"answered at the limit" run:^(SKAskSelfTest *t) {
+        [t checkTranscriptTailContains:@"green tea" name:@"answer-at-round-limit"];
+        NSInteger rounds = [t sessionToolRoundCount];
+        [t check:rounds >= 5 && rounds <= 6 name:@"tool-round-count-at-limit" detail:[NSString stringWithFormat:@"toolRoundCount %ld (limit 6)", (long)rounds]];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest serverCheck:^(SKAskSelfTest *t) {
+        SKSTLog(@"TOOLS %@ server: %@", [t scn], [t describeToolLoop]);
+        id forced = [[t serverToolLoop] objectForKey:@"forced_round"];
+        NSInteger rounds = [[[t serverToolLoop] objectForKey:@"rounds"] integerValue];
+        [t check:[forced respondsToSelector:@selector(integerValue)] && [forced integerValue] >= 5 && [forced integerValue] <= 6 && rounds == [forced integerValue] + 1 name:@"last-round-forced-with-tool-choice-none" detail:[t describeToolLoop]];
+    }]];
+    [self addScenario:@"tool-round-limit" timeout:50.0 steps:steps];
+
+    // a long text before the tool call stays in the answer
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:@"SKTEST-TOOLLONGNOTE How far do the terns fly, and why do stopovers matter?" label:@"long note" timeout:20.0]];
+    [steps addObject:[SKAskSelfTest action:@"note kept before the answer" run:^(SKAskSelfTest *t) {
+        NSString *segment = [t currentExchangeText];
+        NSRange note = [segment rangeOfString:@"longest migration of any bird" options:NSLiteralSearch];
+        NSRange answer = [segment rangeOfString:@"seventy thousand kilometres every year" options:NSLiteralSearch];
+        [t check:note.location != NSNotFound && answer.location != NSNotFound && note.location < answer.location name:@"long-note-kept-before-answer" detail:[NSString stringWithFormat:@"note at %ld, answer at %ld (tail: %@)", note.location == NSNotFound ? -1L : (long)note.location, answer.location == NSNotFound ? -1L : (long)answer.location, SKSTTail(segment, 160)]];
+    }]];
+    [self addScenario:@"tool-long-note-kept" timeout:35.0 steps:steps];
+
+    // a short note taken back while the reader scrolled up and selected in it
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObject:[SKAskSelfTest action:@"ask" run:^(SKAskSelfTest *t) { [t askWithButton:@"SKTEST-TOOLNOTE How is the clock's weight wound and what does it drive?"]; }]];
+    [steps addObject:[SKAskSelfTest wait:@"the note is shown" timeout:10.0 required:YES until:^BOOL(SKAskSelfTest *t) { return SKSTContains([t currentExchangeText], @"scroll and select in"); }]];
+    [steps addObject:[SKAskSelfTest action:@"scroll up and select inside the note" run:^(SKAskSelfTest *t) {
+        NSTextView *textView = [t answerTextView];
+        NSString *text = [textView string] ?: @"";
+        NSRange inNote = [text rangeOfString:@"scroll and select in" options:NSLiteralSearch | NSBackwardsSearch];
+        [textView scrollRangeToVisible:NSMakeRange(0, 0)];
+        if (inNote.location != NSNotFound)
+            [textView setSelectedRange:NSMakeRange(inNote.location, [text length] - inNote.location)];
+        SKSTLog(@"NOTE %@ selected %@ of %lu characters, scrolled to %@", [t scn], NSStringFromRange([textView selectedRange]), (unsigned long)[text length], NSStringFromRect([[[textView enclosingScrollView] contentView] bounds]));
+    }]];
+    [steps addObject:[SKAskSelfTest wait:@"the note is taken back" timeout:10.0 required:YES until:^BOOL(SKAskSelfTest *t) { return SKSTContains([t currentExchangeText], @"scroll and select in") == NO; }]];
+    [steps addObject:[SKAskSelfTest sleep:0.3]];
+    [steps addObject:[SKAskSelfTest action:@"selection and scroll after the shrink" run:^(SKAskSelfTest *t) {
+        NSTextView *textView = [t answerTextView];
+        NSUInteger length = [[textView string] length];
+        NSRange selection = [textView selectedRange];
+        NSClipView *clip = [[textView enclosingScrollView] contentView];
+        NSRect bounds = [clip bounds];
+        CGFloat maxY = MAX(0.0, NSHeight([[clip documentView] frame]) - NSHeight(bounds));
+        SKSTLog(@"NOTE %@ after the shrink: %lu characters, selection %@, clip bounds %@, document height %.1f", [t scn], (unsigned long)length, NSStringFromRange(selection), NSStringFromRect(bounds), NSHeight([[clip documentView] frame]));
+        [t check:NSMaxRange(selection) <= length name:@"selection-inside-text-after-note-taken-back" detail:[NSString stringWithFormat:@"selection %@, text length %lu", NSStringFromRange(selection), (unsigned long)length]];
+        [t check:NSMinY(bounds) >= -1.0 && NSMinY(bounds) <= maxY + 1.0 name:@"scroll-position-valid-after-note-taken-back" detail:[NSString stringWithFormat:@"clip origin y %.1f, allowed 0 to %.1f", NSMinY(bounds), maxY]];
+    }]];
+    [steps addObject:[SKAskSelfTest wait:@"answer finished" timeout:15.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t answerFinished]; }]];
+    [steps addObject:[SKAskSelfTest action:@"after the answer" run:^(SKAskSelfTest *t) {
+        [t afterAnswer];
+        [t checkNoteGone:@"scroll and select in"];
+        [t checkTranscriptTailContains:@"great wheel" name:@"answer-after-note-taken-back"];
+    }]];
+    [self addScenario:@"tool-note-taken-back" timeout:45.0 steps:steps];
+
+    // Esc while a tool round is under way: stops cleanly, nothing more is sent
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObject:[SKAskSelfTest action:@"ask" run:^(SKAskSelfTest *t) { [t askWithButton:@"SKTEST-TOOLSLOW How should green tea be brewed?"]; }]];
+    [steps addObject:[SKAskSelfTest wait:@"the follow-up request is out" timeout:10.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t serverCountAtLeast:2]; }]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    [steps addObject:[SKAskSelfTest action:@"press Esc in the field" run:^(SKAskSelfTest *t) {
+        [t endStreamPhase];
+        [t setKeyWasBusy:[t isBusy]];
+        [t focus:@"field"];
+        [t setKeyPath:[t sendKey:@"\x1b" keyCode:53 modifiers:0]];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:1.2]];
+    [steps addObject:[SKAskSelfTest action:@"stopped cleanly" run:^(SKAskSelfTest *t) {
+        NSString *segment = [t currentExchangeText];
+        BOOL busy = [t isBusy];
+        SKSTLog(@"KEY %@ Esc during a tool round via %@: was busy %d, now busy %d, bar shown %d; tail %@", [t scn], [t keyPath], [t keyWasBusy], busy, [t barIsInWindow], SKSTTail(segment, 120));
+        [t check:[t keyWasBusy] && busy == NO && [t barIsInWindow] name:@"esc-during-tool-round-stops" detail:[NSString stringWithFormat:@"was busy %d, now busy %d, bar shown %d", [t keyWasBusy], busy, [t barIsInWindow]]];
+        [t check:SKSTContains(segment, @"Reading the tea page") == NO && SKSTContains(segment, @"brewed below boiling") == NO name:@"esc-during-tool-round-leaves-no-note" detail:SKSTTail(segment, 160)];
+        if (busy)
+            [t stopAnswerInFlight:@"after the Esc check"];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:2.0]];
+    [steps addObjectsFromArray:[SKAskSelfTest expectRequests:2 why:@"Esc stops the loop: no further round"]];
+    [self addScenario:@"tool-esc-during-round" timeout:40.0 steps:steps];
+
+    // the Reading menu
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObject:[SKAskSelfTest action:@"the Reading group" run:^(SKAskSelfTest *t) {
+        [t checkReadingMenu];
+        NSString *before = [t readingMenuState];
+        [t setReadingMode:1];
+        NSString *passages = [t readingMenuState];
+        [t restoreReadingMode];
+        NSString *after = [t readingMenuState];
+        [t check:SKSTContains(before, @"More When Needed ON") && SKSTContains(before, @"Passages Only off") && SKSTContains(passages, @"Passages Only ON") && SKSTContains(passages, @"More When Needed off") && SKSTContains(after, @"More When Needed ON") name:@"reading-menu-checkmark-follows-mode" detail:[NSString stringWithFormat:@"mode 0: %@; mode 1: %@; back: %@", before, passages, after]];
+        [t chooseReadingItemThenRestore:SKSTReadingTagBase + 1];
+    }]];
+    [self addScenario:@"reading-menu" timeout:15.0 steps:steps];
+
+    // Passages Only: no map, no tools (the round-5 request)
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObject:[SKAskSelfTest action:@"Passages Only" run:^(SKAskSelfTest *t) {
+        if ([t setReadingMode:1] == NO)
+            [t skipScenario:@"could not set the reading mode (see the MODE line)"];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:@"SKTEST-SHORT SKEXPECT-NOTOOLS SKEXPECT-BRIEF How was the lighthouse at Corran Point kept burning?" label:@"passages only" timeout:12.0]];
+    [steps addObjectsFromArray:[SKAskSelfTest serverCheck:^(SKAskSelfTest *t) {
+        NSDictionary *loop = [t serverToolLoop];
+        SKSTLog(@"TOOLS %@ server: %@", [t scn], [t describeToolLoop]);
+        [t check:loop != nil && [[loop objectForKey:@"map"] boolValue] == NO && [[loop objectForKey:@"tools"] count] == 0 && [[loop objectForKey:@"rounds"] integerValue] == 1 name:@"passages-only-sends-no-map-or-tools" detail:[t describeToolLoop]];
+    }]];
+    [steps addObject:[SKAskSelfTest action:@"More When Needed again" run:^(SKAskSelfTest *t) { [t restoreReadingMode]; }]];
+    [self addScenario:@"passages-only" timeout:30.0 steps:steps];
 }
 
 @end

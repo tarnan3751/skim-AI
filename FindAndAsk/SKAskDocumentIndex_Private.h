@@ -11,7 +11,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class SKAskBM25Index;
+@class SKAskBM25Index, SKAskDocumentMap;
 
 // Retrieval tuning. Exposed for tests.
 extern const double SKAskRankFusionK;              // 60, the usual RRF constant
@@ -73,6 +73,15 @@ extern const NSUInteger SKAskEagerEmbeddingChunkLimit; // 400
                              eagerChunkLimit:(NSUInteger)eagerChunkLimit
                                     progress:(nullable void (^)(double fraction))progress
                                 shouldCancel:(nullable BOOL (^)(void))shouldCancel NS_DESIGNATED_INITIALIZER;
+
+/// The chunks of page `pageIndex` in order (they overlap; see
+/// +[SKAskRequestBuilder documentChunksForChunks:] to merge them). Empty for
+/// a page without text or out of range.
+- (NSArray<SKAskChunk *> *)chunksOnPageIndex:(NSUInteger)pageIndex;
+
+/// The document map (outline and labels), set by the indexer on the main
+/// thread before the index is handed out; nil for indexes built elsewhere.
+@property (nonatomic, strong, nullable) SKAskDocumentMap *documentMap;
 
 /// Waits until background embedding (if any) has finished. For tests.
 - (BOOL)waitForBackgroundEmbeddingWithTimeout:(NSTimeInterval)timeout;

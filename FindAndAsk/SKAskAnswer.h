@@ -59,7 +59,7 @@ NS_ASSUME_NONNULL_BEGIN
                 imagePageIndexes:(nullable NSArray<NSNumber *> *)imagePageIndexes
                  imagePageLabels:(nullable NSArray<NSString *> *)imagePageLabels
                        workPages:(nullable NSArray<SKAskWorkPage *> *)workPages;
-/// The designated initializer. `rawText`: the reply as Claude wrote it,
+/// `rawText`: the reply as Claude wrote it,
 /// <skim_page> sections included; nil when it is the same as `text`.
 - (instancetype)initWithQuestion:(NSString *)question
                             text:(NSString *)text
@@ -68,7 +68,19 @@ NS_ASSUME_NONNULL_BEGIN
                 imagePageIndexes:(nullable NSArray<NSNumber *> *)imagePageIndexes
                  imagePageLabels:(nullable NSArray<NSString *> *)imagePageLabels
                        workPages:(nullable NSArray<SKAskWorkPage *> *)workPages
-                         rawText:(nullable NSString *)rawText NS_DESIGNATED_INITIALIZER;
+                         rawText:(nullable NSString *)rawText;
+/// The designated initializer: also the pages Claude read with the tools.
+/// Labels are aligned to the indexes as for the image pages.
+- (instancetype)initWithQuestion:(NSString *)question
+                            text:(NSString *)text
+                       citations:(NSArray<SKAskCitation *> *)citations
+                        complete:(BOOL)complete
+                imagePageIndexes:(nullable NSArray<NSNumber *> *)imagePageIndexes
+                 imagePageLabels:(nullable NSArray<NSString *> *)imagePageLabels
+                       workPages:(nullable NSArray<SKAskWorkPage *> *)workPages
+                         rawText:(nullable NSString *)rawText
+                 readPageIndexes:(nullable NSArray<NSNumber *> *)readPageIndexes
+                  readPageLabels:(nullable NSArray<NSString *> *)readPageLabels NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
 @property (nonatomic, readonly, copy) NSString *question;
@@ -84,6 +96,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly, copy) NSArray<NSNumber *> *imagePageIndexes;
 /// The display labels of those pages, same order and count.
 @property (nonatomic, readonly, copy) NSArray<NSString *> *imagePageLabels;
+/// Zero-based indexes of the pages whose text Claude fetched itself while
+/// answering (read_pages, read_section, search_document hits), sorted,
+/// each once. Empty when none. Pages shown as images through view_page
+/// join imagePageIndexes instead.
+@property (nonatomic, readonly, copy) NSArray<NSNumber *> *readPageIndexes;
+/// The labels of those pages, same order and count.
+@property (nonatomic, readonly, copy) NSArray<NSString *> *readPageLabels;
 /// The pages Claude made for this answer, in the order made. Empty when none.
 @property (nonatomic, readonly, copy) NSArray<SKAskWorkPage *> *workPages;
 /// The reply as Claude wrote it, with its <skim_page> sections (and without

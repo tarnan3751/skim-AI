@@ -1,3 +1,6 @@
 # In-app self-test driver (inert unless launched with -SKAskSelfTest YES).
 FindAndAsk/SKAskSelfTest.h      header
 FindAndAsk/SKAskSelfTest.m      source
+# Check against the real API with the user's key (inert unless launched with -SKAskLiveCheck YES).
+FindAndAsk/SKAskLiveCheck.h     header
+FindAndAsk/SKAskLiveCheck.m     source

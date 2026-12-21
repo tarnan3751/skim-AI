@@ -96,6 +96,30 @@ NS_ASSUME_NONNULL_BEGIN
 /// every snapshot and the final answer.
 @property (nonatomic, copy, nullable) NSArray<SKAskWorkPage *> *workPages;
 
+/// Tool loops (round 6). `searchResultSources[i]`: the passages of the
+/// request's search_result i (see +[SKAskCitationMapper
+/// citationForAPICitation:documentChunks:searchResultSources:answerRange:]);
+/// set before the first event.
+@property (nonatomic, copy, nullable) NSArray *searchResultSources;
+/// A tool_use block has started in this response.
+@property (nonatomic, readonly) BOOL hasToolUse;
+/// The tool_use blocks that are complete (content_block_stop seen), in
+/// order, as dictionaries {type, id, name, input}.
+@property (nonatomic, readonly, copy) NSArray<NSDictionary *> *completedToolUseBlocks;
+/// message_stop came with stop_reason "tool_use" and at least one complete
+/// tool_use block: the next round must answer the calls. Such a response is
+/// not an empty answer, even without text.
+@property (nonatomic, readonly) BOOL endedWithToolUse;
+/// The usage numbers the API returned for this request (input_tokens,
+/// output_tokens, cache_read_input_tokens, cache_creation_input_tokens),
+/// those it sent; empty before message_start.
+@property (nonatomic, readonly, copy) NSDictionary<NSString *, NSNumber *> *usage;
+/// The response's content blocks as the API returned them, in order, for
+/// sending back as the assistant turn of the next round: thinking blocks
+/// (empty text, signature), redacted_thinking, text (with its citations
+/// array when it had one), tool_use (id, name, parsed input).
+@property (nonatomic, readonly, copy) NSArray<NSDictionary *> *replayContent;
+
 /// A snapshot of the answer so far.
 - (SKAskAnswer *)answerForQuestion:(NSString *)question complete:(BOOL)complete;
 

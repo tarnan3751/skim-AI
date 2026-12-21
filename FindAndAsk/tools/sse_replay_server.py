@@ -14,9 +14,12 @@
 #  (method, path, headers, JSON body) and the findings are logged, so this
 #  doubles as a check of SKAskRequestBuilder/SKAskClaudeClient.
 #
-#  The scenario is picked from the question (the last text block of the last
-#  user message): a token "SKTEST-<NAME>" anywhere in it selects <NAME>;
-#  anything else gets "short". Scenarios: see SCENARIOS below or run --list.
+#  The scenario is picked from the question (the last text block of the
+#  question's user message): a token "SKTEST-<NAME>" anywhere in it selects
+#  <NAME>; anything else gets "short". Scenarios: see SCENARIOS below or run
+#  --list. Round 6: the TOOL* scripts answer with tool calls first, and every
+#  follow-up request of a tool loop is validated against the documented
+#  rules (see "Round 6: tool rounds" below).
 #
 #  Python 3.7+ standard library only. Usage:
 #    python3 sse_replay_server.py [--port 0] [--port-file F] [--log F]
@@ -161,7 +164,7 @@ def check_request(handler, body_bytes):
             problems.append("output_config has an unexpected shape: %r" % (oc,))
         else:
             info.append("effort=%s" % oc.get("effort"))
-    known_top = {"model", "max_tokens", "stream", "system", "messages", "thinking", "output_config", "metadata", "stop_sequences", "tools", "tool_choice"}
+    known_top = {"model", "max_tokens", "stream", "system", "messages", "thinking", "output_config", "metadata", "stop_sequences", "tools", "tool_choice", "cache_control"}
     extra = sorted(set(body) - known_top)
     if extra:
         info.append("other top-level keys: %s" % ", ".join(extra))
@@ -170,6 +173,7 @@ def check_request(handler, body_bytes):
     if not isinstance(messages, list) or not messages:
         problems.append("messages missing or empty")
         return problems, info, body
+    q_index = question_index(messages)
     expected_role = "user"
     for i, message in enumerate(messages):
         if not isinstance(message, dict):
@@ -184,6 +188,8 @@ def check_request(handler, body_bytes):
             if not content.strip():
                 problems.append("messages[%d].content is an empty string" % i)
         elif isinstance(content, list):
+            if not content:
+                problems.append("messages[%d].content is an empty list" % i)
             for j, block in enumerate(content):
                 if not isinstance(block, dict) or "type" not in block:
                     problems.append("messages[%d].content[%d] has no type" % (i, j))
@@ -206,15 +212,22 @@ def check_request(handler, body_bytes):
                         problems.append("messages[%d].content[%d]: empty text block" % (i, j))
                     if role == "user" and block.get("citations"):
                         problems.append("messages[%d].content[%d]: text block with citations in a user message" % (i, j))
-                elif btype in ("tool_use", "tool_result", "server_tool_use"):
-                    # the app never continues a turn: no tool blocks in any message
-                    problems.append("messages[%d].content[%d]: %s block sent (the app must never send tool_use/tool_result)" % (i, j, btype))
+                elif btype in ("tool_use", "thinking", "redacted_thinking"):
+                    # round 6: replayed assistant turns of the current tool loop
+                    # (checked by validate_tool_loop)
+                    if role != "assistant":
+                        problems.append("messages[%d].content[%d]: %s block in a %s message" % (i, j, btype, role))
+                elif btype in ("tool_result", "search_result"):
+                    if role != "user":
+                        problems.append("messages[%d].content[%d]: %s block in a %s message" % (i, j, btype, role))
+                elif btype == "server_tool_use":
+                    problems.append("messages[%d].content[%d]: server_tool_use block sent (the app has no server tools)" % (i, j))
                 elif btype == "image":
                     # page images (contract in PAGE-IMAGES.md): user message only,
                     # base64 JPEG, introduced by a text block "Image of page <label>:"
                     if role != "user":
                         problems.append("messages[%d].content[%d]: image block in a %s message" % (i, j, role))
-                    if i != len(messages) - 1:
+                    if i != q_index:
                         problems.append("messages[%d].content[%d]: image block in an earlier turn (earlier turns are plain text)" % (i, j))
                     src = block.get("source")
                     if not isinstance(src, dict) or src.get("type") != "base64" or src.get("media_type") != "image/jpeg" or not isinstance(src.get("data"), str):
@@ -232,10 +245,11 @@ def check_request(handler, body_bytes):
             problems.append("messages[%d].content is neither a string nor a list" % i)
     if messages and isinstance(messages[-1], dict) and messages[-1].get("role") != "user":
         problems.append("last message is not from the user")
-    last = messages[-1].get("content") if isinstance(messages[-1], dict) else None
+    # the question's message (in a tool loop the last message holds tool results)
+    last = messages[q_index].get("content") if isinstance(messages[q_index], dict) else None
     if isinstance(last, list) and last:
         if not (isinstance(last[-1], dict) and last[-1].get("type") == "text"):
-            problems.append("the question (a text block) is not the last block of the last user message")
+            problems.append("the question (a text block) is not the last block of the question's user message")
         # a text block before the documents is allowed (round 4: the block
         # listing pages Claude made earlier); the question must still be last
         # order: documents, then (intro text, image) pairs, then the question
@@ -333,7 +347,7 @@ def extract_images(body):
     if not isinstance(body, dict):
         return images
     messages = body.get("messages") or []
-    last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
+    last = messages[question_index(messages)] if messages and isinstance(messages[question_index(messages)], dict) else {}
     content = last.get("content")
     if not isinstance(content, list):
         return images
@@ -398,25 +412,15 @@ def extract_documents_and_question(body):
     if not isinstance(body, dict):
         return documents, question
     messages = body.get("messages") or []
-    # document_index counts document blocks across the whole request, in order
-    for message in messages:
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "document":
-                    src = block.get("source") or {}
-                    data = src.get("data") if isinstance(src, dict) else None
-                    documents.append({"index": len(documents), "title": block.get("title"), "data": data if isinstance(data, str) else ""})
-    last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
-    content = last.get("content")
-    if isinstance(content, str):
-        question = content
-    elif isinstance(content, list):
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                question = block["text"]
+    # document_index counts document blocks across the whole request, in
+    # order, those inside tool results included [C]
+    for i, block, nested in walk_blocks(messages):
+        if block.get("type") == "document":
+            src = block.get("source") or {}
+            data = src.get("data") if isinstance(src, dict) and src.get("type") == "text" else None
+            documents.append({"index": len(documents), "title": block.get("title"), "data": data if isinstance(data, str) else ""})
+    if messages:
+        question = text_of_question(messages[question_index(messages)])
     return documents, question
 
 
@@ -665,6 +669,687 @@ def pick_scenario(question):
 
 
 # --------------------------------------------------------------------------
+# Round 6: tool rounds. The validator below is written from the Messages API
+# documentation (platform.claude.com, read 2026-12-09), not from the app:
+#  [H] agents-and-tools/tool-use/handle-tool-calls: "add the response's
+#      content unchanged as an assistant message"; "one tool_result block for
+#      each tool_use block ... even if the tool failed"; "Send the request
+#      with the same tools as the first request"; tool_result fields
+#      tool_use_id / content (string or list of text, image, document,
+#      search_result blocks) / is_error; "the tool_result blocks must come
+#      FIRST in the content array. Any text must come AFTER all tool
+#      results"; no messages between the tool use and the tool result.
+#  [P] .../parallel-tool-use: all results of one turn in a single user message.
+#  [T] build-with-claude/thinking: pass thinking blocks back "complete and
+#      unmodified"; "the sequence of consecutive thinking blocks must match
+#      what the model generated ... can't rearrange, edit, or partially drop
+#      them"; one thinking configuration per assistant turn (a tool loop is
+#      one turn); forced tool use (tool_choice any/tool) is a 400 on Sonnet
+#      5.5 and Opus 5.5.
+#  [X] build-with-claude/preserved-thinking/prefix-checks and
+#      .../change-tools-or-instructions: on Sonnet 5.5, Opus 5.5 and Haiku
+#      5.5 a request fails the prefix check (possible 400, "bound to a
+#      different conversation") if system, tools or an earlier message
+#      changed after a thinking block was produced; cache_control,
+#      tool_choice, max_tokens, effort and thinking.display are not compared;
+#      "To turn tools off for one request, set tool_choice {type: none}, and
+#      keep tools as it was."
+#  [S] build-with-claude/search-results: search_result {type, source, title,
+#      content: [text blocks, non-empty]}, citations all-or-nothing per
+#      request; a tool_result holding a search_result holds only
+#      search_results; search_result_index counts every search_result block
+#      in the request in order, across messages and tool results.
+#  [C] build-with-claude/citations: documents can't mix citations enabled and
+#      disabled; document_index counts "the list of all documents in your
+#      original request" (read here: every document block in request order,
+#      tool results included - the page does not say so in words).
+#  [D] agents-and-tools/tool-use/define-tools: name ^[a-zA-Z0-9_-]{1,128}$,
+#      input_schema a JSON Schema object.
+#  [K] build-with-claude/prompt-caching: at most 4 cache breakpoints; a
+#      top-level cache_control (automatic caching) takes one more slot.
+# Problems with these rules are REQ-CHECK FAIL. What the round-6 contract
+# (ROUND6.md) adds on top - the four tools, the map, the limits, plain-text
+# earlier questions, where cache_control goes - is REQ-EXPECT FAIL.
+# --------------------------------------------------------------------------
+
+TOOL_NAMES = ("read_pages", "read_section", "search_document", "view_page")
+TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
+# outline titles of the fixture that occur in no page's text and in no
+# self-test question: their presence means the document map was sent
+MAP_PROBES = ("Rain Gauge Plate", "Harbour Timetable")
+MAX_TOOL_ROUNDS = 6
+CHARS_PER_TOKEN = 4.0            # a deliberately generous estimate
+PER_CALL_TOKENS = 15000
+PER_QUESTION_TOKENS = 60000
+SIZE_SLACK = 1.15
+TOOL_RESULT_TYPES = ("text", "image", "document", "search_result")
+IMAGE_MEDIA_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")
+TOOL_LOOPS = {}                  # question key -> state of its tool loop (see tool_loop_state)
+
+
+def strip_cache_control(obj):
+    """A copy without cache_control keys (they are not content [X][K])."""
+    if isinstance(obj, dict):
+        return {k: strip_cache_control(v) for k, v in obj.items() if k != "cache_control"}
+    if isinstance(obj, list):
+        return [strip_cache_control(v) for v in obj]
+    return obj
+
+
+def canon(obj):
+    return json.dumps(strip_cache_control(obj), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def first_difference(a, b, path="$"):
+    """Where two JSON values first differ (for the log), or None."""
+    if type(a) is not type(b):
+        return "%s: %s vs %s" % (path, type(a).__name__, type(b).__name__)
+    if isinstance(a, dict):
+        for k in sorted(set(a) | set(b)):
+            if k == "cache_control":
+                continue
+            if k not in a or k not in b:
+                return "%s.%s present only in %s" % (path, k, "the stored copy" if k in a else "the request")
+            d = first_difference(a[k], b[k], "%s.%s" % (path, k))
+            if d:
+                return d
+        return None
+    if isinstance(a, list):
+        types_a = [x.get("type") if isinstance(x, dict) else None for x in a]
+        types_b = [y.get("type") if isinstance(y, dict) else None for y in b]
+        if any(types_a) and types_a != types_b:
+            return "%s: blocks [%s] vs [%s]" % (path, ", ".join(map(str, types_a)), ", ".join(map(str, types_b)))
+        for i, (x, y) in enumerate(zip(a, b)):
+            d = first_difference(x, y, "%s[%d]" % (path, i))
+            if d:
+                return d
+        if len(a) != len(b):
+            return "%s: %d vs %d items" % (path, len(a), len(b))
+        return None
+    if a != b:
+        return "%s: %s vs %s" % (path, json.dumps(a, ensure_ascii=False)[:60], json.dumps(b, ensure_ascii=False)[:60])
+    return None
+
+
+def is_tool_result_message(message):
+    content = message.get("content") if isinstance(message, dict) else None
+    return (isinstance(message, dict) and message.get("role") == "user" and isinstance(content, list) and content
+            and isinstance(content[0], dict) and content[0].get("type") == "tool_result")
+
+
+def calls_tools(message):
+    content = message.get("content") if isinstance(message, dict) else None
+    return (isinstance(message, dict) and message.get("role") == "assistant" and isinstance(content, list)
+            and any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content))
+
+
+def question_index(messages):
+    """Index of the user message that asked the current question: the last
+    user message that neither starts with a tool_result nor follows an
+    assistant turn that called a tool (that one must carry the results,
+    however malformed). Its round: the number of assistant turns after it."""
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if (isinstance(m, dict) and m.get("role") == "user" and not is_tool_result_message(m)
+                and not (i > 0 and calls_tools(messages[i - 1]))):
+            return i
+    return 0
+
+
+def tool_round_of(messages):
+    q = question_index(messages)
+    return q, (len(messages) - 1 - q) // 2
+
+
+def text_of_question(message):
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return content
+    question = ""
+    for block in content or []:
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+            question = block["text"]
+    return question
+
+
+def walk_blocks(messages):
+    """(message index, block, inside_tool_result) for every content block in
+    request order, tool_result content included (nested in place)."""
+    for i, message in enumerate(messages):
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            yield i, block, False
+            if block.get("type") == "tool_result" and isinstance(block.get("content"), list):
+                for inner in block["content"]:
+                    if isinstance(inner, dict):
+                        yield i, inner, True
+
+
+def search_results_in(body):
+    """Every search_result block in request order [S], with its index."""
+    out = []
+    for i, block, nested in walk_blocks((body or {}).get("messages") or []):
+        if block.get("type") == "search_result":
+            texts = [b.get("text") if isinstance(b, dict) else None for b in block.get("content") or []]
+            out.append({"index": len(out), "message": i, "source": block.get("source"), "title": block.get("title"), "texts": texts})
+    return out
+
+
+def tool_specs(body):
+    """name -> (input_schema properties in order, required list)."""
+    specs = {}
+    for tool in (body or {}).get("tools") or []:
+        if isinstance(tool, dict) and isinstance(tool.get("name"), str):
+            schema = tool.get("input_schema") if isinstance(tool.get("input_schema"), dict) else {}
+            props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+            specs[tool["name"]] = (list(props.items()), list(schema.get("required") or []))
+    return specs
+
+
+def tool_input(body, name, ints=(), text=None):
+    """An input for tool `name` built from its declared schema, so the
+    scripts do not depend on the app's property names: integer properties
+    get `ints` in declaration order, the first string property gets `text`.
+    Returns (input or None, note)."""
+    specs = tool_specs(body)
+    if name not in specs:
+        return None, "the request offers no %s tool" % name
+    props, required = specs[name]
+    out = {}
+    int_values = list(ints)
+    for prop, schema in props:
+        ptype = schema.get("type") if isinstance(schema, dict) else None
+        if ptype in ("integer", "number") and int_values:
+            out[prop] = int_values.pop(0)
+        elif ptype == "string" and text is not None and not any(isinstance(v, str) for v in out.values()):
+            out[prop] = text
+    missing = [r for r in required if r not in out]
+    note = "" if not missing else "required properties not filled: %s" % ", ".join(missing)
+    return out, note
+
+
+def section_id_for(body, title, fallback):
+    """The map's id for an outline entry ("s2"), found next to its title."""
+    blob = canon({"system": (body or {}).get("system"), "messages": (body or {}).get("messages")})
+    i = blob.find(title)
+    if i < 0:
+        return fallback
+    # the nearest id before the title ("s2 Workshop Trades", "[s2] ...")
+    window = blob[max(0, i - 40):i]
+    ids = re.findall(r"(?<![A-Za-z0-9])(s\d+(?:\.\d+)*)(?![A-Za-z0-9])", window)
+    if ids:
+        return ids[-1]
+    # or the nearest one after it ("Workshop Trades (s2, pp. 3-4)")
+    ids = re.findall(r"(?<![A-Za-z0-9])(s\d+(?:\.\d+)*)(?![A-Za-z0-9])", blob[i + len(title):i + len(title) + 20])
+    return ids[0] if ids else fallback
+
+
+def map_present(body):
+    """The map of this question: in the system prompt or in the question's
+    own message (not an earlier question kept in the history)."""
+    messages = (body or {}).get("messages") or []
+    current = messages[question_index(messages)] if messages else None
+    blob = canon({"system": (body or {}).get("system"), "question": current})
+    return all(probe in blob for probe in MAP_PROBES)
+
+
+def tool_loop_state(key):
+    with COUNT_LOCK:
+        return TOOL_LOOPS.setdefault(key, {"responses": {}, "base": None, "requests": [], "fetched_chars": 0,
+                                           "results": [], "forced_round": None, "rounds_seen": 0, "map": None,
+                                           "tools": [], "notes": [], "errors": 0})
+
+
+def check_result_content(prefix, result, problems, expects, n_images):
+    """[H][S] rules for one tool_result; returns (text chars, images, kinds)."""
+    chars = 0
+    images = []
+    kinds = []
+    content = result.get("content")
+    for key in result:
+        if key not in ("type", "tool_use_id", "content", "is_error", "cache_control"):
+            problems.append("%s: unknown field %r in a tool_result" % (prefix, key))
+    if "is_error" in result and not isinstance(result.get("is_error"), bool):
+        problems.append("%s: is_error is not a boolean" % prefix)
+    if content is None:
+        kinds.append("empty")
+        return chars, images, kinds
+    if isinstance(content, str):
+        kinds.append("string")
+        if not content.strip():
+            expects.append("%s: empty result string" % prefix)
+        return len(content), images, kinds
+    if not isinstance(content, list):
+        problems.append("%s: content is neither a string nor a list" % prefix)
+        return chars, images, kinds
+    types = [b.get("type") if isinstance(b, dict) else None for b in content]
+    if "search_result" in types and any(t != "search_result" for t in types):
+        problems.append("%s: a tool_result that holds a search_result must hold only search_result blocks [S] (got %s)" % (prefix, ", ".join(map(str, types))))
+    for k, block in enumerate(content):
+        where = "%s.content[%d]" % (prefix, k)
+        btype = block.get("type") if isinstance(block, dict) else None
+        kinds.append(btype or "?")
+        if btype not in TOOL_RESULT_TYPES:
+            problems.append("%s: block type %r is not allowed in a tool_result (text, image, document, search_result) [H]" % (where, btype))
+            continue
+        if btype == "text":
+            text = block.get("text")
+            if not isinstance(text, str) or not text.strip():
+                problems.append("%s: empty text block" % where)
+            else:
+                chars += len(text)
+            if block.get("citations"):
+                problems.append("%s: text block with citations in a user turn" % where)
+        elif btype == "search_result":
+            if not isinstance(block.get("source"), str) or not block["source"]:
+                problems.append("%s: search_result without a source string [S]" % where)
+            if not isinstance(block.get("title"), str):
+                problems.append("%s: search_result without a title string [S]" % where)
+            inner = block.get("content")
+            if not isinstance(inner, list) or not inner:
+                problems.append("%s: search_result content is not a non-empty list [S]" % where)
+                inner = []
+            for m, tb in enumerate(inner):
+                if not (isinstance(tb, dict) and tb.get("type") == "text" and isinstance(tb.get("text"), str) and tb["text"].strip()):
+                    problems.append("%s.content[%d]: search_result content must be non-empty text blocks [S]" % (where, m))
+                else:
+                    chars += len(tb["text"])
+            cit = block.get("citations")
+            if cit is not None and not (isinstance(cit, dict) and isinstance(cit.get("enabled"), bool)):
+                problems.append("%s: citations is not {enabled: bool} [S]" % where)
+        elif btype == "image":
+            src = block.get("source") if isinstance(block.get("source"), dict) else {}
+            if src.get("type") != "base64" or src.get("media_type") not in IMAGE_MEDIA_TYPES or not isinstance(src.get("data"), str):
+                problems.append("%s: image source is not {type: base64, media_type: image/..., data: str}" % where)
+            else:
+                info = inspect_jpeg(src["data"]) if src["media_type"] == "image/jpeg" else {"error": None, "width": 0, "height": 0, "bytes": len(src["data"]) * 3 // 4, "data": b""}
+                if info["error"]:
+                    problems.append("%s: image data: %s" % (where, info["error"]))
+                images.append(info)
+        elif btype == "document":
+            src = block.get("source") if isinstance(block.get("source"), dict) else {}
+            stype = src.get("type")
+            if stype == "text":
+                if src.get("media_type") != "text/plain" or not isinstance(src.get("data"), str) or not src["data"].strip():
+                    problems.append("%s: text document source is not {type: text, media_type: text/plain, data: non-empty}" % where)
+                else:
+                    chars += len(src["data"])
+            elif stype == "content":
+                inner = src.get("content")
+                if not isinstance(inner, list) or not inner:
+                    problems.append("%s: content document without content blocks" % where)
+                else:
+                    chars += sum(len(b.get("text") or "") for b in inner if isinstance(b, dict))
+            elif stype != "base64":
+                problems.append("%s: document source type %r" % (where, stype))
+    return chars, images, kinds
+
+
+def validate_tool_loop(body, key, n, scenario):
+    """All round-6 checks of one request. Returns (problems, expects, info, state)."""
+    problems, expects, info = [], [], []
+    messages = body.get("messages") or []
+    q, rnd = tool_round_of(messages)
+    state = tool_loop_state(key)
+    tools = body.get("tools")
+    tool_choice = body.get("tool_choice")
+    passages_only = bool(re.search(r"SKEXPECT-NOTOOLS\b", text_of_question(messages[q]) if messages else ""))
+
+    # [D] tool definitions
+    names = []
+    if tools is not None:
+        if not isinstance(tools, list) or not tools:
+            problems.append("tools is not a non-empty list")
+        else:
+            for t, tool in enumerate(tools):
+                if not isinstance(tool, dict):
+                    problems.append("tools[%d] is not an object" % t)
+                    continue
+                name = tool.get("name")
+                if not isinstance(name, str) or not TOOL_NAME_RE.match(name):
+                    problems.append("tools[%d].name %r does not match ^[a-zA-Z0-9_-]{1,128}$ [D]" % (t, name))
+                names.append(name)
+                schema = tool.get("input_schema")
+                if not isinstance(schema, dict) or schema.get("type") != "object":
+                    problems.append("tools[%d] (%s): input_schema is not a JSON Schema object with type object [D]" % (t, name))
+                if not isinstance(tool.get("description"), str) or not tool["description"].strip():
+                    expects.append("tools[%d] (%s): no description" % (t, name))
+            if len(set(names)) != len(names):
+                problems.append("tool names are not unique: %s" % ", ".join(map(str, names)))
+    if tool_choice is not None:
+        ttype = tool_choice.get("type") if isinstance(tool_choice, dict) else None
+        if ttype in ("any", "tool"):
+            problems.append("tool_choice %s forces tool use: a 400 on Sonnet 5.5 and Opus 5.5 with thinking [T]" % ttype)
+        elif ttype not in ("auto", "none"):
+            problems.append("tool_choice has an unexpected shape: %r" % (tool_choice,))
+        if tools is None and ttype != "none":
+            problems.append("tool_choice is sent without tools")
+
+    # [K] cache_control
+    def count_marks(obj):
+        c = 0
+        if isinstance(obj, dict):
+            if "cache_control" in obj:
+                c += 1
+            for v in obj.values():
+                c += count_marks(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                c += count_marks(v)
+        return c
+    block_marks = count_marks({k: v for k, v in body.items() if k != "cache_control"})
+    top_mark = "cache_control" in body
+    if block_marks + (1 if top_mark else 0) > 4:
+        problems.append("%d block-level cache_control markers%s: more than 4 breakpoints [K]" % (block_marks, " plus a top-level one" if top_mark else ""))
+    if top_mark and not (isinstance(body["cache_control"], dict) and body["cache_control"].get("type") == "ephemeral"):
+        problems.append("top-level cache_control is not {type: ephemeral}: %r" % (body["cache_control"],))
+    if block_marks:
+        expects.append("%d block-level cache_control marker(s); the contract sends at most a top-level one" % block_marks)
+    if top_mark and rnd == 0:
+        expects.append("top-level cache_control on the first request of a question (the contract sends it from the second round on)")
+
+    # the contract: map and tools in More When Needed, neither in Passages Only
+    has_map = map_present(body)
+    if passages_only:
+        if tools is not None or tool_choice is not None:
+            expects.append("Passages Only (SKEXPECT-NOTOOLS): tools/tool_choice are sent")
+        if has_map:
+            expects.append("Passages Only (SKEXPECT-NOTOOLS): the document map is sent")
+    else:
+        if set(names) != set(TOOL_NAMES):
+            expects.append("tools are [%s], expected exactly %s (the fixture has an outline)" % (", ".join(map(str, names)), ", ".join(TOOL_NAMES)))
+        if not has_map:
+            expects.append("no document map (outline titles %s not found in the request)" % " / ".join(MAP_PROBES))
+
+    # the contract: earlier questions are plain text
+    for i in range(q):
+        content = messages[i].get("content") if isinstance(messages[i], dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") in ("tool_use", "tool_result", "thinking", "redacted_thinking"):
+                expects.append("messages[%d] (an earlier question) holds a %s block; earlier questions go as plain text" % (i, block["type"]))
+
+    # the current turn: messages[q+1:] are (assistant, tool results) pairs
+    known = state["responses"]
+    all_ids = []
+    fetched_now = 0
+    images_now = 0
+    results_now = []
+    for k in range(rnd):
+        a = messages[q + 1 + 2 * k] if q + 1 + 2 * k < len(messages) else None
+        u = messages[q + 2 + 2 * k] if q + 2 + 2 * k < len(messages) else None
+        where = "messages[%d]" % (q + 1 + 2 * k)
+        if not isinstance(a, dict) or a.get("role") != "assistant" or not isinstance(a.get("content"), list):
+            problems.append("%s: expected the replayed assistant turn (a content list)" % where)
+            continue
+        content = a["content"]
+        for b, block in enumerate(content):
+            btype = block.get("type") if isinstance(block, dict) else None
+            if btype in ("thinking", "redacted_thinking"):
+                field = "signature" if btype == "thinking" else "data"
+                if not isinstance(block.get(field), str) or not block[field]:
+                    problems.append("%s.content[%d]: %s block without its %s [T]" % (where, b, btype, field))
+            elif btype not in ("text", "tool_use"):
+                problems.append("%s.content[%d]: unexpected block type %r in a replayed assistant turn" % (where, b, btype))
+        stored = known.get(k)
+        if stored is None:
+            info.append("%s: no stored response for round %d of this question (server restarted?)" % (where, k))
+        else:
+            diff = first_difference(stored, strip_cache_control(content))
+            if diff:
+                problems.append("%s: the assistant turn of round %d is not replayed unchanged [H][T][X]: %s" % (where, k, diff))
+        uses = [blk for blk in content if isinstance(blk, dict) and blk.get("type") == "tool_use"]
+        ids = [blk.get("id") for blk in uses]
+        all_ids += ids
+        if not uses:
+            problems.append("%s: an assistant turn inside the loop without tool_use (nothing to continue)" % where)
+        uwhere = "messages[%d]" % (q + 2 + 2 * k)
+        if not isinstance(u, dict) or u.get("role") != "user" or not isinstance(u.get("content"), list):
+            problems.append("%s: expected the user message with the tool results right after the tool use [H]" % uwhere)
+            continue
+        seen_other = False
+        got = []
+        for b, block in enumerate(u["content"]):
+            btype = block.get("type") if isinstance(block, dict) else None
+            if btype == "tool_result":
+                if seen_other:
+                    problems.append("%s.content[%d]: tool_result after a %s block; tool results come first [H]" % (uwhere, b, seen_other))
+                got.append(block.get("tool_use_id"))
+                chars, imgs, kinds = check_result_content("%s.content[%d]" % (uwhere, b), block, problems, expects, images_now)
+                use = next((x for x in uses if x.get("id") == block.get("tool_use_id")), {})
+                fetched_now += chars
+                images_now += len(imgs)
+                is_error = block.get("is_error") is True
+                results_now.append({"round": k, "name": use.get("name"), "input": use.get("input"), "error": is_error,
+                                    "chars": chars, "images": len(imgs), "kinds": kinds,
+                                    "image_sizes": ["%dx%d" % (im["width"], im["height"]) for im in imgs]})
+                if chars > PER_CALL_TOKENS * CHARS_PER_TOKEN * SIZE_SLACK:
+                    expects.append("%s.content[%d]: %d characters (about %d tokens) in one tool result; the limit is about %d tokens" % (uwhere, b, chars, chars / CHARS_PER_TOKEN, PER_CALL_TOKENS))
+                if is_error and not isinstance(block.get("content"), str):
+                    expects.append("%s.content[%d]: an is_error result whose content is not a plain string (the contract)" % (uwhere, b))
+                if not is_error and use.get("name") in ("read_pages", "read_section", "search_document") and "search_result" not in kinds and "string" not in kinds:
+                    expects.append("%s.content[%d]: %s result without search_result blocks (the contract makes fetched text citable with search_result)" % (uwhere, b, use.get("name")))
+                if not is_error and use.get("name") == "view_page" and not imgs:
+                    expects.append("%s.content[%d]: view_page result without an image" % (uwhere, b))
+            else:
+                seen_other = seen_other or btype
+        missing = [i for i in ids if i not in got]
+        extra = [i for i in got if i not in ids]
+        dupes = sorted(set(i for i in got if got.count(i) > 1))
+        if missing:
+            problems.append("%s: no tool_result for tool_use id(s) %s [H]" % (uwhere, ", ".join(map(str, missing))))
+        if extra:
+            problems.append("%s: tool_result for unknown tool_use id(s) %s [H]" % (uwhere, ", ".join(map(str, extra))))
+        if dupes:
+            problems.append("%s: more than one tool_result for %s [H]" % (uwhere, ", ".join(map(str, dupes))))
+    if len(messages) != q + 1 + 2 * rnd:
+        problems.append("the request does not end with a user message after the current turn's rounds")
+
+    # [S][C] citation settings are all-or-nothing per request
+    sr_settings = set()
+    doc_settings = set()
+    for i, block, nested in walk_blocks(messages):
+        if block.get("type") == "search_result":
+            sr_settings.add(bool((block.get("citations") or {}).get("enabled")))
+        elif block.get("type") == "document":
+            doc_settings.add(bool((block.get("citations") or {}).get("enabled")))
+    if len(sr_settings) > 1:
+        problems.append("search_result blocks mix citations enabled and disabled [S]")
+    if len(doc_settings) > 1:
+        problems.append("document blocks mix citations enabled and disabled [C]")
+    if sr_settings == {False}:
+        expects.append("search_result blocks have citations disabled (tool-fetched text must be citable)")
+
+    # [X] append-only within the turn: system, tools, every earlier message
+    base = {"system": body.get("system"), "tools": tools, "thinking_type": (body.get("thinking") or {}).get("type") if isinstance(body.get("thinking"), dict) else None,
+            "messages": messages[:q + 1]}
+    if rnd == 0:
+        with COUNT_LOCK:
+            state.update({"responses": {}, "base": canon(base), "requests": [], "fetched_chars": 0, "results": [],
+                          "forced_round": None, "rounds_seen": 0, "map": has_map, "tools": names, "notes": [], "errors": 0})
+    else:
+        stored_base = state.get("base")
+        if stored_base is None:
+            info.append("no first request stored for this question (server restarted?)")
+        else:
+            old = json.loads(stored_base)
+            for part in ("system", "tools", "messages"):
+                d = first_difference(old[part], strip_cache_control(base[part]))
+                if d:
+                    problems.append("%s differs from the first request of this question [X][H] (a changed prefix invalidates the thinking after it): %s" % (part, d))
+            if old["thinking_type"] != base["thinking_type"]:
+                problems.append("thinking type changed within one assistant turn (%s -> %s) [T]" % (old["thinking_type"], base["thinking_type"]))
+        prev = state["requests"][-1] if state["requests"] else None
+        if prev is not None:
+            prev_messages = json.loads(prev)
+            if len(prev_messages) == len(messages) and canon(prev_messages) == canon(messages):
+                info.append("the same messages as the previous request: a retry of round %d" % rnd)
+            elif len(prev_messages) >= len(messages):
+                problems.append("the request has %d messages, not more than the previous round's %d, and they differ" % (len(messages), len(prev_messages)))
+            else:
+                d = first_difference(prev_messages, strip_cache_control(messages[:len(prev_messages)]))
+                if d:
+                    problems.append("an earlier message changed since the previous round [X]: %s" % d)
+    with COUNT_LOCK:
+        state["requests"].append(canon(messages))
+        state["rounds_seen"] = max(state["rounds_seen"], rnd + 1)
+        state["results"] = results_now
+        state["fetched_chars"] = fetched_now
+        state["map"] = has_map
+
+    # the contract: limits
+    forced = isinstance(tool_choice, dict) and tool_choice.get("type") == "none"
+    if forced:
+        with COUNT_LOCK:
+            state["forced_round"] = rnd
+        if tools is None:
+            problems.append("tool_choice none without tools")
+        if rnd < MAX_TOOL_ROUNDS - 1:
+            info.append("tool_choice none at round %d (before the limit)" % rnd)
+    elif tools is None and rnd > 0:
+        problems.append("round %d of a tool loop is sent without tools; keep tools and send tool_choice none to stop tool use [X][H]" % rnd)
+    if rnd >= MAX_TOOL_ROUNDS and not forced:
+        expects.append("round %d (after %d tool rounds) still allows tool use; the limit is %d rounds" % (rnd, rnd, MAX_TOOL_ROUNDS))
+    if rnd > MAX_TOOL_ROUNDS:
+        expects.append("%d tool rounds in one question; at most %d" % (rnd, MAX_TOOL_ROUNDS))
+    if fetched_now > PER_QUESTION_TOKENS * CHARS_PER_TOKEN * SIZE_SLACK:
+        expects.append("%d characters (about %d tokens) fetched in this question; the limit is about %d tokens" % (fetched_now, fetched_now / CHARS_PER_TOKEN, PER_QUESTION_TOKENS))
+    question_images = sum(1 for b in (messages[q].get("content") or []) if isinstance(b, dict) and b.get("type") == "image") if isinstance(messages[q].get("content"), list) else 0
+    if question_images + images_now > MAX_IMAGES:
+        expects.append("%d images in the request (%d with the question, %d from view_page); at most %d" % (question_images + images_now, question_images, images_now, MAX_IMAGES))
+    info.append("round=%d forced=%s tools=[%s] map=%s fetched_chars=%d tool_images=%d results=%s" % (
+        rnd, "yes" if forced else "no", ",".join(map(str, names)), "yes" if has_map else "no", fetched_now, images_now,
+        ";".join("%s%s:%s%s" % (r["name"], json.dumps(r["input"], sort_keys=True, separators=(",", ":")), "ERROR" if r["error"] else "ok",
+                                "/" + "+".join(r["kinds"])) for r in results_now) or "-"))
+    return problems, expects, info, state, rnd, forced
+
+
+class SearchCiter:
+    """Citations into search_result blocks [S] (search_result_location),
+    falling back to the document citer for passages sent with the question."""
+
+    def __init__(self, body, doc_citer, prefer_from_message=None):
+        self.results = search_results_in(body)
+        self.doc_citer = doc_citer
+        self.prefer = prefer_from_message
+
+    def available(self):
+        return len(self.results) + self.doc_citer.available()
+
+    def citation(self, keyword=None):
+        if keyword and keyword.startswith("doc:"):
+            return self.doc_citer.citation(keyword[4:])
+        candidates = []
+        for sr in self.results:
+            for b, text in enumerate(sr["texts"]):
+                if isinstance(text, str) and text.strip():
+                    candidates.append((sr, b, text))
+        if not candidates:
+            return self.doc_citer.citation(keyword)
+        choice = None
+        if keyword:
+            # the newest matching block first: what the last tool call fetched
+            for sr, b, text in reversed(candidates):
+                if keyword.lower() in text.lower():
+                    choice = (sr, b, text)
+                    break
+        if choice is None:
+            choice = candidates[-1]
+        sr, b, text = choice
+        return {"type": "search_result_location", "cited_text": text, "source": sr["source"], "title": sr["title"],
+                "search_result_index": sr["index"], "start_block_index": b, "end_block_index": b + 1}
+
+
+def describe_citation(cit):
+    if cit.get("type") == "search_result_location":
+        return "%s@sr%d:b%d-%d" % (cit.get("title"), cit["search_result_index"], cit["start_block_index"], cit["end_block_index"])
+    if cit.get("type") == "content_block_location":
+        return "%s@%d:b%d-%d" % (cit.get("document_title"), cit["document_index"], cit["start_block_index"], cit["end_block_index"])
+    return "%s@%d:%d-%d" % (cit.get("document_title"), cit["document_index"], cit["start_char_index"], cit["end_char_index"])
+
+
+# The tool scripts. Each round is a function (body, round) -> a dict:
+#   {"note": text before the tool call (or None), "note_seconds": pacing,
+#    "pause_before_tools": s, "calls": [(tool name, ints, text)],
+#    "answer": segments for the final answer (instead of calls),
+#    "wait": seconds before the response starts}
+LONG_NOTE = ("Before I answer I want to be sure of the details, so here is what I already know from the passages: "
+             "the arctic terns make the longest migration of any bird, from the Arctic to the Antarctic and back, and they "
+             "find their way with the sun, the stars and the magnetic field. Young birds often make their first journey "
+             "alone. What I do not have yet is the page itself, which should say how far the round trip is and why the "
+             "stopover sites matter, so I am reading page five now.")
+SHORT_NOTE = "Let me read pages 2 and 3 first."
+SELECTABLE_NOTE = ("Let me look this up properly. I will read the pages on the pendulum clock first, because the passages "
+                   "mention the escapement and the gridiron pendulum but not how the weight drives the train; the page "
+                   "itself should say. This note is long enough to scroll and select in, and short enough to be taken back.")
+
+
+def tool_script(scenario, body, rnd, forced):
+    if scenario == "TOOLONE":
+        if rnd == 0:
+            return {"note": SHORT_NOTE, "calls": [("read_pages", (2, 3), None)]}
+        return {"wait": 1.5, "answer": [("text", "Glaciers grind U-shaped troughs and leave terminal moraines where they stop."), ("cite", "terminal moraine"),
+                                        ("text", " The bakery's sourdough starter is fed flour and water every day."), ("cite", "sourdough starter")]}
+    if scenario == "TOOLTWO":
+        if rnd == 0:
+            return {"calls": [("read_section", (), section_id_for(body, "Workshop Trades", "s2"))]}
+        if rnd == 1:
+            # a progress-update thinking block right before the tool calls [T]
+            return {"note": "Now the clock maker's trick and the lighthouse.", "progress_update": True,
+                    "calls": [("search_document", (), "gridiron"), ("read_pages", (1, 1), None)]}
+        return {"answer": [("text", "Harrison's gridiron pendulum combined brass and steel rods so their expansions cancelled out."), ("cite", "gridiron"),
+                           ("text", " The lighthouse burned whale oil for its first twenty years."), ("cite", "whale oil")]}
+    if scenario == "TOOLVIEW":
+        if rnd == 0:
+            return {"calls": [("view_page", (7,), None)]}
+        return {"answer": [("text", "The chart on page 7 shows that November is the wettest month at Kestrel Bay, with about 160 mm of rain.")]}
+    if scenario == "TOOLBAD":
+        if rnd == 0:
+            # a redacted_thinking block, which arrives whole [T][streaming]
+            return {"redacted": True, "calls": [("read_pages", (50, 60), None)]}
+        if rnd == 1:
+            return {"calls": [("read_pages", (4, 4), None)]}
+        return {"answer": [("text", "The escapement releases the gear train one tooth at a time and pushes the pendulum on every swing."), ("cite", "escapement")]}
+    if scenario == "TOOLLIMIT":
+        if forced or rnd > MAX_TOOL_ROUNDS + 1:
+            return {"answer": [("text", "I read as much as I was allowed; the tea page says green tea wants water well below boiling."), ("cite", "green tea")]}
+        page = rnd % 6 + 1
+        return {"calls": [("read_pages", (page, page), None)]}
+    if scenario == "TOOLLONGNOTE":
+        if rnd == 0:
+            return {"note": LONG_NOTE, "note_seconds": 1.2, "calls": [("read_pages", (5, 5), None)]}
+        return {"answer": [("text", "The round trip is more than seventy thousand kilometres every year."), ("cite", "seventy thousand"),
+                           ("text", " Stopover sites such as estuaries let the birds rest and refuel."), ("cite", "Stopover sites")]}
+    if scenario == "TOOLNOTE":
+        if rnd == 0:
+            return {"note": SELECTABLE_NOTE, "note_seconds": 1.5, "pause_before_tools": 3.0, "calls": [("read_pages", (4, 4), None)]}
+        return {"answer": [("text", "The weight that drives the clock is wound up once a week; as it descends it turns the great wheel."), ("cite", "great wheel")]}
+    if scenario == "TOOLSLOW":
+        if rnd == 0:
+            return {"note": "Reading the tea page.", "calls": [("read_pages", (6, 6), None)]}
+        return {"wait": 8.0, "answer": [("text", "Green tea is brewed below boiling."), ("cite", "green tea")]}
+    return None
+
+
+TOOL_SCENARIOS = {
+    "TOOLONE": "one tool round: a short note (taken back), read_pages(2,3); the answer cites the fetched pages",
+    "TOOLTWO": "read_section(Workshop Trades), then search_document + read_pages in parallel, then an answer citing both",
+    "TOOLVIEW": "view_page(7) (an image comes back), then an answer about the chart",
+    "TOOLBAD": "read_pages(50,60) (expects an is_error result), then read_pages(4,4), then an answer",
+    "TOOLLIMIT": "calls read_pages every round until tool_choice none, then answers",
+    "TOOLLONGNOTE": "a note over 400 characters before read_pages(5,5) (kept in the answer), then the answer",
+    "TOOLNOTE": "a ~350-character note streamed slowly, a 3 s pause, then read_pages(4,4) (the note is taken back)",
+    "TOOLSLOW": "read_pages(6,6), then the follow-up response waits 8 s before it starts (Esc during a tool round)",
+}
+
+
+SCENARIOS.update(TOOL_SCENARIOS)
+
+
+# --------------------------------------------------------------------------
 # HTTP handler
 # --------------------------------------------------------------------------
 
@@ -775,10 +1460,15 @@ class Handler(BaseHTTPRequestHandler):
                 page_prompt = QUESTION_PAGE_PROMPT.get(prompt_key) if prompt_key is not None else None
                 history_pages = QUESTION_HISTORY_PAGES.get(prompt_key) if prompt_key is not None else None
                 beacons = len(BEACONS)
+                loop_key = next((k for k in TOOL_LOOPS if needle and needle in k), None)
+                loop = TOOL_LOOPS.get(loop_key) if loop_key is not None else None
+                tool_loop = None if loop is None else {"rounds": loop["rounds_seen"], "forced_round": loop["forced_round"], "map": loop["map"],
+                                                       "tools": loop["tools"], "results": loop["results"], "fetched_chars": loop["fetched_chars"]}
             # images: page labels of the images in the latest request for the question
             data = json.dumps({"contains": needle, "count": count, "images": images or [],
                                "image_problems": image_problems or [], "image_sizes": image_sizes or [],
-                               "page_prompt": page_prompt, "history_pages": history_pages, "beacons": beacons}).encode("utf-8")
+                               "page_prompt": page_prompt, "history_pages": history_pages, "beacons": beacons,
+                               "tool_loop": tool_loop}).encode("utf-8")
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(data)))
@@ -828,10 +1518,17 @@ class Handler(BaseHTTPRequestHandler):
         doc_chars = sum(len(d["data"]) for d in documents)
         log("REQ-SUMMARY #%d effort=%s max_tokens=%s documents=%d doc_chars=%d last_user_text=%r"
             % (n, effort, max_tokens, len(documents), doc_chars, (question or "")[:120]))
-        if isinstance(body, dict) and "tools" in body:
-            problems.append("tools is sent (%d); pages travel as <skim_page> sections in the text, never as a tool" % len(body.get("tools") or []))
-        if isinstance(body, dict) and "tool_choice" in body:
-            problems.append("tool_choice is sent")
+        self.tool_round, self.tool_forced = 0, False
+        if isinstance(body, dict) and isinstance(body.get("messages"), list) and body["messages"]:
+            try:
+                loop_problems, loop_expects, loop_info, _, self.tool_round, self.tool_forced = validate_tool_loop(body, key, n, scenario)
+            except Exception as exc:  # noqa: BLE001 - a malformed request must not stop the server
+                loop_problems, loop_expects, loop_info = ["the tool-loop validator could not read this request (%r)" % exc], [], []
+            problems += loop_problems
+            for line in loop_info:
+                log("TOOLS #%d %s" % (n, line))
+            for line in loop_expects:
+                log("REQ-EXPECT FAIL #%d %s" % (n, line))
         prompt = page_prompt_present(body)
         history = history_sections(body)
         with COUNT_LOCK:
@@ -914,7 +1611,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- scenarios
 
-    def start_stream(self, body):
+    def start_stream(self, body, signature="EqQBCgIYAhIMskaskreplay"):
         self.send_response(200)
         self.send_header("content-type", "text/event-stream; charset=utf-8")
         self.send_header("cache-control", "no-cache")
@@ -933,7 +1630,7 @@ class Handler(BaseHTTPRequestHandler):
         self.event("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}})
         self.event("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": ""}})
         pause(0.3)
-        self.event("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "EqQBCgIYAhIMskaskreplay"}})
+        self.event("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": signature}})
         self.event("content_block_stop", {"type": "content_block_stop", "index": 0})
         self.event("ping", {"type": "ping"})
         self.block_index = 1
@@ -968,7 +1665,7 @@ class Handler(BaseHTTPRequestHandler):
                 cit = citer.citation(keyword)
                 if cit is not None:
                     self.event("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "citations_delta", "citation": cit}})
-                    self.cited.append("%s@%d:%d-%d" % (cit["document_title"], cit["document_index"], cit["start_char_index"], cit["end_char_index"]))
+                    self.cited.append(describe_citation(cit))
             self.event("content_block_stop", {"type": "content_block_stop", "index": idx})
         return sent
 
@@ -996,7 +1693,7 @@ class Handler(BaseHTTPRequestHandler):
                 cit = citer.citation(keyword)
                 if cit is not None:
                     self.event("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "citations_delta", "citation": cit}})
-                    self.cited.append("%s@%d:%d-%d" % (cit["document_title"], cit["document_index"], cit["start_char_index"], cit["end_char_index"]))
+                    self.cited.append(describe_citation(cit))
             self.event("content_block_stop", {"type": "content_block_stop", "index": idx})
         return sent
 
@@ -1044,6 +1741,82 @@ class Handler(BaseHTTPRequestHandler):
         if self.cited:
             log("CITED #%d %s" % (n, " ".join(self.cited)))
         return True
+
+    def run_tool_scenario(self, n, scenario, documents, body):
+        """One response of a tool script: tool calls (thinking, optional
+        note, tool_use blocks streamed as input_json_delta, stop_reason
+        tool_use) or the final answer citing what the tools returned."""
+        rnd, forced = self.tool_round, self.tool_forced
+        key = question_key(text_of_question(body["messages"][question_index(body["messages"])]))
+        state = tool_loop_state(key)
+        step = tool_script(scenario, body, rnd, forced) or {"answer": [("text", "Done.")]}
+        if forced and "calls" in step:
+            # under tool_choice none the API answers; so does this script
+            step = {"answer": [("text", "I have to answer with what I have read so far.")]}
+        if step.get("wait"):
+            pause(step["wait"])
+        signature = "EqQBskaskreplay%s" % self.request_id.replace("_", "")
+        self.start_stream(body, signature)
+        content = [{"type": "thinking", "thinking": "", "signature": signature}]
+        if step.get("redacted"):
+            # arrives whole in content_block_start, no deltas
+            block = {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpPkNRj2YfWXGmKDxH4mPnZ5sQ7vB5URj" + self.request_id.replace("_", "")}
+            idx = self.block_index
+            self.block_index += 1
+            self.event("content_block_start", {"type": "content_block_start", "index": idx, "content_block": block})
+            self.event("content_block_stop", {"type": "content_block_stop", "index": idx})
+            content.append(block)
+        if "answer" in step:
+            citer = SearchCiter(body, Citer(documents, seed=n))
+            sent = self.stream_answer(step["answer"], citer, 1.2)
+            self.finish_stream("end_turn", sent // 4)
+            log("TOOL-ANSWER #%d scenario=%s round=%d forced=%s search_results=%d citations=%d [%s]" % (
+                n, scenario, rnd, "yes" if forced else "no", len(citer.results), len(self.cited), " ".join(self.cited)))
+            return
+        if step.get("note"):
+            note = step["note"]
+            pieces = [p + " " for p in note.split(" ")[:-1]] + [note.split(" ")[-1]]
+            self.stream_pieces([(pieces, [])], None, float(step.get("note_seconds", 0.3)) / max(len(pieces), 1))
+            content.append({"type": "text", "text": note})
+        if step.get("pause_before_tools"):
+            pause(step["pause_before_tools"])
+        if step.get("progress_update"):
+            # display omitted: an empty thinking_delta, then its own signature
+            update_signature = signature + "pu"
+            idx = self.block_index
+            self.block_index += 1
+            self.event("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "thinking", "thinking": "", "signature": ""}})
+            self.event("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "thinking_delta", "thinking": ""}})
+            self.event("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "signature_delta", "signature": update_signature}})
+            self.event("content_block_stop", {"type": "content_block_stop", "index": idx})
+            content.append({"type": "thinking", "thinking": "", "signature": update_signature})
+        calls = []
+        for c, (name, ints, text) in enumerate(step.get("calls") or []):
+            tool_in, why = tool_input(body, name, ints, text)
+            if tool_in is None:
+                log("REQ-EXPECT FAIL #%d %s: cannot call it" % (n, why))
+                continue
+            if why:
+                log("TOOLS #%d WARN %s: %s" % (n, name, why))
+            tool_id = "toolu_skask%04d%02d" % (n, c)
+            idx = self.block_index
+            self.block_index += 1
+            self.event("content_block_start", {"type": "content_block_start", "index": idx,
+                                               "content_block": {"type": "tool_use", "id": tool_id, "name": name, "input": {}}})
+            self.event("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": ""}})
+            raw = json.dumps(tool_in)
+            for start in range(0, len(raw), 7):
+                self.event("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": raw[start:start + 7]}})
+                pause(0.02)
+            self.event("content_block_stop", {"type": "content_block_stop", "index": idx})
+            content.append({"type": "tool_use", "id": tool_id, "name": name, "input": tool_in})
+            calls.append("%s%s" % (name, raw))
+        with COUNT_LOCK:
+            state["responses"][rnd] = content
+            if step.get("note"):
+                state["notes"].append(step["note"])
+        self.finish_stream("tool_use" if calls else "end_turn", 40 + 10 * len(calls))
+        log("TOOL-CALLS #%d scenario=%s round=%d note=%d chars calls=[%s]" % (n, scenario, rnd, len(step.get("note") or ""), "; ".join(calls)))
 
     def finish_stream(self, stop_reason, output_tokens, stop_details=None):
         delta = {"stop_reason": stop_reason, "stop_sequence": None}
@@ -1097,6 +1870,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
 
+        if scenario in TOOL_SCENARIOS:
+            self.run_tool_scenario(n, scenario, documents, body)
+            return
         self.start_stream(body)
         if scenario == "MIDERRRETRY" and self.attempt == 1:
             pause(0.3)

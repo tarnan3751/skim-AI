@@ -12,7 +12,10 @@
 #  top edge and an arrow to the displayed top left corner, so a wrongly
 #  rotated, mirrored or cropped rendering is obvious. The six text pages come
 #  first and are unchanged, so retrieval, the replay server's citations and the citation mapper
-#  have something to find. Pure Python, standard library only, deterministic
+#  have something to find. Round 6: an outline (table of contents) with four
+#  top-level entries of two children each, for read_section; its titles are
+#  words that appear on no page ("Workshop Trades", ...), so the replay
+#  server can tell whether the document map was sent. Pure Python, standard library only, deterministic
 #  (same bytes on every run). Standard Helvetica with WinAnsiEncoding, ASCII
 #  text only, so PDFKit and other extractors read the text back exactly.
 #
@@ -65,6 +68,17 @@ PAGES = [
       "Black tea is fully oxidised before it is dried. It tolerates boiling water and a steeping time of three to five minutes, which gives a stronger, darker cup.",
       "In the gongfu method a small clay pot is packed with leaves and the tea is steeped many times for a few seconds each. Each infusion tastes slightly different from the one before.",
       "Water quality matters as much as the leaves. Soft water with little dissolved mineral content lets the aroma of the tea come through clearly."]),
+]
+
+
+# The outline: (title, first page index, [(child title, page index), ...]).
+# No title occurs in any page's text. Top-level ranges: s1 pages 1-2,
+# s2 pages 3-4, s3 pages 5-6, s4 pages 7-8 (1-based).
+OUTLINE = [
+    ("Coastal Watch", 0, [("Keepers of the Light", 0), ("Ice Ages Remembered", 1)]),
+    ("Workshop Trades", 2, [("Ovens Before Dawn", 2), ("Escapements and Weights", 3)]),
+    ("Field Notes", 4, [("Long Flights", 4), ("Leaf and Water", 5)]),
+    ("Plates and Notices", 6, [("Rain Gauge Plate", 6), ("Harbour Timetable", 7)]),
 ]
 
 
@@ -197,7 +211,32 @@ def build_pdf():
                 "/Resources << /Font << /F1 %d 0 R /F2 %d 0 R >> >> /Contents %d 0 R >>"
                 % ((pages, PAGE_WIDTH, PAGE_HEIGHT) + ROTATED_CROP + (font_regular, font_bold, content))).encode("ascii"))
     page_ids.append(page)
-    objects[catalog - 1] = ("<< /Type /Catalog /Pages %d 0 R >>" % pages).encode("ascii")
+    # the outline: every entry open, each pointing at its page with /Fit
+    outlines = add(None)
+    top_ids = [add(None) for _ in OUTLINE]
+    child_ids = [[add(None) for _ in children] for _, _, children in OUTLINE]
+    for i, (title, page_index, children) in enumerate(OUTLINE):
+        fields = ["/Title (%s)" % pdf_escape(title), "/Parent %d 0 R" % outlines,
+                  "/Dest [%d 0 R /Fit]" % page_ids[page_index]]
+        if i > 0:
+            fields.append("/Prev %d 0 R" % top_ids[i - 1])
+        if i < len(OUTLINE) - 1:
+            fields.append("/Next %d 0 R" % top_ids[i + 1])
+        if children:
+            fields += ["/First %d 0 R" % child_ids[i][0], "/Last %d 0 R" % child_ids[i][-1], "/Count %d" % len(children)]
+        objects[top_ids[i] - 1] = ("<< %s >>" % " ".join(fields)).encode("ascii")
+        for j, (child_title, child_page) in enumerate(children):
+            cf = ["/Title (%s)" % pdf_escape(child_title), "/Parent %d 0 R" % top_ids[i],
+                  "/Dest [%d 0 R /Fit]" % page_ids[child_page]]
+            if j > 0:
+                cf.append("/Prev %d 0 R" % child_ids[i][j - 1])
+            if j < len(children) - 1:
+                cf.append("/Next %d 0 R" % child_ids[i][j + 1])
+            objects[child_ids[i][j] - 1] = ("<< %s >>" % " ".join(cf)).encode("ascii")
+    visible = len(OUTLINE) + sum(len(c) for _, _, c in OUTLINE)
+    objects[outlines - 1] = ("<< /Type /Outlines /First %d 0 R /Last %d 0 R /Count %d >>"
+                             % (top_ids[0], top_ids[-1], visible)).encode("ascii")
+    objects[catalog - 1] = ("<< /Type /Catalog /Pages %d 0 R /Outlines %d 0 R >>" % (pages, outlines)).encode("ascii")
     objects[pages - 1] = ("<< /Type /Pages /Kids [%s] /Count %d >>"
                           % (" ".join("%d 0 R" % p for p in page_ids), len(page_ids))).encode("ascii")
     info = add(b"<< /Title (Find and Ask self-test document) /Producer (make_selftest_pdf.py) >>")

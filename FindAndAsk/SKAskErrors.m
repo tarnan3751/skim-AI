@@ -19,6 +19,7 @@ NSString * const SKAskAPIErrorCodeErrorKey = @"SKAskAPIErrorCode";
 NSString * const SKAskRetryAfterErrorKey = @"SKAskRetryAfter";
 NSString * const SKAskShouldRetryErrorKey = @"SKAskShouldRetry";
 NSString * const SKAskResponseStatusErrorKey = @"SKAskResponseStatus";
+NSString * const SKAskErrorToolRoundKey = @"SKAskToolRound";
 
 // Server messages are shown to the user; keep them to a readable size (and
 // limit what an echoing proxy could put on screen).

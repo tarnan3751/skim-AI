@@ -145,6 +145,7 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
     dispatch_group_t _embeddingGroup;
 }
 
+@synthesize documentMap = _documentMap;
 @synthesize chunks = _chunks, pageCount = _pageCount, estimatedTokenCount = _estimatedTokenCount, hasText = _hasText, keywordIndex = _keywordIndex;
 
 + (NSUInteger)estimatedTokenCountForString:(NSString *)string {
@@ -208,6 +209,22 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
     @synchronized (self) {
         return _usesSemanticSearch;
     }
+}
+
+- (NSArray<SKAskChunk *> *)chunksOnPageIndex:(NSUInteger)pageIndex {
+    // chunks are in document order: binary search for the first one of the page
+    NSUInteger low = 0, high = [_chunks count];
+    while (low < high) {
+        NSUInteger mid = (low + high) / 2;
+        if ([[_chunks objectAtIndex:mid] pageIndex] < pageIndex)
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    NSMutableArray *result = [NSMutableArray array];
+    for (; low < [_chunks count] && [[_chunks objectAtIndex:low] pageIndex] == pageIndex; low++)
+        [result addObject:[_chunks objectAtIndex:low]];
+    return result;
 }
 
 - (NSUInteger)textLengthOfPageAtIndex:(NSUInteger)pageIndex {
