@@ -1,0 +1,118 @@
+# Building Skim with Find and Ask
+
+## On a Mac with Xcode
+
+1. Open `Skim.xcodeproj`.
+2. Pick the **Skim** scheme (target "Skim", the application) and "My Mac".
+3. Product > Run (Cmd+R). This uses the Debug configuration; no Apple
+   developer account is needed. The project sets no team or certificate. If
+   Xcode reports a signing error for a target, set its Signing Certificate to
+   "Sign to Run Locally" (Signing & Capabilities tab), or build from the
+   command line as below.
+
+From the command line, the same build that CI does:
+
+```sh
+xcodebuild -project Skim.xcodeproj -target Skim -configuration Release \
+    SYMROOT="$PWD/build/ci" OBJROOT="$PWD/build/ci/obj" \
+    CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= \
+    PROVISIONING_PROFILE_SPECIFIER= CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
+    ENABLE_USER_SCRIPT_SANDBOXING=NO build
+sh FindAndAsk/tools/make-fork-build.sh build/ci/Release/Skim.app
+```
+
+The Release configuration runs `genstrings` and `ibtool` over the sources, which
+rewrites `en.lproj/*.strings` in the working tree. Discard those changes
+(`git checkout -- en.lproj`) unless you mean to keep them.
+
+## Getting the app from GitHub Actions
+
+Every push to `find-and-ask` runs `.github/workflows/find-and-ask.yml`.
+
+1. Open the run under the repository's **Actions** tab and download the
+   `Skim-FindAndAsk-<commit>.zip` artifact. (If the build failed, the compiler
+   errors are printed at the end of the "Build Skim" step; the full log is the
+   `xcodebuild-log-*` artifact.)
+2. Double-click the zip. It contains `Skim (Find and Ask).app`.
+3. The app is signed ad hoc, not by an identified developer, so Gatekeeper
+   blocks it. Remove the quarantine attribute that the browser added:
+
+   ```sh
+   xattr -dr com.apple.quarantine "Skim (Find and Ask).app"
+   ```
+
+   or try to open it once, then click "Open Anyway" in System Settings >
+   Privacy & Security.
+
+This build is kept apart from official Skim:
+
+- bundle identifier `net.sourceforge.skim-app.skim-findandask`, display name
+  "Skim (Find and Ask)", bundle name `Skim (Find and Ask).app`, so it can sit
+  next to an installed Skim;
+- Sparkle's feed URL is removed and automatic checks are off, so it never
+  updates itself to official Skim. "Check for Updates..." shows an error.
+- Because the identifier differs, its preferences are separate from official
+  Skim's (it starts with default settings). It still uses
+  `~/Library/Application Support/Skim` (templates, scripts), and its Quick
+  Look and Spotlight plug-ins duplicate official Skim's. Editors that talk to
+  Skim by bundle identifier (SyncTeX `displayline`) will open official Skim.
+
+These changes are made to the built copy only, by
+`FindAndAsk/tools/make-fork-build.sh`; the project and `Info.plist` are
+unchanged. Set `SKASK_BUNDLE_ID` / `SKASK_DISPLAY_NAME` to change them.
+
+## Setting the API key
+
+Find and Ask uses your own Anthropic API key (create one at
+console.anthropic.com). Open a PDF, press **Cmd+Shift+F**, and either ask a
+question (you are prompted for the key when none is stored) or choose
+**Set API Key...** from the menu of the magnifying glass in the Ask field.
+The key is stored in your login Keychain (item "Skim Find and Ask") and sent
+only to api.anthropic.com. To remove it, delete that item in Keychain Access.
+
+**Keychain prompts after updating:** ad-hoc signed builds get a new code
+identity on every build, so after installing a newer build macOS asks again
+whether Skim may use the "Skim Find and Ask" Keychain item. Click "Always
+Allow" (you may need your login password). This is expected and does not
+happen with a developer-signed build.
+
+## Pure Foundation tests
+
+The parts of Find and Ask that need only Foundation (chunking, BM25, SSE
+parsing, request building, citation mapping, ...) have command-line tests.
+Each manifest in `FindAndAsk/manifests/` tags these files `pure` and their
+tests `test`.
+
+```sh
+make -C FindAndAsk/Tests test                          # all manifests
+make -C FindAndAsk/Tests test AREAS="shared client"    # some manifests
+make -C FindAndAsk/Tests test AREAS="shared client" FILTER=sse   # tests whose name contains "sse"
+make -C FindAndAsk/Tests syntax                        # compile only (-fsyntax-only)
+make -C FindAndAsk/Tests clean
+```
+
+- **macOS:** needs only Xcode or the Command Line Tools.
+- **Linux:** needs clang with libobjc2 and gnustep-base built for it (the
+  distribution's GNUstep packages use the GCC runtime, which has no ARC).
+  `FindAndAsk/tools/build-linux-toolchain.sh` builds it into
+  `/opt/skask-gnustep` (about 5 minutes); pass `GNUSTEP_PREFIX=...` to make
+  if you installed it elsewhere. GNUstep differs from Apple Foundation in
+  details such as `-description` output and JSON key order and escaping, so
+  tests should compare parsed objects, not printed text.
+
+## Adding new source files
+
+Don't add Find and Ask files to the project by hand. List them in a manifest
+(`FindAndAsk/manifests/<area>.txt`, format in `DESIGN.md`) and run:
+
+```sh
+python3 FindAndAsk/tools/add_to_xcodeproj.py --check   # show what would change
+python3 FindAndAsk/tools/add_to_xcodeproj.py           # apply
+```
+
+It adds headers and sources to the "Find and Ask" group, compiles `source`
+files in the Skim app target only, links any `framework` lines, and leaves
+`test` files out. Running it again changes nothing. Use
+`--project path/to/project.pbxproj` to try it on a copy. CI fails at the
+"Check that every manifest file is in the Xcode project" step if you forgot
+to run it.

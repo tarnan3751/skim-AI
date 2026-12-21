@@ -269,6 +269,11 @@
                                                 <action selector="performFindPanelAction:" target="-1" id="732"/>
                                             </connections>
                                         </menuItem>
+                                        <menuItem title="Find and Ask…" keyEquivalent="F" id="fAk-As-k9m">
+                                            <connections>
+                                                <action selector="showFindAndAsk:" target="-1" id="fAk-Ac-t9m"/>
+                                            </connections>
+                                        </menuItem>
                                         <menuItem title="Find Next" tag="2" keyEquivalent="g" id="167">
                                             <connections>
                                                 <action selector="performFindPanelAction:" target="-1" id="206"/>

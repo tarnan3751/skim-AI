@@ -1966,6 +1966,8 @@
             default:
                 return NO;
         }
+    } else if (action == @selector(showFindAndAsk:)) {
+        return [self interactionMode] != SKPresentationMode;
     } else if (action == @selector(centerSelectionInVisibleArea:)) {
         return [self interactionMode] != SKPresentationMode &&
                [[pdfView currentSelection] hasCharacters];

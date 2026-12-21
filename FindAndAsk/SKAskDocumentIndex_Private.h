@@ -1,0 +1,82 @@
+//
+//  SKAskDocumentIndex_Private.h
+//  Skim - Find and Ask
+//
+//  Part of the Find and Ask addition to Skim. Distributed under the same
+//  BSD license as Skim; see the LICENSE file.
+//
+
+#import "SKAskDocumentIndex.h"
+#import "SKAskEmbedding.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+@class SKAskBM25Index;
+
+// Retrieval tuning. Exposed for tests.
+extern const double SKAskRankFusionK;              // 60, the usual RRF constant
+extern const double SKAskKeywordRankWeight;        // 1.0
+extern const double SKAskSemanticRankWeight;       // 0.8
+extern const NSUInteger SKAskMaximumKeywordHits;   // 200
+extern const NSUInteger SKAskMaximumSemanticHits;  // 60
+extern const NSUInteger SKAskNeighbourSourceHits;  // 8: hits whose neighbours are pulled in
+extern const double SKAskNearDuplicateContainment; // 0.85
+
+@interface SKAskRetrievedChunk ()
+- (instancetype)initWithChunk:(SKAskChunk *)chunk score:(double)score rank:(NSUInteger)rank;
+@end
+
+@interface SKAskDocumentIndex ()
+
+/// Documents with more chunks than this get their embeddings computed in the
+/// background after the index is returned (see below); smaller ones inline.
+extern const NSUInteger SKAskEagerEmbeddingChunkLimit; // 400
+
+/// Like the public initializer, but with an explicit embedder instead of the
+/// system one, embedding every chunk before returning. Pass nil for
+/// keyword-only retrieval.
+- (nullable instancetype)initWithPageStrings:(NSArray<NSString *> *)pageStrings
+                                  pageLabels:(nullable NSArray<NSString *> *)pageLabels
+                                    embedder:(nullable id<SKAskEmbedding>)embedder
+                                    progress:(nullable void (^)(double fraction))progress
+                                shouldCancel:(nullable BOOL (^)(void))shouldCancel;
+
+/// The designated initializer. When the document has more than
+/// `eagerChunkLimit` chunks, the index is returned as soon as keyword search
+/// is ready (progress reaches 1 then) and the chunk embeddings are computed
+/// on a low priority background queue; until they are all done, retrieval is
+/// keyword only and `usesSemanticSearch` is NO. The background work stops
+/// when the index is deallocated.
+- (nullable instancetype)initWithPageStrings:(NSArray<NSString *> *)pageStrings
+                                  pageLabels:(nullable NSArray<NSString *> *)pageLabels
+                                    embedder:(nullable id<SKAskEmbedding>)embedder
+                             eagerChunkLimit:(NSUInteger)eagerChunkLimit
+                                    progress:(nullable void (^)(double fraction))progress
+                                shouldCancel:(nullable BOOL (^)(void))shouldCancel NS_DESIGNATED_INITIALIZER;
+
+/// Waits until background embedding (if any) has finished. For tests.
+- (BOOL)waitForBackgroundEmbeddingWithTimeout:(NSTimeInterval)timeout;
+
+/// The first chunks of the document, in order, within `tokenBudget`: what to
+/// send when retrieval finds nothing (a question made only of stopwords, or
+/// "what is this document about?"), since the opening pages usually carry the
+/// title, abstract or table of contents.
+- (NSArray<SKAskChunk *> *)leadingChunksWithinTokenBudget:(NSUInteger)tokenBudget;
+
+@property (nonatomic, readonly, strong) SKAskBM25Index *keywordIndex;
+
+/// The default embedder for a document, or nil: asks the SKAskEmbedder class
+/// (looked up by name) for one suited to a sample of the pages.
++ (nullable id<SKAskEmbedding>)defaultEmbedderForPageStrings:(NSArray<NSString *> *)pageStrings;
+
+/// Reciprocal rank fusion. `rankings` are lists of item indexes, best first;
+/// `weights` one per ranking (nil = all 1). Returns item indexes best first;
+/// `outScores` (if not NULL) receives the matching fused scores.
++ (NSArray<NSNumber *> *)fuseRankings:(NSArray<NSArray<NSNumber *> *> *)rankings
+                              weights:(nullable NSArray<NSNumber *> *)weights
+                                    k:(double)k
+                               scores:(NSArray<NSNumber *> * _Nullable * _Nullable)outScores;
+
+@end
+
+NS_ASSUME_NONNULL_END

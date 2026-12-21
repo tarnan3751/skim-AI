@@ -1,0 +1,22 @@
+# Claude client, session and settings.
+FindAndAsk/SKAskAnswer.m                        source pure
+FindAndAsk/SKAskErrors.h                        header
+FindAndAsk/SKAskErrors.m                        source pure
+FindAndAsk/SKAskSSEParser.h                     header
+FindAndAsk/SKAskSSEParser.m                     source pure
+FindAndAsk/SKAskCitationMapper.h                header
+FindAndAsk/SKAskCitationMapper.m                source pure
+FindAndAsk/SKAskRequestBuilder.h                header
+FindAndAsk/SKAskRequestBuilder.m                source pure
+FindAndAsk/SKAskStreamAccumulator.h             header
+FindAndAsk/SKAskStreamAccumulator.m             source pure
+FindAndAsk/SKAskClaudeClient.h                  header
+FindAndAsk/SKAskClaudeClient.m                  source
+FindAndAsk/SKAskSettings.m                      source
+FindAndAsk/SKAskSession.m                       source
+FindAndAsk/Tests/SKAskAnswerTests.m             test
+FindAndAsk/Tests/SKAskSSEParserTests.m          test
+FindAndAsk/Tests/SKAskCitationMapperTests.m     test
+FindAndAsk/Tests/SKAskRequestBuilderTests.m     test
+FindAndAsk/Tests/SKAskStreamAccumulatorTests.m  test
+FindAndAsk/Tests/SKAskStreamErrorTests.m        test

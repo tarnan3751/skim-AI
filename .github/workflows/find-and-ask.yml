@@ -1,0 +1,127 @@
+# Builds Skim with Find and Ask on a GitHub macOS runner: runs the pure
+# Foundation tests, builds the Skim app target (Release, ad-hoc signed, no
+# certificate needed), turns it into a separate "Skim (Find and Ask)" app that
+# cannot auto-update into official Skim, and uploads it as an artifact.
+# See FindAndAsk/BUILDING.md.
+
+name: Find and Ask build
+
+on:
+  push:
+    branches: [find-and-ask]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: find-and-ask-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # macos-26 = macOS 26 on Apple silicon (also what macos-latest points to).
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      BUILD_DIR: ${{ github.workspace }}/build/ci
+      LOG_DIR: ${{ github.workspace }}/build/logs
+      SKASK_BUNDLE_ID: net.sourceforge.skim-app.skim-findandask
+      SKASK_DISPLAY_NAME: Skim (Find and Ask)
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcode-select -p
+          xcodebuild -version
+          clang --version | head -1
+
+      - name: Check that every manifest file is in the Xcode project
+        run: |
+          # Exit status 1 means the manifests list files the project lacks:
+          # run FindAndAsk/tools/add_to_xcodeproj.py locally and commit.
+          python3 FindAndAsk/tools/add_to_xcodeproj.py --check
+
+      - name: Pure Foundation tests
+        run: make -C FindAndAsk/Tests test
+
+      - name: Build Skim (Release, ad-hoc signed)
+        run: |
+          mkdir -p "$LOG_DIR"
+          LOG="$LOG_DIR/xcodebuild.log"
+          set +e
+          # Settings given here apply to every target in the build (app,
+          # frameworks, extensions, Sparkle). They only change signing:
+          # ad hoc ("-"), no team, no provisioning profile. Script sandboxing
+          # is kept off because the Genstrings/Ibtool phases write into the
+          # source tree (it is already off by default for this old project).
+          xcodebuild \
+            -project Skim.xcodeproj \
+            -target Skim \
+            -configuration Release \
+            SYMROOT="$BUILD_DIR" \
+            OBJROOT="$BUILD_DIR/obj" \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM= \
+            PROVISIONING_PROFILE_SPECIFIER= \
+            CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            build > "$LOG" 2>&1
+          status=$?
+          set -e
+          echo "xcodebuild exited with status $status; full log is in the xcodebuild-log artifact"
+          grep -E '^\*\* BUILD (SUCCEEDED|FAILED)' "$LOG" || true
+          if [ $status -ne 0 ]; then
+            echo
+            echo "================ compiler and build errors ================"
+            grep -E '^[^ ].*:[0-9]+:([0-9]+:)? (fatal )?error: ' "$LOG" | sort -u | head -150 || true
+            echo "------------------ other error lines -----------------------"
+            grep -E '(^error: |: error: |^xcodebuild: error|Command .* failed)' "$LOG" \
+              | grep -vE ':[0-9]+:([0-9]+:)? (fatal )?error: ' | sort -u | head -50 || true
+            echo "------------------ failed commands -------------------------"
+            sed -n '/The following build commands failed:/,$p' "$LOG" | head -40
+            exit $status
+          fi
+          grep -cE ': warning: ' "$LOG" | sed 's/^/warnings: /' || true
+
+      - name: Make the "Skim (Find and Ask)" app
+        id: app
+        run: |
+          APP=$(sh FindAndAsk/tools/make-fork-build.sh "$BUILD_DIR/Release/Skim.app" | tail -1)
+          echo "path=$APP" >> "$GITHUB_OUTPUT"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist"
+          lipo -archs "$APP/Contents/MacOS/Skim"
+
+      - name: Zip the app
+        id: zip
+        run: |
+          ZIP="$BUILD_DIR/Skim-FindAndAsk-${GITHUB_SHA::7}.zip"
+          ditto -c -k --keepParent "${{ steps.app.outputs.path }}" "$ZIP"
+          ls -l "$ZIP"
+          echo "path=$ZIP" >> "$GITHUB_OUTPUT"
+
+      # archive: false uploads the ditto zip as is (the artifact is named after
+      # the file). Letting the action zip the .app itself would lose the
+      # framework symlinks and break the code signature.
+      - name: Upload the app
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.zip.outputs.path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload the build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xcodebuild-log-${{ github.run_attempt }}
+          path: build/logs/
+          if-no-files-found: ignore
+          retention-days: 14

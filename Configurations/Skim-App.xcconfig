@@ -16,3 +16,7 @@ GCC_PRECOMPILE_PREFIX_HEADER = YES
 GCC_PREFIX_HEADER = Skim_Prefix.pch
 
 VALIDATE_WORKSPACE_SKIPPED_SDK_FRAMEWORKS = OpenGL
+
+// Find and Ask sources live in the FindAndAsk folder and, like the rest of
+// Skim, import headers by bare file name in both directions
+USER_HEADER_SEARCH_PATHS = $(inherited) "$(SRCROOT)" "$(SRCROOT)/FindAndAsk"

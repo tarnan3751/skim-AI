@@ -126,6 +126,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)toggleWholeWordSearch:(nullable id)sender;
 - (IBAction)toggleCaseInsensitiveFilter:(nullable id)sender;
 - (IBAction)performFindPanelAction:(nullable id)sender;
+- (IBAction)showFindAndAsk:(nullable id)sender;
 - (IBAction)centerSelectionInVisibleArea:(nullable id)sender;
 - (void)doScrollUp:(nullable id)sender;
 - (void)doScrollDown:(nullable id)sender;

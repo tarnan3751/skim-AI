@@ -1,0 +1,74 @@
+//
+//  SKAskStreamAccumulator.h
+//  Skim - Find and Ask
+//
+//  Part of the Find and Ask addition to Skim. Distributed under the same
+//  BSD license as Skim; see the LICENSE file.
+//
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@class SKAskChunk, SKAskAnswer;
+
+/// Builds an answer from the events of one streaming Messages API response
+/// (https://platform.claude.com/docs/en/build-with-claude/streaming).
+/// Pure Foundation. Not thread safe.
+///
+/// - The answer text is the concatenation of all `text` content blocks, in
+///   order, exactly as streamed (the API splits a cited answer into several
+///   text blocks, e.g. "According to the document, " + "the grass is green").
+/// - `thinking`, `redacted_thinking` and any other non-text blocks, `ping`,
+///   `message_start`, unknown events and unknown delta types are ignored.
+/// - Each `citations_delta` (and any citation already present in a
+///   `content_block_start`) becomes an SKAskCitation through
+///   SKAskCitationMapper; citations to unknown documents are dropped.
+///
+/// **answerRange.** The API attaches citations to a whole text block: the
+/// block is the claim and the citations are its sources. So a citation's
+/// `answerRange` is the range in `SKAskAnswer.text` of the text block that
+/// carries it, minus leading and trailing whitespace (the untrimmed range if
+/// the block is all whitespace). Several citations can share one
+/// answerRange (a claim with several sources, in the order the API sent
+/// them); ranges of different blocks never overlap. While a block is still
+/// streaming its range can grow in later snapshots; it is final once the
+/// block's `content_block_stop` has arrived. The range never extends past
+/// the end of the snapshot's text.
+@interface SKAskStreamAccumulator : NSObject
+
+/// `documentChunks[i]` is the chunk that was sent as document i.
+- (instancetype)initWithDocumentChunks:(NSArray<SKAskChunk *> *)documentChunks NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
+
+/// Feeds one parsed SSE event. Returns YES when the answer text or its
+/// citations changed (time for a new snapshot).
+- (BOOL)handleEventNamed:(NSString *)eventName data:(NSString *)data;
+
+/// Answer text so far.
+@property (nonatomic, readonly, copy) NSString *text;
+/// `message_stop` arrived.
+@property (nonatomic, readonly, getter=isFinished) BOOL finished;
+/// The API's stop_reason ("end_turn", "max_tokens", "refusal", ...), once known.
+@property (nonatomic, readonly, copy, nullable) NSString *stopReason;
+/// An `error` event arrived (mapped to SKAskErrorDomain). Nothing after it counts.
+@property (nonatomic, readonly, strong, nullable) NSError *streamError;
+/// The answer was cut off (stop_reason max_tokens or model_context_window_exceeded).
+@property (nonatomic, readonly, getter=isTruncated) BOOL truncated;
+
+/// A snapshot of the answer so far.
+- (SKAskAnswer *)answerForQuestion:(NSString *)question complete:(BOOL)complete;
+
+/// Call when the HTTP response has ended without a transport error.
+/// Returns the error to report for this response (a stream `error` event,
+/// a refusal, a stream that ended before `message_stop`, an empty answer),
+/// or nil when the answer is good: then use `finalAnswerForQuestion:`.
+- (nullable NSError *)completionError;
+
+/// The complete answer. A truncated answer gets a short localized note
+/// appended to its text, so the user knows it was cut off.
+- (SKAskAnswer *)finalAnswerForQuestion:(NSString *)question;
+
+@end
+
+NS_ASSUME_NONNULL_END

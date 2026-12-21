@@ -1,0 +1,85 @@
+//
+//  SKAskRequestBuilder.h
+//  Skim - Find and Ask
+//
+//  Part of the Find and Ask addition to Skim. Distributed under the same
+//  BSD license as Skim; see the LICENSE file.
+//
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@class SKAskChunk, SKAskAnswer;
+
+/// The Messages API endpoint and the API version this code was written
+/// against (https://platform.claude.com/docs/en/api/versioning).
+extern NSString * const SKAskMessagesEndpointURLString; // https://api.anthropic.com/v1/messages
+extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
+
+/// Builds the JSON body of a streaming Messages API request. Pure Foundation.
+///
+/// Shape (see the .m file for the doc pages behind each choice):
+///
+///     {
+///       "model": "<model>",
+///       "max_tokens": 8192,
+///       "stream": true,
+///       "system": "<study assistant prompt>",
+///       "thinking": {"type": "adaptive", "display": "omitted"},  // known models only
+///       "output_config": {"effort": "low"},                      // per model, known models only
+///       "messages": [
+///         {"role": "user", "content": "<earlier question>"},       // earlier turns,
+///         {"role": "assistant", "content": "<earlier answer>"},    // plain text
+///         {"role": "user", "content": [
+///           {"type": "document",
+///            "source": {"type": "text", "media_type": "text/plain", "data": "<chunk text>"},
+///            "title": "Page 12",
+///            "citations": {"enabled": true}},
+///           ...one per chunk, in document order...,
+///           {"type": "text", "text": "<question>"}
+///         ]}
+///       ]
+///     }
+@interface SKAskRequestBuilder : NSObject
+
+/// Most recent earlier turns sent with a question.
++ (NSUInteger)maximumHistoryTurns;
+
++ (NSString *)systemPrompt;
+
+/// Title of the document block for a chunk ("Page 12", "Page iv").
++ (NSString *)titleForChunk:(SKAskChunk *)chunk;
+
+/// The chunks that become document blocks: `chunks` without those whose text
+/// is empty or only whitespace, in the given order, with consecutive chunks of
+/// the same page that overlap or touch merged into one chunk (whose text is
+/// still exactly the page substring at its pageRange). Document index i in the
+/// API's citations refers to element i of this array.
++ (NSArray<SKAskChunk *> *)documentChunksForChunks:(NSArray<SKAskChunk *> *)chunks;
+
+/// The request body. `chunks` should be in document order; only
+/// `documentChunksForChunks:` of them are sent. `previousAnswers` are the
+/// finished earlier turns, oldest first; the last `maximumHistoryTurns`
+/// with non-empty text are sent as plain text.
++ (NSDictionary<NSString *, id> *)requestBodyForQuestion:(NSString *)question
+                                                  chunks:(NSArray<SKAskChunk *> *)chunks
+                                         previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers
+                                                   model:(NSString *)model;
+
+/// The same, serialized as UTF-8 JSON.
++ (nullable NSData *)requestDataForQuestion:(NSString *)question
+                                     chunks:(NSArray<SKAskChunk *> *)chunks
+                            previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers
+                                      model:(NSString *)model
+                                      error:(NSError **)error;
+
+/// The text used to retrieve passages for `question`. For a short or
+/// referential follow-up ("why?", "what about the second one?") the previous
+/// question is prepended so retrieval has something to go on.
++ (NSString *)retrievalQueryForQuestion:(NSString *)question
+                       previousQuestion:(nullable NSString *)previousQuestion;
+
+@end
+
+NS_ASSUME_NONNULL_END

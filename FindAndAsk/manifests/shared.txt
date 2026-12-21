@@ -1,0 +1,9 @@
+# Contract headers, the one shared implementation, and the test harness.
+FindAndAsk/SKAskChunk.h             header
+FindAndAsk/SKAskChunk.m             source pure
+FindAndAsk/SKAskDocumentIndex.h     header
+FindAndAsk/SKAskDocumentIndexer.h   header
+FindAndAsk/SKAskAnswer.h            header
+FindAndAsk/SKAskSession.h           header
+FindAndAsk/SKAskSettings.h          header
+FindAndAsk/Tests/SKAskTestMain.m    test

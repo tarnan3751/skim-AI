@@ -40,6 +40,7 @@
 #import "SKSnapshotWindowController.h"
 #import "SKThumbnail.h"
 #import "SKFindController.h"
+#import "SKFindAskController.h"
 #import "SKPDFView.h"
 #import "PDFView_SKExtensions.h"
 #import "SKPDFDocument.h"
@@ -74,7 +75,7 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
 @class SKLeftSideViewController, SKRightSideViewController, SKMainToolbarController, SKMainTouchBarController, SKNoteToolbarController, SKProgressController, SKNoteTypeSheetController, SKSnapshotWindowController, SKTransitionController;
 @class SKPresentationNotesAuxiliary;
 
-@interface SKMainWindowController : NSWindowController <SKSnapshotWindowControllerDelegate, SKThumbnailDelegate, SKFindControllerDelegate, SKPDFViewDelegate, SKPDFDocumentDelegate, NSTouchBarDelegate, NSCollectionViewDataSource> {
+@interface SKMainWindowController : NSWindowController <SKSnapshotWindowControllerDelegate, SKThumbnailDelegate, SKFindControllerDelegate, SKFindAskControllerDelegate, SKPDFViewDelegate, SKPDFDocumentDelegate, NSTouchBarDelegate, NSCollectionViewDataSource> {
     NSSplitViewController               *splitViewController;
     
     NSSplitViewController               *pdfSplitViewController;
@@ -102,6 +103,7 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
     SKStatusBar                         *statusBar;
     
     SKFindController                    *findController;
+    SKFindAskController                 *findAskController;
     NSLayoutConstraint                  *findBarTopConstraint;
     
     SKFieldEditor                       *fieldEditor;
@@ -188,6 +190,7 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
         unsigned int isEditingTable:1;
         unsigned int isSwitchingFullScreen:1;
         unsigned int isAnimatingFindBar:1;
+        unsigned int isSwappingFindBar:1;
         unsigned int isAnimatingSplitPDF:1;
         unsigned int wantsPresentationOrFullScreen:1;
         unsigned int hasCropped:1;
@@ -271,6 +274,7 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
 - (void)hideOverviewWithCompletionHandler:(void (^)(void))completionHandler;
 
 - (void)showFindBar;
+- (void)showFindAskBar;
 
 - (void)updateSearchResultHighlights;
 

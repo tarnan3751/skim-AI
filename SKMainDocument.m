@@ -1393,6 +1393,10 @@ static NSDate *fileModificationDate(NSURL *fileURL) {
     [[self primaryWindowController] performFindPanelAction:sender];
 }
 
+- (void)showFindAndAsk:(id)sender {
+    [[self primaryWindowController] showFindAndAsk:sender];
+}
+
 - (BOOL)validateUserInterfaceItem:(id <NSValidatedUserInterfaceItem>)anItem {
 	if ([anItem action] == @selector(revertDocumentToSaved:)) {
         if ([self fileURL] == nil || [[self fileURL] checkResourceIsReachableAndReturnError:NULL] == NO || [[self primaryWindowController] interactionMode] == SKPresentationMode)
@@ -1419,6 +1423,8 @@ static NSDate *fileModificationDate(NSURL *fileURL) {
             default:
                 return NO;
         }
+    } else if ([anItem action] == @selector(showFindAndAsk:)) {
+        return [[self primaryWindowController] interactionMode] != SKPresentationMode;
     } else if ([anItem action] == @selector(copyURL:)) {
         return [self fileURL] != nil;
     }

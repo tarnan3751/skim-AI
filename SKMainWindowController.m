@@ -107,6 +107,7 @@
 #import "NSCharacterSet_SKExtensions.h"
 #import "SKBookmark.h"
 #import "SKApplication.h"
+#import "SKAskAnswer.h"
 
 #define MULTIPLICATION_SIGN_CHARACTER (unichar)0x00d7
 
@@ -306,6 +307,8 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     [noteToolbarController setMainController:nil];
     [touchBarController setMainController:nil];
     [findController setDelegate:nil];
+    [findAskController setDelegate:nil];
+    [findAskController invalidate];
     [pdfView setDelegate:nil]; // this cleans up the pdfview
     [[pdfView document] setDelegate:nil];
     [noteTypeSheetController setDelegate:nil];
@@ -1241,6 +1244,8 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     [pdfView setDocument:pdfDocument];
     [pdfDocument setDelegate:self];
     
+    [findAskController setPDFDocument:pdfDocument];
+    
     [secondaryPdfView setDocument:pdfDocument];
     
     [pdfDocument setContainingDocument:[self document]];
@@ -1819,19 +1824,47 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
 	}
 }
 
-- (BOOL)removeFindController {
+// The find bar and the Find and Ask bar share one slot below the title bar: whichever
+// is showing owns findBarTopConstraint, mwcFlags.isAnimatingFindBar and the PDF view's
+// top inset. Only the strip of the Find and Ask bar takes space from the PDF (it has
+// the height of the find bar); its answer area overlays the PDF.
+
+- (NSViewController *)visibleTopBarController {
+    if ([[findController view] window])
+        return findController;
+    if ([[findAskController view] window])
+        return findAskController;
+    return nil;
+}
+
+- (CGFloat)heightOfTopBarController:(NSViewController *)barController {
+    return barController == findAskController ? [findAskController height] : [findController height];
+}
+
+// With restoreLayout NO the bar is removed right away and the layout is left for the bar that replaces it.
+- (BOOL)removeTopBarController:(NSViewController *)barController animate:(BOOL)animate restoreLayout:(BOOL)restoreLayout {
     if (mwcFlags.isAnimatingFindBar)
         return NO;
     
-    BOOL animate = [NSView shouldShowSlideAnimation];
-    NSView *findBar = [findController view];
+    BOOL isAskBar = barController == findAskController;
+    NSView *findBar = [barController view];
     NSView *contentView = [findBar superview];
-    NSLayoutConstraint *barTopConstraint = [findController topConstraint];
-    CGFloat barHeight = [findController height];
+    NSLayoutConstraint *barTopConstraint = isAskBar ? [findAskController topConstraint] : [findController topConstraint];
+    CGFloat barHeight = [self heightOfTopBarController:barController];
     NSWindow *window = [self window];
+    
+    if (contentView == nil)
+        return NO;
     
     if ([window firstResponderIsDescendantOf:findBar])
         [window makeFirstResponder:pdfView];
+    
+    if (restoreLayout == NO) {
+        if (isAskBar)
+            [findAskController willRemoveFindAskBarAnimating:NO];
+        [findBar removeFromSuperview];
+        return YES;
+    }
     
     if (mwcFlags.fullSizeContent) {
         findBarTopConstraint = nil;
@@ -1849,6 +1882,8 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context){
                 [context setDuration:0.5 * [context duration]];
                 [[barTopConstraint animator] setConstant:-barHeight];
+                if (isAskBar)
+                    [findAskController willRemoveFindAskBarAnimating:YES];
             }
             completionHandler:^{
                 [findBar removeFromSuperview];
@@ -1858,6 +1893,8 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
                 mwcFlags.isAnimatingFindBar = NO;
             }];
     } else {
+        if (isAskBar)
+            [findAskController willRemoveFindAskBarAnimating:NO];
         [findBar removeFromSuperview];
         [findBarTopConstraint setActive:YES];
         [contentView layoutSubtreeIfNeeded];
@@ -1867,22 +1904,35 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     return YES;
 }
 
-- (void)showFindBar {
-    if (findController == nil) {
-        findController = [[SKFindController alloc] init];
-        [findController setDelegate:self];
-    }
-    
-    NSView *findBar = [findController view];
-    NSTextField *findField = [findController findField];
+- (void)showTopBarController:(NSViewController *)barController {
+    BOOL isAskBar = barController == findAskController;
+    NSView *findBar = [barController view];
+    NSTextField *findField = isAskBar ? [findAskController questionField] : [findController findField];
     
     if ([findBar window]) {
         [findField selectText:nil];
     } else if (mwcFlags.isAnimatingFindBar == 0) {
         
-        BOOL animate = [NSView shouldShowSlideAnimation];
-        CGFloat barHeight = [findController height];
-        NSLayoutConstraint *barTopConstraint = [findController topConstraint];
+        // the other bar is in the slot: swap them without sliding, through the other
+        // controller's remove: so it cleans up as usual
+        NSViewController *otherBarController = isAskBar ? (NSViewController *)findController : (NSViewController *)findAskController;
+        BOOL swapping = [[otherBarController view] window] != nil;
+        if (swapping) {
+            mwcFlags.isSwappingFindBar = YES;
+            if (isAskBar)
+                [findController remove:nil];
+            else
+                [findAskController remove:nil];
+            mwcFlags.isSwappingFindBar = NO;
+            if ([[otherBarController view] window])
+                return;
+        }
+        
+        BOOL animate = swapping == NO && [NSView shouldShowSlideAnimation];
+        CGFloat barHeight = [self heightOfTopBarController:barController];
+        NSLayoutConstraint *barTopConstraint = isAskBar ? [findAskController topConstraint] : [findController topConstraint];
+        // the view whose bottom the PDF hangs from when it is laid out below the bar
+        NSView *barBottomView = isAskBar ? [findAskController stripView] : findBar;
         NSArray *constraints = nil;
         
         [barTopConstraint setConstant:animate ? -barHeight : 0.0];
@@ -1894,12 +1944,15 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
         [NSLayoutConstraint activateConstraints:constraints];
         if (mwcFlags.fullSizeContent == NO) {
             [findBarTopConstraint setActive:NO];
-            [[[[pdfSplitViewController view] topAnchor] constraintEqualToAnchor:[findBar bottomAnchor]] setActive:YES];
+            [[[[pdfSplitViewController view] topAnchor] constraintEqualToAnchor:[barBottomView bottomAnchor]] setActive:YES];
         }
         findBarTopConstraint = [constraints objectAtIndex:2];
         [centerContentView layoutSubtreeIfNeeded];
         
-        [findController didAddFindBar];
+        if (isAskBar)
+            [findAskController didAddFindAskBar];
+        else
+            [findController didAddFindBar];
         
         if (mwcFlags.fullSizeContent) {
             NSScrollView *scrollView = [pdfView embeddedScrollView];
@@ -1928,6 +1981,72 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
             [[self window] recalculateKeyViewLoop];
             [findField selectText:nil];
         }
+    }
+}
+
+- (BOOL)removeFindController {
+    BOOL swapping = mwcFlags.isSwappingFindBar;
+    return [self removeTopBarController:findController animate:swapping == NO && [NSView shouldShowSlideAnimation] restoreLayout:swapping == NO];
+}
+
+- (void)showFindBar {
+    if (findController == nil) {
+        findController = [[SKFindController alloc] init];
+        [findController setDelegate:self];
+    }
+    
+    [self showTopBarController:findController];
+}
+
+- (BOOL)removeFindAskController {
+    BOOL swapping = mwcFlags.isSwappingFindBar;
+    return [self removeTopBarController:findAskController animate:swapping == NO && [NSView shouldShowSlideAnimation] restoreLayout:swapping == NO];
+}
+
+- (void)showFindAskBar {
+    if (findAskController == nil) {
+        findAskController = [[SKFindAskController alloc] initWithPDFDocument:[pdfView document]];
+        [findAskController setDelegate:self];
+    }
+    
+    [self showTopBarController:findAskController];
+}
+
+- (void)findAskController:(SKFindAskController *)controller revealCitation:(SKAskCitation *)citation {
+    if ([self interactionMode] == SKPresentationMode) {
+        NSBeep();
+        return;
+    }
+    
+    if ([self hasOverview]) {
+        [self hideOverviewWithCompletionHandler:^{
+            [self findAskController:controller revealCitation:citation];
+        }];
+        return;
+    }
+    
+    PDFDocument *pdfDoc = [pdfView document];
+    NSUInteger pageIndex = [citation pageIndex];
+    if (pageIndex >= [pdfDoc pageCount]) {
+        NSBeep();
+        return;
+    }
+    
+    PDFPage *page = [pdfDoc pageAtIndex:pageIndex];
+    NSRange range = [citation pageRange];
+    NSUInteger length = [[page string] length];
+    PDFSelection *selection = nil;
+    if (range.location < length && range.length > 0)
+        selection = [page selectionForRange:NSMakeRange(range.location, MIN(range.length, length - range.location))];
+    if ([selection hasCharacters]) {
+        NSRect rect = [selection boundsForPage:page];
+        rect = NSIntersectionRect(NSInsetRect(rect, -FIND_RESULT_MARGIN, -FIND_RESULT_MARGIN), [page boundsForBox:kPDFDisplayBoxCropBox]);
+        [pdfView goToRect:rect onPage:page];
+        [leftSideController.findTableView deselectAll:self];
+        [leftSideController.groupedFindTableView deselectAll:self];
+        [pdfView setCurrentSelection:selection animate:YES];
+    } else {
+        [pdfView goToPage:page];
     }
 }
 
@@ -2690,9 +2809,10 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
             [rightSideController setTopInset:titleBarHeight];
             if ([sideWindow isVisible] == NO)
                 [leftSideController setTopInset:titleBarHeight];
-            if ([[findController view] window]) {
+            NSViewController *barController = [self visibleTopBarController];
+            if (barController) {
                 [findBarTopConstraint setConstant:titleBarHeight];
-                [[pdfView embeddedScrollView] setContentInsets:NSEdgeInsetsMake([findController height] + titleBarHeight, 0.0, 0.0, 0.0)];
+                [[pdfView embeddedScrollView] setContentInsets:NSEdgeInsetsMake([self heightOfTopBarController:barController] + titleBarHeight, 0.0, 0.0, 0.0)];
             }
             [[[pdfSplitViewController splitViewItems] firstObject] setMinimumThickness:MIN_PDF_PANE_HEIGHT + titleBarHeight];
         }

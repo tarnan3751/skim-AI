@@ -1,0 +1,16 @@
+# Retrieval: chunking, BM25, embeddings, hybrid retrieval, PDFKit indexer.
+FindAndAsk/SKAskTextChunker.h               header
+FindAndAsk/SKAskTextChunker.m               source pure
+FindAndAsk/SKAskBM25Index.h                 header
+FindAndAsk/SKAskBM25Index.m                 source pure
+FindAndAsk/SKAskEmbedding.h                 header
+FindAndAsk/SKAskDocumentIndex_Private.h     header
+FindAndAsk/SKAskDocumentIndex.m             source pure
+FindAndAsk/SKAskEmbedder.h                  header
+FindAndAsk/SKAskEmbedder.m                  source
+FindAndAsk/SKAskDocumentIndexer.m           source
+FindAndAsk/Tests/SKAskChunkerTests.m        test
+FindAndAsk/Tests/SKAskBM25Tests.m           test
+FindAndAsk/Tests/SKAskRetrievalTests.m      test
+FindAndAsk/Tests/SKAskIndexTests.m          test
+framework NaturalLanguage weak

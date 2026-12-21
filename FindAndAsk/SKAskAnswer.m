@@ -1,0 +1,90 @@
+//
+//  SKAskAnswer.m
+//  Skim - Find and Ask
+//
+//  Part of the Find and Ask addition to Skim. Distributed under the same
+//  BSD license as Skim; see the LICENSE file.
+//
+
+#import "SKAskAnswer.h"
+
+@implementation SKAskCitation
+
+@synthesize answerRange = _answerRange, pageIndex = _pageIndex, pageRange = _pageRange, pageLabel = _pageLabel, citedText = _citedText;
+
+- (instancetype)initWithAnswerRange:(NSRange)answerRange
+                          pageIndex:(NSUInteger)pageIndex
+                          pageRange:(NSRange)pageRange
+                          pageLabel:(NSString *)pageLabel
+                          citedText:(NSString *)citedText {
+    self = [super init];
+    if (self) {
+        _answerRange = answerRange;
+        _pageIndex = pageIndex;
+        _pageRange = pageRange;
+        if ([pageLabel length] > 0)
+            _pageLabel = [pageLabel copy];
+        else
+            _pageLabel = [[NSString alloc] initWithFormat:@"%lu", (unsigned long)(pageIndex + 1)];
+        _citedText = [(citedText ?: @"") copy];
+    }
+    return self;
+}
+
+- (BOOL)isEqual:(id)other {
+    if (other == self)
+        return YES;
+    if ([other isKindOfClass:[SKAskCitation class]] == NO)
+        return NO;
+    SKAskCitation *citation = (SKAskCitation *)other;
+    return NSEqualRanges(_answerRange, [citation answerRange]) &&
+           _pageIndex == [citation pageIndex] &&
+           NSEqualRanges(_pageRange, [citation pageRange]) &&
+           [_pageLabel isEqualToString:[citation pageLabel]] &&
+           [_citedText isEqualToString:[citation citedText]];
+}
+
+- (NSUInteger)hash {
+    return _answerRange.location ^ (_answerRange.length << 8) ^ (_pageIndex << 16) ^ _pageRange.location ^ [_citedText hash];
+}
+
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<%@ %p: answer {%lu, %lu} -> page %@ {%lu, %lu}>", [self class], (void *)self, (unsigned long)_answerRange.location, (unsigned long)_answerRange.length, _pageLabel, (unsigned long)_pageRange.location, (unsigned long)_pageRange.length];
+}
+
+@end
+
+#pragma mark -
+
+@implementation SKAskAnswer
+
+@synthesize question = _question, text = _text, citations = _citations, complete = _complete;
+
+- (instancetype)initWithQuestion:(NSString *)question
+                            text:(NSString *)text
+                       citations:(NSArray<SKAskCitation *> *)citations
+                        complete:(BOOL)complete {
+    self = [super init];
+    if (self) {
+        _question = [(question ?: @"") copy];
+        _text = [(text ?: @"") copy];
+        // Keep the documented order (by answerRange.location) whatever the
+        // caller passed. The sort is stable, so citations of the same range
+        // keep their order.
+        NSArray *sorted = [(citations ?: @[]) sortedArrayWithOptions:NSSortStable usingComparator:^NSComparisonResult(SKAskCitation *a, SKAskCitation *b) {
+            NSUInteger la = [a answerRange].location, lb = [b answerRange].location;
+            if (la < lb) return NSOrderedAscending;
+            if (la > lb) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+        _citations = [sorted copy];
+        _complete = complete;
+    }
+    return self;
+}
+
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<%@ %p: %lu chars, %lu citations%@>", [self class], (void *)self, (unsigned long)[_text length], (unsigned long)[_citations count], _complete ? @", complete" : @""];
+}
+
+@end

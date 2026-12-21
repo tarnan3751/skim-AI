@@ -1289,6 +1289,20 @@
 	}
 }
 
+- (IBAction)showFindAndAsk:(id)sender {
+    if ([self interactionMode] == SKPresentationMode) {
+        NSBeep();
+        return;
+    }
+    
+    if ([self hasOverview]) {
+        [self hideOverviewWithCompletionHandler:^{ [self showFindAndAsk:sender]; }];
+        return;
+    }
+    
+    [self showFindAskBar];
+}
+
 - (IBAction)centerSelectionInVisibleArea:(id)sender {
     if ([self interactionMode] == SKPresentationMode) {
         NSBeep();
