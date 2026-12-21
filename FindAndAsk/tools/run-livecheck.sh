@@ -18,6 +18,13 @@
 #    SKASK_LIVECHECK_MODEL         the full pass (default claude-opus-5-5)
 #    SKASK_LIVECHECK_SECOND_MODEL  a short second pass (plain, read-pages,
 #                                  F1) on this model; empty or unset: none
+#    SKASK_LIVECHECK_STEPS         only these steps in the full pass, in this
+#                                  order ("F4,F1"); then the second pass runs
+#                                  only if SKASK_LIVECHECK_SECOND_STEPS is set
+#                                  too (its steps). Unset or empty: all steps.
+#  Step names (the app checks them; an unknown one gives a NOT RUN verdict
+#  that names it): plain, read-pages, read-section, view-page, follow-up,
+#  passages-only, F1, F2, F3, F4, F5.
 #
 #  Limits: the full pass 11 minutes, the short pass 4 (steps that would start
 #  too late are skipped by the app; the app is killed 40 s after its limit);
@@ -35,7 +42,22 @@ APP=${1:?usage: $0 path/to/Skim.app output-dir}
 OUT=${2:?usage: $0 path/to/Skim.app output-dir}
 MODEL=${SKASK_LIVECHECK_MODEL:-claude-opus-5-5}
 SECOND_MODEL=${SKASK_LIVECHECK_SECOND_MODEL:-}
+STEPS=$(printf '%s' "${SKASK_LIVECHECK_STEPS:-}" | tr -d ' ')
+SECOND_STEPS=$(printf '%s' "${SKASK_LIVECHECK_SECOND_STEPS:-}" | tr -d ' ')
 BIN="$APP/Contents/MacOS/Skim"
+
+# step lists: names, letters, digits and hyphens, separated by commas
+for LIST_VALUE in "$STEPS" "$SECOND_STEPS"; do
+    if [ -n "$LIST_VALUE" ] && ! printf '%s' "$LIST_VALUE" | grep -Eq '^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$'; then
+        echo "LIVECHECK: the step list '$LIST_VALUE' is not a comma list of step names; nothing was run"
+        echo "LIVECHECK VERDICT: NOT RUN (bad step list '$LIST_VALUE'; names: plain, read-pages, read-section, view-page, follow-up, passages-only, F1, F2, F3, F4, F5)"
+        exit 0
+    fi
+done
+if [ -n "$STEPS" ] && [ -z "$SECOND_STEPS" ]; then
+    SECOND_MODEL=""   # a chosen-steps re-check skips the second pass unless it names its own steps
+fi
+[ -n "$SECOND_STEPS" ] || SECOND_STEPS="plain,read-pages,F1"
 
 if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
     echo "LIVECHECK: no ANTHROPIC_API_KEY in the environment; skipped"
@@ -149,11 +171,11 @@ verdict_of() {
     echo "$line"
 }
 
-run_pass full "$MODEL" 660 ""
+run_pass full "$MODEL" 660 "$STEPS"
 FULL_STATUS=$PASS_STATUS
 SECOND_STATUS=""
 if [ -n "$SECOND_MODEL" ]; then
-    run_pass second "$SECOND_MODEL" 240 "plain,read-pages,F1"
+    run_pass second "$SECOND_MODEL" 240 "$SECOND_STEPS"
     SECOND_STATUS=$PASS_STATUS
 fi
 

@@ -53,11 +53,12 @@
 //                                    bands (800 pt, 700 px wide),
 //                                    NN-<step>-p<page>-partNN.jpg (the only
 //                                    files the live check ever writes)
-//    -SKAskLiveCheckSteps a,b,c      only these steps (names as printed)
+//    -SKAskLiveCheckSteps a,b,c      only these steps, in this order (names
+//                                    as printed; an unknown name: NOT RUN)
 //    -SKAskLiveCheckRunLimit <secs>  steps that would start too late are
 //                                    skipped, so the verdict comes in time
 //  Steps: plain, read-pages, read-section, view-page, follow-up,
-//  passages-only, then F1-F4 (round 8: pages Claude writes with figures; one
+//  passages-only, then F1-F5 (round 8: pages Claude writes with figures; one
 //  PAGE line per page, one FIGURE line per figure, the fence source of every
 //  figure that fell back on FIGURE-SOURCE lines).
 //

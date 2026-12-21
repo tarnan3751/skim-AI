@@ -154,8 +154,40 @@
         });
     }
 
+    // Edge labels are 10.5 px: a graph wider than this many columns would
+    // shrink them below 7.5 px, so it is laid out the other way (left to
+    // right <-> top to bottom) and that is kept when it is narrower.
+    var MAX_WIDTH_COLUMNS = 10.5 / 7.5;
+    var RANKDIR_LR = /\brankdir\s*=\s*"?(?:LR|RL)"?/i;
+    var RANKDIR_LR_ALL = /\brankdir\s*=\s*"?(?:LR|RL)"?/gi;
+
+    function naturalWidth(svg) {
+        var m = /viewBox="\s*[-\d.e]+[\s,]+[-\d.e]+[\s,]+([\d.e]+)/i.exec(svg);
+        return m ? parseFloat(m[1]) : NaN;
+    }
+
     function render(source, env) {
         var text = String(source);
+        var limit = env.columnWidth * MAX_WIDTH_COLUMNS;
+        return renderAsWritten(text, env).then(function (out) {
+            var width = naturalWidth(out.svg);
+            if (!(width > limit))
+                return out;
+            // the other way: left-to-right becomes top-to-bottom, and a graph
+            // with no direction (wide ranks) is tried left to right
+            var other = RANKDIR_LR.test(text) ? text.replace(RANKDIR_LR_ALL, 'rankdir=TB') :
+                        !/\brankdir\s*=/i.test(text) ? text.replace(/\{/, '{ rankdir=LR; ') : null;
+            if (!other)
+                return out;
+            return renderAsWritten(other, env).then(function (tall) {
+                return naturalWidth(tall.svg) < width ? tall : out;
+            }, function () {
+                return out;
+            });
+        });
+    }
+
+    function renderAsWritten(text, env) {
         var opts = options(env);
         var path;
         if (workerFailed)

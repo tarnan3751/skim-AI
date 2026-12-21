@@ -1000,10 +1000,19 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     [step setQuestion:@"Make a one-page study sheet for this document with whatever figures help."];
     [step setMakesPages:YES];
     [steps addObject:step];
+
+    // what Claude draws for a timeline (a table, a flowchart, a Mermaid timeline)
+    step = [[SKLCStep alloc] init];
+    [step setName:@"F5"];
+    [step setPurpose:@"a timeline of the dated events"];
+    [step setQuestion:@"Make me a page with a timeline of the dated events in this document."];
+    [step setMakesPages:YES];
+    [steps addObject:step];
     return steps;
 }
 
-// -SKAskLiveCheckSteps name,name: only those steps, in the usual order.
+// -SKAskLiveCheckSteps name,name: only those steps, in the order given
+// (a name given twice runs once).
 - (BOOL)selectSteps {
     id value = SKLCArgument(SKLCStepsKey);
     if ([value isKindOfClass:[NSString class]] == NO || [(NSString *)value length] == 0)
@@ -1022,8 +1031,9 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
         }
     }
     NSMutableArray *kept = [NSMutableArray array];
-    for (SKLCStep *step in [self steps]) {
-        if ([wanted containsObject:[step name]])
+    for (NSString *name in wanted) {
+        SKLCStep *step = [[self steps] objectAtIndex:[names indexOfObject:name]];
+        if ([kept containsObject:step] == NO)
             [kept addObject:step];
     }
     [self setSteps:kept];

@@ -67,6 +67,90 @@
         });
     }
 
+    // Category (band) axis labels: Vega cuts a long one with an ellipsis at a
+    // fixed length, whatever room the band has. Here each label is measured
+    // in the page's font and, if it does not fit the room its band has, it is
+    // wrapped onto up to three lines (a labelExpr of string literals only).
+    var LABEL_FONT_PX = 10;
+    var MAX_LABEL_LINES = 3;
+    var measureCanvas = null;
+
+    function textWidth(text, env) {
+        if (!measureCanvas)
+            measureCanvas = document.createElement('canvas').getContext('2d');
+        measureCanvas.font = LABEL_FONT_PX + 'px ' + env.fontFamily;
+        return measureCanvas.measureText(text).width;
+    }
+
+    function wrapLabel(text, room, env) {
+        var words = String(text).split(/\s+/).filter(Boolean), lines = [], line = '';
+        words.forEach(function (word) {
+            var next = line ? line + ' ' + word : word;
+            if (!line || textWidth(next, env) <= room)
+                line = next;
+            else {
+                lines.push(line);
+                line = word;
+            }
+        });
+        if (line)
+            lines.push(line);
+        if (lines.length > MAX_LABEL_LINES) {
+            lines = lines.slice(0, MAX_LABEL_LINES);
+            lines[MAX_LABEL_LINES - 1] += '\u2026';
+        }
+        return lines;
+    }
+
+    function bandLabels(spec, env) {
+        var values = spec.data && Array.isArray(spec.data.values) ? spec.data.values : null;
+        if (!values || !spec.encoding)
+            return;
+        ['x', 'y'].forEach(function (channel) {
+            var enc = spec.encoding[channel];
+            if (!enc || typeof enc.field !== 'string' || /[.\[\\]/.test(enc.field) || (enc.type !== 'nominal' && enc.type !== 'ordinal') || enc.axis === null)
+                return;
+            var axis = enc.axis && typeof enc.axis === 'object' ? enc.axis : {};
+            if (axis.labelExpr !== undefined || axis.labelLimit !== undefined)
+                return;
+            var labels = [];
+            values.forEach(function (row) {
+                var v = row && typeof row === 'object' ? row[enc.field] : undefined;
+                if (v !== undefined && v !== null && labels.indexOf(String(v)) < 0)
+                    labels.push(String(v));
+            });
+            if (!labels.length || labels.length > 40)
+                return;
+            var widest = Math.max.apply(null, labels.map(function (l) { return textWidth(l, env); }));
+            var room;
+            if (channel === 'x') {
+                var size = spec.width;
+                var band = typeof size === 'number' ? size / labels.length : size && typeof size.step === 'number' ? size.step : 22;
+                if (band >= 56 || widest <= band - 4) {
+                    room = band - 6;            // across, wrapped under its bar if need be
+                    if (axis.labelAngle === undefined)
+                        axis.labelAngle = 0;
+                } else {
+                    room = 180;                 // turned, as Vega-Lite does when bands are narrow
+                }
+            } else {
+                room = 170;
+            }
+            axis.labelLimit = Math.ceil(room) + 2;
+            if (widest > room) {
+                var expr = 'datum.label';
+                labels.forEach(function (label) {
+                    var lines = wrapLabel(label, room, env);
+                    if (lines.length > 1 || lines[0] !== label)
+                        expr = 'datum.label === ' + JSON.stringify(label) + ' ? [' + lines.map(function (l) { return JSON.stringify(l); }).join(', ') + '] : ' + expr;
+                });
+                axis.labelExpr = expr;
+                axis.labelLineHeight = 12;
+            }
+            enc.axis = axis;
+        });
+    }
+
     function pageConfig(env) {
         var p = env.palette;
         var font = env.fontFamily;
@@ -100,6 +184,54 @@
         };
     }
 
+    // Text is 10 px: a chart wider than this many columns would shrink it
+    // below 7.5 px. A row of "column" facets is then wrapped into rows of as
+    // many facets as fit (Vega-Lite's "facet" with "columns").
+    var MAX_WIDTH_COLUMNS = 10 / 7.5;
+
+    function svgWidth(svg) {
+        var m = /viewBox="\s*[-\d.e]+[\s,]+[-\d.e]+[\s,]+([\d.e]+)/i.exec(svg) || /\swidth="([\d.]+)"/.exec(svg);
+        return m ? parseFloat(m[1]) : NaN;
+    }
+
+    function wrapFacets(spec, svg, env) {
+        var width = svgWidth(svg);
+        var limit = env.columnWidth * MAX_WIDTH_COLUMNS;
+        var column = spec.encoding && spec.encoding.column;
+        var values = spec.data && Array.isArray(spec.data.values) ? spec.data.values : null;
+        if (!(width > limit) || !column || typeof column.field !== 'string' || spec.encoding.facet || !values)
+            return { svg: svg };
+        var groups = [];
+        values.forEach(function (row) {
+            var v = row && typeof row === 'object' ? String(row[column.field]) : undefined;
+            if (v !== undefined && groups.indexOf(v) < 0)
+                groups.push(v);
+        });
+        // each facet carries its own axes, so aim a little narrower than the limit
+        var perRow = Math.max(1, Math.floor(0.85 * groups.length * limit / width));
+        if (perRow >= groups.length)
+            return { svg: svg };
+        var wrapped = JSON.parse(JSON.stringify(spec));
+        wrapped.encoding.facet = wrapped.encoding.column;
+        delete wrapped.encoding.column;
+        wrapped.columns = perRow;
+        var vega = window.vega, view;
+        return Promise.resolve().then(function () {
+            var compiled = window.vegaLite.compile(wrapped, { config: pageConfig(env) }).spec;
+            view = new vega.View(vega.parse(compiled, null, { ast: true }), { expr: window.vegaExpressionInterpreter, renderer: 'none', loader: LOADER, logLevel: 0, hover: false });
+            return view.runAsync();
+        }).then(function () {
+            return view.toSVG();
+        }).then(function (rows) {
+            view.finalize();
+            return { svg: svgWidth(rows) < width ? rows : svg };
+        }, function () {
+            if (view)
+                view.finalize();
+            return { svg: svg };
+        });
+    }
+
     function render(source, env) {
         var vega = window.vega, vegaLite = window.vegaLite, interpreter = window.vegaExpressionInterpreter;
         if (!vega || !vegaLite || typeof interpreter !== 'object')
@@ -119,6 +251,7 @@
             dropFonts(spec.config);
             if (spec.width === 'container')
                 spec.width = Math.round(env.columnWidth * 0.8);
+            bandLabels(spec, env);
             var compiled;
             try {
                 compiled = vegaLite.compile(spec, { config: pageConfig(env) }).spec;
@@ -132,7 +265,7 @@
             return view.toSVG();
         }).then(function (svg) {
             view.finalize();
-            return { svg: svg };
+            return wrapFacets(spec, svg, env);
         }, function (error) {
             if (view)
                 view.finalize();

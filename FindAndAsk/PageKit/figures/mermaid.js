@@ -151,7 +151,9 @@
             theme: 'base',
             themeVariables: vars,
             // Ours, not the content's (themeCSS is in SECURE): edge labels sit on solid paper.
-            themeCSS: '.edgeLabel rect, .labelBkg { opacity: 1 !important; fill: #ffffff !important; }',
+            themeCSS: '.edgeLabel rect, .labelBkg { opacity: 1 !important; fill: #ffffff !important; } ' +
+                      // a timeline's title is drawn at 4ex, larger than the page's own title: a heading's size instead
+                      '& > text[font-size="4ex"] { font-size: 13px !important; font-weight: 650 !important; }',
             look: 'classic',
             // dagre, which honours rankSpacing/nodeSpacing (Mermaid 12's default, ELK, ignores them)
             layout: 'dagre',
@@ -198,6 +200,8 @@
         config.xyChart.width = Math.min(480, env.columnWidth);
         config.xyChart.height = 300;
         config.mindmap.padding = 10;
+        // 32 bits a row is twice the column; 16 keeps the field names readable
+        config.packet.bitsPerRow = 16;
         mermaidLib.initialize(config);
         configured = true;
     }
@@ -260,7 +264,152 @@
         });
     }
 
-    var LEFT_RIGHT = /^((?:---[\s\S]*?---\s*)?\s*(?:flowchart|graph)[ \t]+)(LR|RL)\b/;
+    // Text in a Mermaid figure is 11.5 px; once a figure is scaled down to the
+    // column it should stay at 9 px or more, so a figure may be up to this
+    // many column widths wide before it is laid out again.
+    var MAX_WIDTH_COLUMNS = 11.5 / 9;
+
+    function svgSize(svg) {
+        var m = /viewBox="\s*([-\d.e]+)[\s,]+([-\d.e]+)[\s,]+([\d.e]+)[\s,]+([\d.e]+)/i.exec(svg);
+        return m ? { width: parseFloat(m[3]), height: parseFloat(m[4]) } : { width: NaN, height: NaN };
+    }
+
+    // A timeline has one column per period, so a long one is far wider than
+    // the page. It is split into rows of as many periods as fit at a readable
+    // size, drawn one under the other in one figure: the title on the first
+    // row, a section's heading again where a row starts inside it.
+    function timelineRows(text) {
+        var lines = text.split('\n');
+        var header = -1;
+        for (var i = 0; i < lines.length; i++) {
+            if (/^\s*timeline\b/.test(lines[i])) {
+                header = i;
+                break;
+            }
+        }
+        if (header < 0)
+            return null;
+        var head = lines.slice(0, header + 1), title = null, section = null, periods = [];
+        lines.slice(header + 1).forEach(function (line) {
+            if (!line.trim() || /^\s*%%/.test(line))
+                return;
+            if (/^\s*title\b/.test(line))
+                title = line;
+            else if (/^\s*section\b/.test(line))
+                section = line;
+            else if (/^\s*:/.test(line) && periods.length)
+                periods[periods.length - 1].lines.push(line);
+            else
+                periods.push({ section: section, lines: [line] });
+        });
+        return { head: head, title: title, periods: periods };
+    }
+
+    function timelineChunk(parsed, from, to, first) {
+        var out = parsed.head.slice();
+        if (first && parsed.title)
+            out.push(parsed.title);
+        var current = null;
+        parsed.periods.slice(from, to).forEach(function (period) {
+            if (period.section && period.section !== current)
+                out.push(period.section);
+            current = period.section;
+            out = out.concat(period.lines);
+        });
+        return out.join('\n');
+    }
+
+    // One <svg> holding the rows, each a nested <svg> at its own size.
+    function stack(rows) {
+        var GAP = 10, y = 0, width = 0, parts = [];
+        rows.forEach(function (svg) {
+            var size = svgSize(svg);
+            var open = svg.indexOf('>');
+            var tag = svg.slice(0, open).replace(/\s(?:width|height|x|y|style)="[^"]*"/g, '');
+            parts.push(tag + ' x="0" y="' + y + '" width="' + size.width + '" height="' + size.height + '"' + svg.slice(open));
+            y += size.height + GAP;
+            width = Math.max(width, size.width);
+        });
+        var height = y - GAP;
+        return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + width + ' ' + height + '" width="' + width + '" height="' + height + '">' +
+            parts.join('') + '</svg>';
+    }
+
+    var TIMELINE_ACROSS = /^(\s*(?:---[\s\S]*?---\s*)?\s*timeline)(?:[ \t]+LR)?[ \t]*$/m;
+
+    // Too wide: drawn top to bottom (one period a row) if the timeline runs
+    // across; if that is still too wide, in rows of periods.
+    function renderTimeline(text, svg, env) {
+        var limit = env.columnWidth * MAX_WIDTH_COLUMNS;
+        if (!(svgSize(svg).width > limit))
+            return Promise.resolve({ svg: svg });
+        if (!TIMELINE_ACROSS.test(text))
+            return renderTimelineRows(text, svg, env);
+        return renderOnce(text.replace(TIMELINE_ACROSS, '$1 TD'), env).then(function (down) {
+            if (svgSize(down).width <= limit)
+                return { svg: down };
+            return renderTimelineRows(text, svgSize(down).width < svgSize(svg).width ? down : svg, env);
+        }, function () {
+            return renderTimelineRows(text, svg, env);
+        });
+    }
+
+    function renderTimelineRows(text, svg, env) {
+        var limit = env.columnWidth * MAX_WIDTH_COLUMNS;
+        var parsed = timelineRows(text);
+        var width = svgSize(svg).width;
+        if (!parsed || parsed.periods.length < 2 || !(width > limit) || !TIMELINE_ACROSS.test(text))
+            return Promise.resolve({ svg: svg });
+        var count = parsed.periods.length;
+        var perRow = Math.max(1, Math.floor(limit / (width / count)));
+        var rowCount = Math.ceil(count / perRow);
+        var chunks = [];
+        // as even as possible: 7 periods at most 3 a row are 3, 2, 2
+        for (var r = 0, start = 0; r < rowCount; r++) {
+            var size = Math.floor(count / rowCount) + (r < count % rowCount ? 1 : 0);
+            chunks.push(timelineChunk(parsed, start, start + size, r === 0));
+            start += size;
+        }
+        var rows = [];
+        var chain = Promise.resolve();
+        chunks.forEach(function (chunk) {
+            chain = chain.then(function () { return renderOnce(chunk, env); }).then(function (row) { rows.push(row); });
+        });
+        return chain.then(function () { return { svg: stack(rows) }; }, function () { return { svg: svg }; });
+    }
+
+    // The same diagram laid out the other way: a flowchart's direction
+    // flipped (left-to-right <-> top-to-bottom), or a class, state or ER
+    // diagram given (or flipped) a direction statement. null if the kind has
+    // no other layout.
+    function otherDirection(text) {
+        var lines = text.split('\n'), i = 0;
+        if (/^\s*---\s*$/.test(lines[0] || '')) {
+            for (i = 1; i < lines.length && !/^\s*---\s*$/.test(lines[i]); i++) {}
+            i++;
+        }
+        for (; i < lines.length && (!lines[i].trim() || /^\s*%%/.test(lines[i])); i++) {}
+        if (i >= lines.length)
+            return null;
+        var flow = /^(\s*(?:flowchart|graph))(?:[ \t]+(LR|RL|TB|TD|BT))?([ \t]*;?[ \t]*)$/i.exec(lines[i]);
+        if (flow) {
+            var across = flow[2] && /^(LR|RL)$/i.test(flow[2]);
+            lines[i] = flow[1] + ' ' + (across ? 'TB' : 'LR') + flow[3];
+            return lines.join('\n');
+        }
+        if (/^\s*(?:classDiagram(?:-v2)?|stateDiagram(?:-v2)?|erDiagram)\s*$/.test(lines[i])) {
+            for (var j = i + 1; j < lines.length; j++) {
+                var dir = /^(\s*direction\s+)(LR|RL|TB|TD|BT)(\s*)$/i.exec(lines[j]);
+                if (dir) {
+                    lines[j] = dir[1] + (/^(LR|RL)$/i.test(dir[2]) ? 'TB' : 'LR') + dir[3];
+                    return lines.join('\n');
+                }
+            }
+            lines.splice(i + 1, 0, '    direction LR');
+            return lines.join('\n');
+        }
+        return null;
+    }
 
     function render(source, env) {
         mermaidLib = mermaidLib || window.mermaid;
@@ -270,12 +419,16 @@
             configure(env);
         var text = prepare(source);
         return renderOnce(text, env).then(function (svg) {
-            // A left-to-right flowchart much wider than the column would be
-            // shrunk until its labels cannot be read: try it top to bottom.
+            if (/^\s*(?:---[\s\S]*?---\s*)?\s*timeline\b/.test(text))
+                return renderTimeline(text, svg, env);
+            // A diagram much wider than the column would be shrunk until its
+            // labels cannot be read: lay it out the other way, and keep that
+            // if it is narrower.
             var width = viewBoxWidth(svg);
-            if (!(width > env.columnWidth * 1.3) || !LEFT_RIGHT.test(text))
+            var other = width > env.columnWidth * MAX_WIDTH_COLUMNS ? otherDirection(text) : null;
+            if (!other)
                 return { svg: svg };
-            return renderOnce(text.replace(LEFT_RIGHT, '$1TB'), env).then(function (tall) {
+            return renderOnce(other, env).then(function (tall) {
                 return { svg: viewBoxWidth(tall) < width ? tall : svg };
             }, function () {
                 return { svg: svg };

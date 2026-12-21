@@ -1151,6 +1151,7 @@
                     result = runFigure(entry, env, deadline);
                 }
                 return result.then(function (outcome) {
+                    entry.node = outcome.ok ? outcome.node : null;
                     if (entry.element.parentNode)
                         entry.element.parentNode.replaceChild(outcome.node, entry.element);
                     entry.report.ok = outcome.ok;
@@ -1160,6 +1161,55 @@
             });
         });
         return chain;
+    }
+
+    // The smallest text of a placed figure as it will be printed, in px:
+    // each <text>'s size in the drawing's own units times how much the
+    // drawing was scaled to fit the column; for an HTML figure, its type size.
+    var MIN_TEXT_PX = 7.5;
+
+    function smallestText(figure) {
+        var svg = figure.querySelector(':scope > svg');
+        if (!svg)
+            return parseFloat(window.getComputedStyle(figure).fontSize) || null;
+        var vb = String(svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
+        var shown = svg.getBoundingClientRect().width;
+        if (!(vb.length === 4 && vb[2] > 0 && shown > 0))
+            return null;
+        // nested <svg> rows (a split timeline) are drawn at their own size inside the outer one
+        var scale = shown / vb[2];
+        var smallest = Infinity;
+        var texts = svg.querySelectorAll('text');
+        for (var i = 0; i < texts.length && i < 3000; i++) {
+            if (!texts[i].textContent.trim())
+                continue;
+            var size = parseFloat(window.getComputedStyle(texts[i]).fontSize);
+            var inner = texts[i].ownerSVGElement;
+            var innerScale = 1;
+            while (inner && inner !== svg) {
+                var ivb = String(inner.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
+                var iw = parseFloat(inner.getAttribute('width'));
+                if (ivb.length === 4 && ivb[2] > 0 && iw > 0)
+                    innerScale *= iw / ivb[2];
+                inner = inner.parentNode && inner.parentNode.closest ? inner.parentNode.closest('svg') : null;
+            }
+            if (size > 0)
+                smallest = Math.min(smallest, size * innerScale * scale);
+        }
+        return isFinite(smallest) ? smallest : null;
+    }
+
+    // Says so in the report when a figure's text came out smaller than can be read.
+    function noteSmallText(pending) {
+        pending.forEach(function (entry) {
+            if (!entry.report.ok || !entry.node)
+                return;
+            var px = smallestText(entry.node);
+            if (px !== null && px < MIN_TEXT_PX) {
+                var note = 'smallest text ' + (Math.round(px * 10) / 10) + ' px after scaling to the column';
+                entry.report.note = entry.report.note ? entry.report.note + '; ' + note : note;
+            }
+        });
     }
 
     // ---------------------------------------------------------------------
@@ -1438,6 +1488,7 @@
             return waitForFonts(contentEl);
         }).then(function () {
             fitToColumn(contentEl);
+            noteSmallText(pending);
             return { height: measure(), figures: report.map(function (r) { return { kind: r.kind, ok: r.ok, ms: r.ms, note: r.note }; }) };
         });
     }

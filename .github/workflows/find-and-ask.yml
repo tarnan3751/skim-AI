@@ -139,14 +139,23 @@ jobs:
       # (no "set -x" here or in the script). Without the secret the script
       # says so and stops. It never fails the job: read "LIVECHECK VERDICT:".
       - name: Live check (real Anthropic API, only with [livecheck])
-        if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[livecheck]') }}
+        if: ${{ github.event_name == 'push' && (contains(github.event.head_commit.message, '[livecheck]') || contains(github.event.head_commit.message, '[livecheck:')) }}
         continue-on-error: true
         timeout-minutes: 20
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           SKASK_LIVECHECK_MODEL: claude-opus-5-5
           SKASK_LIVECHECK_SECOND_MODEL: claude-sonnet-5-5
+          # passed through the environment, never pasted into the script
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
+          # "[livecheck:F4,F1]" runs only those steps on the first model and no
+          # second pass; plain "[livecheck]" runs everything.
+          STEPS=$(printf '%s' "$HEAD_COMMIT_MESSAGE" | sed -n 's/.*\[livecheck:\([A-Za-z0-9,_-]*\)\].*/\1/p' | head -1)
+          if [ -n "$STEPS" ]; then
+            export SKASK_LIVECHECK_STEPS="$STEPS"
+            echo "live check: only $STEPS"
+          fi
           bash FindAndAsk/tools/run-livecheck.sh "$BUILD_DIR/Release/Skim.app" "$LOG_DIR/livecheck" || true
 
       - name: Make the "Skim (Find and Ask)" app

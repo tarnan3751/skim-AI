@@ -782,7 +782,7 @@ def test_kind_details(browser, results):
     # Graphviz: page font, palette, sizes; scaled into the column when wider.
     run = PageRun(browser, external="abort")
     run.load()
-    run.render("g", sample("graphviz.md") + "\n\n```dot\ndigraph { rankdir=LR; " + " -> ".join("node%d" % i for i in range(14)) + " }\n```\n")
+    run.render("g", sample("graphviz.md") + "\n\n```dot\ndigraph { root -> {" + " ".join("leaf%d" % i for i in range(9)) + "} }\n```\n")
     info = run.page.evaluate("""() => {
         const svgs = Array.from(document.querySelectorAll('.skp-figure-dot > svg'));
         const t = svgs[0].querySelector('text');
@@ -983,6 +983,110 @@ def test_punctuation_with_math(browser, results):
     run.render("punctuation", content)
     tried, moved = run.page.evaluate(PROBE)
     results.check("punctuation: the probe does reach the case (without the rule, the full stop wraps alone at some widths)", moved >= 1, "%d of %d moved" % (moved, tried))
+    run.close()
+
+
+TIMELINE_7 = ("timeline\n    title Glaciology milestones\n    1857 : Tyndall's ice experiments\n    1873 : First glacier survey\n"
+              "    1911 : Ice cores proposed\n    1931 : Seismic soundings\n    1950 : Radio-echo sounding\n    1990 : Satellite altimetry\n"
+              "    2019 : Global glacier mass budget")
+
+SMALLEST_TEXT_JS = r"""(sel) => Array.from(document.querySelectorAll(sel)).map(svg => {
+    const vb = svg.getAttribute('viewBox').split(/[\s,]+/).map(Number);
+    const scale = svg.getBoundingClientRect().width / vb[2];
+    let min = Infinity;
+    for (const t of svg.querySelectorAll('text')) {
+        if (!t.textContent.trim()) continue;
+        let s = parseFloat(getComputedStyle(t).fontSize), inner = t.ownerSVGElement;
+        while (inner && inner !== svg) { const v = inner.getAttribute('viewBox').split(/[\s,]+/).map(Number); s *= parseFloat(inner.getAttribute('width')) / v[2]; inner = inner.parentNode.closest('svg'); }
+        min = Math.min(min, s * scale);
+    }
+    return {min, width: svg.getBoundingClientRect().width, text: svg.textContent};
+})"""
+
+
+def test_legibility(browser, results):
+    print("legibility")
+    # A seven-period timeline: drawn top to bottom, every label readable, nothing lost.
+    run = PageRun(browser, external="abort")
+    run.load()
+    out = run.render("timeline", "```mermaid\n" + TIMELINE_7 + "\n```\n\n```mermaid\n" + TIMELINE_7.replace("timeline", "timeline LR", 1) + "\n```")
+    report = report_of(out)
+    figs = run.page.evaluate(SMALLEST_TEXT_JS, ".skp-figure-mermaid > svg")
+    results.check("legibility: a seven-period timeline renders, with nothing to report", [r["ok"] for r in report] == [True, True] and not any(r["note"] for r in report), repr(report))
+    results.check("legibility: its smallest text is at least 7.5 px after scaling (was 3.9)", all(f["min"] >= 7.5 for f in figs), repr([round(f["min"], 2) for f in figs]))
+    results.check("legibility: every period and event is still there", all(all(w in " ".join(f["text"].split()) for w in ("1857", "2019", "Tyndall's ice experiments", "Global glacier mass budget", "Glaciology milestones")) for f in figs), repr(figs[0]["text"][:120]))
+    results.check("legibility: the timeline's title is a heading's size, not 4ex", run.page.evaluate(
+        "() => Math.max(...Array.from(document.querySelectorAll('.skp-figure-mermaid text')).map(t => parseFloat(getComputedStyle(t).fontSize)))") <= 14)
+    run.close()
+
+    # Where top to bottom is still too wide (a period with many events), rows of periods.
+    many = "timeline\n    title Rows\n" + "\n".join("    %d : %s" % (1900 + 10 * i, " : ".join("event %d.%d with a longer name" % (i, j) for j in range(5))) for i in range(7))
+    run = PageRun(browser, external="abort")
+    run.load()
+    out = run.render("rows", "```mermaid\n" + many + "\n```")
+    figs = run.page.evaluate(SMALLEST_TEXT_JS, ".skp-figure-mermaid > svg")
+    nested = run.page.evaluate("() => document.querySelectorAll('.skp-figure-mermaid > svg > svg').length")
+    results.check("legibility: a timeline still too wide top to bottom is drawn in rows, one figure, one report entry",
+                  len(report_of(out)) == 1 and report_of(out)[0]["ok"] and (nested >= 2 or figs[0]["min"] >= 7.5), repr((report_of(out), nested, figs[0]["min"])))
+    results.check("legibility: ... and keeps every period", all("%d" % (1900 + 10 * i) in figs[0]["text"] for i in range(7)), figs[0]["text"][:200])
+    run.close()
+
+    # Laid out the other way when too wide: Graphviz both ways, Mermaid flowcharts both ways, class
+    # and ER diagrams, Vega-Lite rows of facets. All must come out with nothing to report.
+    reflow = [
+        ("a long LR Graphviz chain", "```dot\ndigraph { rankdir=LR; " + " -> ".join("stage%d" % i for i in range(12)) + " }\n```"),
+        ("a Graphviz rank of 30 nodes", "```dot\ndigraph { root -> {" + " ".join("leaf_number_%d" % i for i in range(30)) + "} }\n```"),
+        ("a TD flowchart eight branches wide", "```mermaid\nflowchart TD\n" + "\n".join("  A --> B%d[Branch number %d]" % (i, i) for i in range(8)) + "\n```"),
+        ("a class diagram eight classes wide", "```mermaid\nclassDiagram\n" + "\n".join("  Base <|-- Derived%d" % i for i in range(8)) + "\n```"),
+        ("an ER diagram six entities wide", "```mermaid\nerDiagram\n" + "\n".join("  HUB ||--o{ ENTITY_%d : has" % i for i in range(6)) + "\n```"),
+        ("twelve Vega-Lite facets in a row", '```vega-lite\n{"data": {"values": [' + ", ".join('{"g": "group %d", "x": %d, "y": %d}' % (i, j, i * j) for i in range(12) for j in range(3)) +
+         ']}, "mark": "point", "encoding": {"column": {"field": "g"}, "x": {"field": "x", "type": "quantitative"}, "y": {"field": "y", "type": "quantitative"}}, "width": 80, "height": 80}\n```'),
+    ]
+    run = PageRun(browser, external="abort", scale=1)
+    run.load()
+    out = run.render("reflow", "\n\n".join(src for _, src in reflow) + "\n\n```mermaid\nsequenceDiagram\n" +
+                     "\n".join("  P%d->>P%d: message %d" % (i, i + 1, i) for i in range(7)) + "\n```")
+    report = report_of(out)
+    for (name, _), r in zip(reflow, report):
+        results.check("legibility: %s is laid out another way and stays readable" % name, r["ok"] and r["note"] == "", repr(r))
+    # A sequence diagram has no other layout: it stays as drawn and the report says so.
+    results.check("legibility: a figure whose text ends up under 7.5 px (8-participant sequence) says so in the report, and still renders",
+                  report[-1]["ok"] and re.fullmatch(r"smallest text \d+(\.\d)? px after scaling to the column", report[-1]["note"]) is not None, repr(report[-1]))
+    run.close()
+
+    # Mermaid packet diagrams: 16 bits a row fits the column.
+    run = PageRun(browser, external="abort")
+    run.load()
+    out = run.render("packet", "```mermaid\npacket-beta\n  0-15: \"Source Port\"\n  16-31: \"Destination Port\"\n  32-63: \"Sequence Number\"\n  64-95: \"Acknowledgment Number\"\n```")
+    figs = run.page.evaluate(SMALLEST_TEXT_JS, ".skp-figure-mermaid > svg")
+    results.check("legibility: a 32-bit packet diagram keeps its text readable", report_of(out)[0]["note"] == "" and figs[0]["min"] >= 7.5, repr((report_of(out), figs[0]["min"])))
+    run.close()
+
+    # Vega-Lite category labels: whole, never cut with an ellipsis; wrapped when the band is too narrow.
+    def bars(labels, width, channel="x"):
+        other = "y" if channel == "x" else "x"
+        values = ", ".join('{"c": %s, "v": %d}' % (json.dumps(l), i + 1) for i, l in enumerate(labels))
+        w = (', "width": %d' % width) if width else ""
+        return ('```vega-lite\n{"data": {"values": [%s]}, "mark": "bar", "encoding": {"%s": {"field": "c", "type": "nominal", "title": null}, '
+                '"%s": {"field": "v", "type": "quantitative"}}%s, "height": 120}\n```' % (values, channel, other, w))
+    two = ["Vellan glacier (thickness at centre, m)", "Orrin ice field (thickness at margin, m)"]
+    eight = ["Accumulation zone, upper basin", "Equilibrium line altitude", "Ablation zone", "Terminal moraine and outwash plain",
+             "Medial moraine", "Crevasse field near the icefall", "Proglacial lake", "Nunatak"]
+    run = PageRun(browser, external="abort")
+    run.load()
+    out = run.render("bands", "\n\n".join([bars(two, 380), bars(two, 200), bars(eight, 440), bars(eight, None, "y")]))
+    info = run.page.evaluate("""() => Array.from(document.querySelectorAll('.skp-figure-vega-lite > svg')).map(svg => ({
+        text: Array.from(svg.querySelectorAll('text')).map(t => t.textContent).join(' | '),
+        multi: Array.from(svg.querySelectorAll('text')).filter(t => t.querySelectorAll('tspan').length > 1).length,
+        right: svg.getBoundingClientRect().right}))""")
+    results.check("vega-lite labels: all four charts render", all(r["ok"] for r in report_of(out)), repr(report_of(out)))
+    for i, (name, labels) in enumerate((("two wide bands", two), ("two narrow bands", two), ("eight bands", eight), ("eight bars across", eight))):
+        flat = info[i]["text"].replace(" | ", " ")
+        results.check("vega-lite labels: %s: no label cut with an ellipsis, every word there" % name,
+                      "…" not in info[i]["text"] and all(all(w in flat for w in l.split()) for l in labels), info[i]["text"][:300])
+    results.check("vega-lite labels: two wide bands keep each label on one line", info[0]["multi"] == 0 and two[0] in info[0]["text"], info[0]["text"][:200])
+    results.check("vega-lite labels: two narrow bands wrap their labels onto lines", info[1]["multi"] == 2, repr(info[1]["multi"]))
+    results.check("vega-lite labels: nothing leaves the column", all(f["right"] <= 552 + 1 for f in info), repr([f["right"] for f in info]))
     run.close()
 
 
@@ -1453,7 +1557,7 @@ def main():
                                           "--disable-domain-reliability", "--disable-sync", "--metrics-recording-only"])
         tests = [test_math, test_figures, test_structure, test_wide, test_title_is_data, test_light_only,
                  test_short_and_long, test_render_once, test_kind_samples, test_kind_details, test_everything,
-                 test_lazy_loading, test_fallbacks, test_budgets, test_old_webkit, test_registry, test_punctuation_with_math]
+                 test_lazy_loading, test_fallbacks, test_budgets, test_old_webkit, test_registry, test_punctuation_with_math, test_legibility]
         for test in tests:
             if args.only and args.only not in test.__name__:
                 continue
