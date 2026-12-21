@@ -882,12 +882,16 @@ class Handler(BaseHTTPRequestHandler):
             log("REQ-INFO #%d effort/max_tokens %s/%s (no SKEXPECT marker: not checked)" % (n, effort, max_tokens))
         elif model in ("claude-sonnet-5-5", "claude-haiku-5-5"):
             detailed = marker.group(1) == "DEEP"
-            want = ("medium", 16000) if detailed else ("low", 8192)
+            # with the page instructions in the system prompt the client raises
+            # max_tokens to at least 16000, so that a page with SVG fits
+            with_pages = page_prompt_present(body)
+            want = ("medium", 16000) if detailed else ("low", 16000 if with_pages else 8192)
+            context = "%s question%s" % ("detailed" if detailed else "brief", ", page instructions sent" if with_pages else ", no page instructions")
             if (effort, max_tokens) == want:
-                log("REQ-EXPECT PASS #%d effort/max_tokens %s/%s as expected for a %s question" % (n, effort, max_tokens, "detailed" if detailed else "brief"))
+                log("REQ-EXPECT PASS #%d effort/max_tokens %s/%s as expected for a %s" % (n, effort, max_tokens, context))
             else:
-                log("REQ-EXPECT FAIL #%d effort/max_tokens are %s/%s, expected %s/%s for a question marked %s"
-                    % (n, effort, max_tokens, want[0], want[1], marker.group(0)))
+                log("REQ-EXPECT FAIL #%d effort/max_tokens are %s/%s, expected %s/%s for a %s (marked %s)"
+                    % (n, effort, max_tokens, want[0], want[1], context, marker.group(0)))
         for line in info:
             log("REQ-INFO #%d %s" % (n, line))
         if problems:

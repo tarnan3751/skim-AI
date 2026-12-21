@@ -51,7 +51,7 @@ section() {
 say() { echo "[selftest $(date +%H:%M:%S)] $*"; }
 
 rm -rf "$OUT"
-mkdir -p "$OUT/snapshots"
+mkdir -p "$OUT/snapshots" "$OUT/capture-requests" "$OUT/screens"
 APP_ERR="$OUT/app-stderr.log"
 APP_OUT="$OUT/app-stdout.log"
 REPLAY_LOG="$OUT/replay.log"
@@ -135,6 +135,27 @@ if [ -z "$VERDICT" ]; then
     APP_PID=$!
     say "app pid $APP_PID"
 
+    # Real screen captures for the self-test: the app may not record the
+    # screen itself, so it writes capture-requests/<name>.req ("x y w h" of
+    # its window, points from the top left of the main display) and waits
+    # for <name>.done. A capture that fails is a note, never a failure.
+    take_capture_requests() {
+        local R NAME RX RY RW RH STATUS
+        for R in "$OUT"/capture-requests/*.req; do
+            [ -f "$R" ] || continue
+            NAME=$(basename "$R" .req)
+            read RX RY RW RH < "$R"
+            if limit 15 screencapture -x -t jpg -R"$RX,$RY,$RW,$RH" "$OUT/screens/$NAME.jpg" >> "$OUT/screencapture.log" 2>&1 \
+               && [ -s "$OUT/screens/$NAME.jpg" ]; then
+                STATUS="captured $(wc -c < "$OUT/screens/$NAME.jpg" | tr -d ' ') bytes"
+            else
+                STATUS="screencapture failed (see screencapture.log)"
+            fi
+            rm -f "$R"
+            echo "$STATUS" > "$OUT/capture-requests/$NAME.done"
+            say "screen capture $NAME: $STATUS"
+        done
+    }
     STARTED=$(date +%s)
     LAST_REPORT=0
     SCREEN_TRIED=0
@@ -164,7 +185,8 @@ if [ -z "$VERDICT" ]; then
             say "t=${ELAPSED}s selftest lines=${LINES} last: ${LASTBEGIN:-(no scenario started yet)}"
             ps -o pid=,stat=,etime=,rss= -p "$APP_PID" 2>/dev/null | sed 's/^/[selftest]   ps: /' || true
         fi
-        sleep 2
+        take_capture_requests
+        sleep 0.5
     done
     if kill -0 "$APP_PID" 2>/dev/null; then
         kill -TERM "$APP_PID" 2>/dev/null
@@ -300,11 +322,26 @@ for SRC in "$(pick_received '*-page-7.jpg')" "$(pick_received '*-page-8.jpg')" \
 done
 [ -n "$(ls "$OUT"/received/*.jpg 2>/dev/null | head -1)" ] || echo "(the replay server received no page images)"
 
+# the real captures of the window, downscaled to 800 px (printed first)
+mkdir -p "$OUT/screens-small"
+for SRC in "$OUT"/screens/*.jpg; do
+    [ -f "$SRC" ] || continue
+    DST="$OUT/screens-small/$(basename "$SRC")"
+    if command -v sips > /dev/null 2>&1; then
+        limit 20 sips -Z 800 -s format jpeg -s formatOptions 40 "$SRC" --out "$DST" > /dev/null 2>&1 || rm -f "$DST"
+    elif [ "$(wc -c < "$SRC" | tr -d ' ')" -le 90000 ]; then
+        cp "$SRC" "$DST"
+    fi
+    [ -f "$DST" ] || echo "(could not downscale $(basename "$SRC"))"
+done
+
 # at most about 500 KB of images in all (about 680 KB of base64): the real
-# screen capture first, then the page images, then the in-app snapshots
+# window captures, the typeset page, the whole-screen capture, the page
+# images sent to Claude, then the in-app snapshots (which cannot show PDF
+# content or the side pane) as long as there is room
 BUDGET=500000
 PRINTED=" "
-for F in "$OUT"/snapshots/99-*.jpg "$OUT"/snapshots/*-work-page-*.jpg "$OUT"/snapshots/*-window-with-overlay.jpg \
+for F in "$OUT"/screens-small/*.jpg "$OUT"/snapshots/*-work-page-*.jpg "$OUT"/snapshots/99-*.jpg \
          "$OUT"/sent/*.jpg "$OUT"/snapshots/[0-9]*.jpg "$OUT"/snapshots/*.png; do
     [ -f "$F" ] || continue
     # the first two globs repeat files of the later ones: print each once

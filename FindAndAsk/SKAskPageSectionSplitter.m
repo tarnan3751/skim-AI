@@ -215,8 +215,13 @@ static NSString *SKAskTitleFromAttributes(NSString *attributes) {
 
     // outside a section
     NSUInteger _pendingStart;       // a held-back '<', or NSNotFound
-    BOOL _afterHidden;              // hidden text was the last thing decided
-    NSUInteger _spaceStart;         // whitespace after hidden text, held back, or NSNotFound
+    BOOL _afterHidden;              // hidden text was decided after the last visible text
+    // Whitespace is never the end of the visible text: it is held back until
+    // visible text follows it, so nothing trailing appears and later
+    // vanishes. _held is a run before any hidden text, _heldAfter a run
+    // after it (raw ranges; start NSNotFound when none).
+    NSRange _held;
+    NSRange _heldAfter;
 
     // inside a section
     BOOL _inSection;
@@ -238,7 +243,8 @@ static NSString *SKAskTitleFromAttributes(NSString *attributes) {
         _visible = [[NSMutableString alloc] init];
         _runs = [[NSMutableData alloc] init];
         _pendingStart = NSNotFound;
-        _spaceStart = NSNotFound;
+        _held = NSMakeRange(NSNotFound, 0);
+        _heldAfter = NSMakeRange(NSNotFound, 0);
         _closeStart = NSNotFound;
         _sections = [[NSMutableArray alloc] init];
         _allSections = [[NSMutableArray alloc] init];
@@ -262,8 +268,10 @@ static NSString *SKAskTitleFromAttributes(NSString *attributes) {
     NSUInteger undecided = 0;
     if (_inSection)
         undecided = _cursor - _sectionStart;
-    else if (_spaceStart != NSNotFound)
-        undecided = _cursor - _spaceStart;
+    else if (_held.location != NSNotFound)
+        undecided = _cursor - _held.location;
+    else if (_heldAfter.location != NSNotFound)
+        undecided = _cursor - _heldAfter.location;
     else if (_pendingStart != NSNotFound)
         undecided = _cursor - _pendingStart;
     NSUInteger decided = _cursor - undecided;
@@ -287,25 +295,40 @@ static NSString *SKAskTitleFromAttributes(NSString *attributes) {
     }
 }
 
-// Visible text starts at raw index `location`: decide about whitespace held
-// after hidden text, then emit.
+// Visible text starts at raw index `range.location`: first the whitespace
+// held before it, if it is needed, then the text.
 - (void)emitVisibleRange:(NSRange)range {
+    NSRange separator = NSMakeRange(NSNotFound, 0);
     if (_afterHidden) {
-        if (_spaceStart != NSNotFound) {
-            unichar last = [_visible length] > 0 ? [_visible characterAtIndex:[_visible length] - 1] : ' ';
-            // close the hole: keep the whitespace only if the text before it needs a separator
-            if (SKAskIsSpace(last) == NO)
-                [self emitRawRange:NSMakeRange(_spaceStart, range.location - _spaceStart)];
-        }
-        _spaceStart = NSNotFound;
-        _afterHidden = NO;
+        // close the hole: one run of whitespace, the one before the hidden
+        // text if there was one, and none at the very start of the reply
+        if ([_visible length] > 0)
+            separator = _held.location != NSNotFound ? _held : _heldAfter;
+    } else {
+        separator = _held;
     }
+    if (separator.location != NSNotFound)
+        [self emitRawRange:separator];
+    _held = NSMakeRange(NSNotFound, 0);
+    _heldAfter = NSMakeRange(NSNotFound, 0);
+    _afterHidden = NO;
     [self emitRawRange:range];
+}
+
+// Whitespace at raw index `index`, held back.
+- (void)holdSpaceAtIndex:(NSUInteger)index {
+    NSRange *run = _afterHidden ? &_heldAfter : &_held;
+    if (run->location == NSNotFound || NSMaxRange(*run) != index)
+        *run = NSMakeRange(index, 1);
+    else
+        run->length++;
 }
 
 - (void)didHideText {
     _afterHidden = YES;
-    _spaceStart = NSNotFound;
+    // whitespace between two hidden things is dropped; the run before the
+    // first one is kept as the candidate separator
+    _heldAfter = NSMakeRange(NSNotFound, 0);
 }
 
 #pragma mark Sections
@@ -353,18 +376,21 @@ static NSString *SKAskTitleFromAttributes(NSString *attributes) {
             if (c == '<') {
                 _pendingStart = _cursor;
                 _cursor++;
-            } else if (_afterHidden && SKAskIsSpace(c)) {
-                if (_spaceStart == NSNotFound)
-                    _spaceStart = _cursor;
+            } else if (SKAskIsSpace(c)) {
+                [self holdSpaceAtIndex:_cursor];
                 _cursor++;
                 continue;
             } else {
-                // a run of ordinary text up to the next '<'
-                NSUInteger end = _cursor + 1;
-                while (end < length && [_raw characterAtIndex:end] != '<')
+                // a run of ordinary text up to the next '<', without its
+                // trailing whitespace, which is held
+                NSUInteger end = _cursor + 1, last = _cursor;
+                while (end < length && [_raw characterAtIndex:end] != '<') {
+                    if (SKAskIsSpace([_raw characterAtIndex:end]) == NO)
+                        last = end;
                     end++;
-                [self emitVisibleRange:NSMakeRange(_cursor, end - _cursor)];
-                _cursor = end;
+                }
+                [self emitVisibleRange:NSMakeRange(_cursor, last + 1 - _cursor)];
+                _cursor = last + 1;
                 continue;
             }
         } else {
@@ -419,8 +445,9 @@ static NSString *SKAskTitleFromAttributes(NSString *attributes) {
         [self emitVisibleRange:NSMakeRange(_pendingStart, [_raw length] - _pendingStart)];
         _pendingStart = NSNotFound;
     }
-    // whitespace after a final section is not shown
-    _spaceStart = NSNotFound;
+    // whitespace at the end of the reply, before or after a final section, is not shown
+    _held = NSMakeRange(NSNotFound, 0);
+    _heldAfter = NSMakeRange(NSNotFound, 0);
     _cursor = [_raw length];
     _finished = YES;
 }

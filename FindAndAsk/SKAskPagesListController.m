@@ -119,18 +119,73 @@ static char SKAskPagesListDefaultsObservationContext;
     return self;
 }
 
+// Nothing in a row is clickable on its own: clicks go to the table.
+- (NSView *)hitTest:(NSPoint)point {
+    return nil;
+}
+
 @end
 
 #pragma mark -
 
-@interface SKAskPagesListController () <SKTableViewDelegate, NSTableViewDataSource>
-- (IBAction)rowClicked:(id)sender;
+@class SKAskPagesTableView;
+
+@protocol SKAskPagesTableViewDelegate <SKTableViewDelegate>
+- (void)askPagesTableView:(SKAskPagesTableView *)tableView didClickRow:(NSInteger)row;
+@end
+
+// Decides for itself what a click is, rather than relying on NSTableView's
+// action: that was not sent for a click on the row already selected in the
+// first Mac run (S51), whatever the cause, and the reader's main gesture
+// must not depend on it. A click is a mouse-down and a mouse-up in the same
+// row; NSTableView's own tracking (selection) runs in between as usual.
+@interface SKAskPagesTableView : SKTableView
+@property (nonatomic, readonly, getter=isTrackingMouse) BOOL trackingMouse;
+@end
+
+@implementation SKAskPagesTableView
+
+@synthesize trackingMouse;
+
+// Every click anywhere in the table is the table's, not a subview's (the
+// thumbnail is an NSImageView, a control; the spinner sat over it).
+- (NSView *)hitTest:(NSPoint)point {
+    return [super hitTest:point] ? self : nil;
+}
+
+// The first click on a window that is not key opens the page too; a window
+// only passes such a click on to a view that says so here.
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    return YES;
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    NSInteger downRow = [self rowAtPoint:[self convertPoint:[event locationInWindow] fromView:nil]];
+    trackingMouse = YES;
+    // NSTableView tracks in a loop of its own and returns after the mouse-up
+    [super mouseDown:event];
+    trackingMouse = NO;
+    if (downRow < 0)
+        return;
+    NSInteger upRow = downRow;
+    NSEvent *upEvent = [NSApp currentEvent];
+    if ([upEvent type] == NSEventTypeLeftMouseUp && [upEvent window] == [self window])
+        upRow = [self rowAtPoint:[self convertPoint:[upEvent locationInWindow] fromView:nil]];
+    if (upRow == downRow && [[self delegate] respondsToSelector:@selector(askPagesTableView:didClickRow:)])
+        [(id<SKAskPagesTableViewDelegate>)[self delegate] askPagesTableView:self didClickRow:downRow];
+}
+
+@end
+
+#pragma mark -
+
+@interface SKAskPagesListController () <SKAskPagesTableViewDelegate, NSTableViewDataSource>
 - (IBAction)rowActivated:(id)sender;
 @end
 
 @implementation SKAskPagesListController {
     NSScrollView *scrollView;
-    SKTableView *tableView;
+    SKAskPagesTableView *tableView;
     NSTextField *emptyLabel;
     NSLayoutConstraint *emptyLabelCenterYConstraint;
     NSArray<SKAskWorkPage *> *pages;
@@ -141,8 +196,8 @@ static char SKAskPagesListDefaultsObservationContext;
     BOOL updatingSelection;
 }
 
-@synthesize scrollView, tableView, delegate;
-@dynamic pages, selectedPage;
+@synthesize scrollView, delegate;
+@dynamic tableView, pages, selectedPage;
 
 - (instancetype)initWithTemplateTableView:(NSTableView *)templateTableView {
     self = [super init];
@@ -157,7 +212,7 @@ static char SKAskPagesListDefaultsObservationContext;
 
         NSRect frame = NSMakeRect(0.0, 0.0, 200.0, 400.0);
 
-        tableView = [[SKTableView alloc] initWithFrame:frame];
+        tableView = [[SKAskPagesTableView alloc] initWithFrame:frame];
         NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:SKAskPagesColumnIdentifier];
         [column setEditable:NO];
         [column setResizingMask:NSTableColumnAutoresizingMask];
@@ -183,9 +238,8 @@ static char SKAskPagesListDefaultsObservationContext;
         [tableView setAccessibilityLabel:NSLocalizedString(@"Claude's Pages", @"Accessibility description")];
         [tableView setDataSource:self];
         [tableView setDelegate:self];
+        // clicks: -askPagesTableView:didClickRow:; this is what SKTableView sends for Return
         [tableView setTarget:self];
-        [tableView setAction:@selector(rowClicked:)];
-        // also what SKTableView sends for Return
         [tableView setDoubleAction:@selector(rowActivated:)];
 
         scrollView = [[NSScrollView alloc] initWithFrame:frame];
@@ -244,6 +298,10 @@ static char SKAskPagesListDefaultsObservationContext;
     } else {
         [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
     }
+}
+
+- (SKTableView *)tableView {
+    return tableView;
 }
 
 #pragma mark Pages
@@ -317,14 +375,17 @@ static char SKAskPagesListDefaultsObservationContext;
     [delegate askPagesListController:self activatePage:[pages objectAtIndex:row]];
 }
 
-- (IBAction)rowClicked:(id)sender {
-    // a click on the row already selected changes no selection, but still shows the page
-    [self activatePageAtRow:[tableView clickedRow]];
+// One activation per click, also on the row already selected; a
+// double-click is two clicks, and its doubleAction is ignored below.
+- (void)askPagesTableView:(SKAskPagesTableView *)tv didClickRow:(NSInteger)row {
+    [self activatePageAtRow:row];
 }
 
+// Return (SKTableView sends the double action for it)
 - (IBAction)rowActivated:(id)sender {
-    NSInteger row = [tableView clickedRow];
-    [self activatePageAtRow:row >= 0 ? row : [tableView selectedRow]];
+    if ([tableView isTrackingMouse])
+        return;
+    [self activatePageAtRow:[tableView selectedRow]];
 }
 
 #pragma mark Thumbnails
@@ -393,6 +454,7 @@ static char SKAskPagesListDefaultsObservationContext;
     [[view textField] setStringValue:[page title]];
     [view setToolTip:[page title]];
     [[view warningView] setHidden:state != SKAskWorkPageStateFailed];
+    [[view spinner] setHidden:state != SKAskWorkPageStatePending];
     if (state == SKAskWorkPageStatePending)
         [[view spinner] startAnimation:nil];
     else
@@ -414,8 +476,10 @@ static char SKAskPagesListDefaultsObservationContext;
     return fmax(rowHeight, CELL_MARGIN + imageHeight + TITLE_SPACING + titleHeight + CELL_MARGIN);
 }
 
+// The keyboard (and a selection made from outside the app's own code). A
+// click is handled when it completes, so not here while the mouse is down.
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
-    if (updatingSelection == NO)
+    if (updatingSelection == NO && [tableView isTrackingMouse] == NO)
         [self activatePageAtRow:[tableView selectedRow]];
 }
 

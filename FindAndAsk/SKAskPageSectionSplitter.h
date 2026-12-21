@@ -31,9 +31,11 @@ extern const NSUInteger SKAskMaximumWorkPagesPerAnswer; // 4
 /// each -appendString: costs time proportional to the new text (plus the
 /// length of a tag being held back), never a rescan from the start.
 ///
-/// - Visible text: everything outside the sections. Whitespace that follows a
-///   section is dropped when the visible text already ends in whitespace, so
-///   there is no blank gap where a section was. Characters that may be the
+/// - Visible text: everything outside the sections, never ending in
+///   whitespace: whitespace is held back until visible text follows it (so
+///   a blank line before a final section neither shows nor appears and then
+///   vanishes), and where a section was, one run of whitespace (the one
+///   before it, else the one after it) separates the text on both sides. Characters that may be the
 ///   start of a tag ("<", "<ski", "</skim_pa") are held back until they are
 ///   known not to be one, so no partial tag ever reaches the chat. The
 ///   visible text only ever grows: each value is a prefix of every later one.

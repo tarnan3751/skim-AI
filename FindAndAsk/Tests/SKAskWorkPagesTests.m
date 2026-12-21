@@ -193,7 +193,7 @@ SKASK_TEST(work_pages_only_a_page_and_truncation) {
     for (NSString *event in @[SKAskBlockStart(0), SKAskTextDelta(0, @"Answer.\n<skim_page title=\"T\">body"), SKAskStop(@"end_turn"), @"{\"type\": \"message_stop\"}"])
         [unclosed handleEventNamed:@"message" data:event];
     SKAskAssertEqualInt([[unclosed pageSections] count], 1);
-    SKAskAssertEqualObjects([[unclosed finalAnswerForQuestion:@"Q"] text], @"Answer.\n");
+    SKAskAssertEqualObjects([[unclosed finalAnswerForQuestion:@"Q"] text], @"Answer.");
     // ...and none at max_tokens: the chat text stands, with the note
     SKAskStreamAccumulator *cut = [[SKAskStreamAccumulator alloc] initWithDocumentChunks:@[]];
     [cut setSplitsWorkPages:YES];
@@ -267,4 +267,26 @@ SKASK_TEST(work_pages_citation_wholly_inside_a_page_is_dropped) {
     SKAskAnswer *final = [accumulator finalAnswerForQuestion:@"Q"];
     SKAskAssertEqualObjects([final text], @"Intro. End.");
     SKAskAssertEqualInt([[final citations] count], 0);
+}
+
+SKASK_TEST(work_pages_reply_ending_with_a_page_has_no_trailing_blank_line) {
+    SKAskStreamAccumulator *accumulator = [[SKAskStreamAccumulator alloc] initWithDocumentChunks:SKAskWorkChunks()];
+    [accumulator setSplitsWorkPages:YES];
+    // the cited block ends with the blank line before the page
+    NSArray *events = @[SKAskBlockStart(0), SKAskCitationDelta(0), SKAskTextDelta(0, @"The sky is blue, on a page titled Sky.\n\n"),
+                        SKAskBlockStart(1), SKAskTextDelta(1, @"<skim_page title=\"Sky\">blue</skim_page>\n"),
+                        SKAskStop(@"end_turn"), @"{\"type\": \"message_stop\"}"];
+    for (NSString *event in events) {
+        [accumulator handleEventNamed:@"message" data:event];
+        NSString *text = [[accumulator answerForQuestion:@"Q" complete:NO] text];
+        SKAskAssertFalse([text hasSuffix:@"\n"] || [text hasSuffix:@" "]);
+    }
+    SKAskAnswer *final = [accumulator finalAnswerForQuestion:@"Q"];
+    SKAskAssertEqualObjects([final text], @"The sky is blue, on a page titled Sky.");
+    SKAskAssertEqualInt([[final citations] count], 1);
+    NSRange range = [[[final citations] firstObject] answerRange];
+    SKAskAssertTrue(NSMaxRange(range) <= [[final text] length]);
+    SKAskAssertEqualObjects([[final text] substringWithRange:range], @"The sky is blue, on a page titled Sky.");
+    // the history keeps the reply as written
+    SKAskAssertTrue([[final rawText] hasSuffix:@"</skim_page>\n"]);
 }

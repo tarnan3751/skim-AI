@@ -62,7 +62,7 @@ SKASK_TEST(splitter_closes_the_hole) {
     SKAskAssertEqualObjects([[SKAskPageSectionSplitter splitterForString:@"Text.<skim_page title=\"A\">x</skim_page>\n\nMore."] visibleText], @"Text.\n\nMore.");
     SKAskAssertEqualObjects([[SKAskPageSectionSplitter splitterForString:@"Text.\n\n<skim_page title=\"A\">x</skim_page>\n\nMore."] visibleText], @"Text.\n\nMore.");
     SKAskAssertEqualObjects([[SKAskPageSectionSplitter splitterForString:@"<skim_page title=\"A\">x</skim_page>\n\nAnswer."] visibleText], @"Answer.");
-    SKAskAssertEqualObjects([[SKAskPageSectionSplitter splitterForString:@"Answer.\n\n<skim_page title=\"A\">x</skim_page>\n"] visibleText], @"Answer.\n\n");
+    SKAskAssertEqualObjects([[SKAskPageSectionSplitter splitterForString:@"Answer.\n\n<skim_page title=\"A\">x</skim_page>\n"] visibleText], @"Answer.");
     // two sections in a row
     SKAskPageSectionSplitter *two = [SKAskPageSectionSplitter splitterForString:@"Intro.\n<skim_page title=\"A\">a</skim_page>\n<skim_page title=\"B\">b</skim_page>\nOutro."];
     SKAskAssertEqualObjects([two visibleText], @"Intro.\nOutro.");
@@ -92,12 +92,12 @@ SKASK_TEST(splitter_lenient_tags) {
 SKASK_TEST(splitter_unclosed_nested_stray_and_limits) {
     // never closed: a page when the stream ended normally...
     SKAskPageSectionSplitter *unclosed = SKAskSplitInSteps(@"Answer.\n<skim_page title=\"T\">half a page", 3, NO, @"half");
-    SKAskAssertEqualObjects([unclosed visibleText], @"Answer.\n");
+    SKAskAssertEqualObjects([unclosed visibleText], @"Answer.");
     SKAskAssertEqualInt([[unclosed sections] count], 1);
     SKAskAssertEqualObjects([[[unclosed sections] firstObject] content], @"half a page");
     // ...and none when it was cut off; the chat text stands
     SKAskPageSectionSplitter *truncated = SKAskSplitInSteps(@"Answer.\n<skim_page title=\"T\">half a page", 3, YES, @"half");
-    SKAskAssertEqualObjects([truncated visibleText], @"Answer.\n");
+    SKAskAssertEqualObjects([truncated visibleText], @"Answer.");
     SKAskAssertEqualInt([[truncated sections] count], 0);
     // while open
     SKAskPageSectionSplitter *open = [[SKAskPageSectionSplitter alloc] init];
@@ -127,7 +127,7 @@ SKASK_TEST(splitter_unclosed_nested_stray_and_limits) {
     // a '<' held back at the end is released as text
     SKAskPageSectionSplitter *tail = [[SKAskPageSectionSplitter alloc] init];
     [tail appendString:@"x <skim_pa"];
-    SKAskAssertEqualObjects([tail visibleText], @"x ");
+    SKAskAssertEqualObjects([tail visibleText], @"x");
     [tail finishTruncated:NO];
     SKAskAssertEqualObjects([tail visibleText], @"x <skim_pa");
     // appends after finishing are ignored
@@ -186,4 +186,25 @@ SKASK_TEST(splitter_cost_is_linear_per_delta) {
     fprintf(stderr, "      splitter: %lu characters in %.3f s\n", (unsigned long)[reply length], elapsed);
     SKAskAssertEqualInt([[splitter sections] count], 3);
     SKAskAssertTrue(elapsed < 10.0);
+}
+
+SKASK_TEST(splitter_visible_text_never_ends_in_whitespace) {
+    NSString *reply = @"The period is T = 2\u03C0\u221A(L/g), on a page titled Pendulum period worked out.\n\n<skim_page title=\"Pendulum period\">\n$$T = 2\\pi\\sqrt{L/g}$$\n</skim_page>\n";
+    NSUInteger step;
+    for (step = 1; step <= [reply length]; step++) {
+        SKAskPageSectionSplitter *splitter = [[SKAskPageSectionSplitter alloc] init];
+        NSUInteger location = 0;
+        while (location < [reply length]) {
+            NSUInteger length = MIN(step, [reply length] - location);
+            [splitter appendString:[reply substringWithRange:NSMakeRange(location, length)]];
+            location += length;
+            NSString *visible = [splitter visibleText];
+            SKAskAssertTrue([visible length] == 0 || [[NSCharacterSet whitespaceAndNewlineCharacterSet] characterIsMember:[visible characterAtIndex:[visible length] - 1]] == NO);
+        }
+        [splitter finishTruncated:NO];
+        SKAskAssertEqualObjects([splitter visibleText], @"The period is T = 2\u03C0\u221A(L/g), on a page titled Pendulum period worked out.");
+    }
+    // ordinary text keeps its inner whitespace and loses only the trailing run
+    SKAskAssertEqualObjects([[SKAskPageSectionSplitter splitterForString:@"One.\n\n- two\n- three\n\n"] visibleText], @"One.\n\n- two\n- three");
+    SKAskAssertEqualObjects([[SKAskPageSectionSplitter splitterForString:@"  \n"] visibleText], @"");
 }
