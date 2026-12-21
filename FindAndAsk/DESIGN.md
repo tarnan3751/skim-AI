@@ -260,6 +260,19 @@ confuse it with page images, which are document pages sent *to* Claude.
 - Showing the ask bar opens the left pane if it is closed; removing the bar
   closes it again only if the bar opened it and the reader has not toggled
   it since.
+- Three things the first Mac runs taught, each now guarded by the self-test:
+  - `drawRect:` must fill its bounds, never the dirty rect. Since macOS 14
+    views are not clipped to their bounds and the dirty rect can be larger;
+    the overlay painted a grey band over the title bar.
+  - A PDF view cannot be positioned before it has its size and scale. The
+    overlay holds a newly shown page at its top after layout and while its
+    own height changes, until the reader scrolls, presses a key or clicks.
+  - The pages list decides itself what a click is (`SKAskPagesTableView`:
+    mouse down and up in the same row), takes every click in the table,
+    and accepts the first click on an inactive window; nothing depends on
+    the table's action being sent.
+- Not exercised by the self-test: the overlay's "Save as PDF…" panel, and a
+  page that fails to typeset (the overlay then shows its source as text).
 
 ## Tests
 
