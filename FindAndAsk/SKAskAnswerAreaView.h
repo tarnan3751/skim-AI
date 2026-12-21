@@ -64,6 +64,15 @@ NS_ASSUME_NONNULL_BEGIN
 /// without scrolling. 0 when there is no text.
 - (CGFloat)layOutTextAndReturnFittingHeight;
 
+/// The least height the panel can be dragged to: just the resize handle
+/// (6 points), so it can always be dragged open again. No text has to show.
+@property (nonatomic, readonly) CGFloat minimumHeight;
+
+/// Call after the panel's height changes: below the text's top and bottom
+/// insets no text can show, so the scroll view is hidden there (no sliver of
+/// a line, no scroller under the handle). It keeps its scroll position.
+- (void)updateForHeight:(CGFloat)height;
+
 /// YES when the end of the text is visible (within a couple of points).
 @property (nonatomic, readonly, getter=isScrolledToBottom) BOOL scrolledToBottom;
 

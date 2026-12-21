@@ -30,6 +30,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, nullable, readonly) SKAskWorkPage *displayedAskWorkPage;
 /// Opens the contents pane if it is closed and selects the Claude's Pages tab.
 - (void)selectAskPagesTab;
+/// YES while the contents pane is open because a Find or Find and Ask bar
+/// opened it; removing the last bar then closes it. For the self-test.
+@property (nonatomic, readonly) BOOL leftSidePaneOpenedByTopBar;
 
 // For SKMainWindowController's own files.
 
@@ -37,10 +40,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)hideAskWorkPageAnimating:(BOOL)animate;
 /// Right after the Find and Ask controller is created.
 - (void)askPagesDidCreateFindAskController;
-/// The Find and Ask bar is about to be added to the window: opens a closed contents pane.
-- (void)askPagesFindAskBarWillShow;
-/// The Find and Ask bar was removed: closes the contents pane if the bar opened it.
-- (void)askPagesFindAskBarDidHideAllowingAnimation:(BOOL)allowAnimation;
+/// The Find or the Find and Ask bar is about to be added to the window, also
+/// as the second half of a swap: opens a closed contents pane. A pane that is
+/// already open, and the memory of who opened it, are left as they are.
+- (void)topBarWillShowOpeningLeftSidePane;
+/// The last bar left the slot (not on a swap): closes the contents pane if a
+/// bar opened it and the reader has not closed it since.
+- (void)topBarDidHideClosingLeftSidePaneAllowingAnimation:(BOOL)allowAnimation;
 /// A bar was added to or removed from the slot over the PDF.
 - (void)askPagesTopBarsDidChange;
 /// The contents pane was collapsed or expanded, by anyone.

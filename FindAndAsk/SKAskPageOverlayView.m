@@ -21,6 +21,13 @@
 // Below the 490 of the bar's answer height and the 500 at which the window
 // holds its size: nothing in the overlay can ask the window for room.
 #define CONTENT_PRIORITY    480.0
+// The overlay keeps room for its header (485) over staying below the answer
+// panel (the window controller's 480), so a panel dragged nearly to the
+// bottom covers the header instead of crushing it; below the answer height
+// (490), so it never pushes the panel. The header's own height (488) gives
+// way only in a PDF area shorter than the header.
+#define MIN_HEIGHT_PRIORITY 485.0
+#define HEADER_HEIGHT_PRIORITY 488.0
 
 // Identifiers the self-test finds the views by
 static NSString * const SKAskPageOverlayIdentifier = @"SKAskPageOverlay";
@@ -147,6 +154,8 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
     [self addSubview:view positioned:NSWindowBelow relativeTo:header];
     [NSLayoutConstraint activateConstraints:@[
         [[view topAnchor] constraintEqualToAnchor:[header bottomAnchor]],
+        // never a negative height, however far the answer panel is dragged down
+        [[view heightAnchor] constraintGreaterThanOrEqualToConstant:0.0],
         [[view leadingAnchor] constraintEqualToAnchor:[self leadingAnchor]],
         [[self trailingAnchor] constraintEqualToAnchor:[view trailingAnchor]],
         [[self bottomAnchor] constraintEqualToAnchor:[view bottomAnchor]]]];
@@ -159,6 +168,10 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
         shownState = SKAskWorkPageStatePending;
 
         [self setIdentifier:SKAskPageOverlayIdentifier];
+        // views no longer clip to their bounds by default since macOS 14; a
+        // squeezed overlay must not paint its spinner or label below the PDF area
+        if (@available(macOS 14.0, *))
+            [self setClipsToBounds:YES];
         [self setAccessibilityElement:YES];
         [self setAccessibilityRole:NSAccessibilityGroupRole];
         [self setAccessibilityLabel:NSLocalizedString(@"Claude's page", @"Accessibility description")];
@@ -207,11 +220,16 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 
         [self addSubview:header];
 
+        NSLayoutConstraint *headerHeightConstraint = [[header heightAnchor] constraintEqualToConstant:HEADER_HEIGHT];
+        [headerHeightConstraint setPriority:HEADER_HEIGHT_PRIORITY];
+        NSLayoutConstraint *minHeightConstraint = [[self heightAnchor] constraintGreaterThanOrEqualToConstant:HEADER_HEIGHT];
+        [minHeightConstraint setPriority:MIN_HEIGHT_PRIORITY];
         [NSLayoutConstraint activateConstraints:@[
             [[header topAnchor] constraintEqualToAnchor:[self topAnchor]],
             [[header leadingAnchor] constraintEqualToAnchor:[self leadingAnchor]],
             [[self trailingAnchor] constraintEqualToAnchor:[header trailingAnchor]],
-            [[header heightAnchor] constraintEqualToConstant:HEADER_HEIGHT],
+            headerHeightConstraint,
+            minHeightConstraint,
             [[titleField leadingAnchor] constraintEqualToAnchor:[header leadingAnchor] constant:HEADER_MARGIN],
             [[titleField centerYAnchor] constraintEqualToAnchor:[header centerYAnchor]],
             [[saveButton leadingAnchor] constraintGreaterThanOrEqualToAnchor:[titleField trailingAnchor] constant:HEADER_SPACING],
@@ -261,6 +279,8 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 
         // a Pending page: it is still being typeset
         pendingView = [[NSView alloc] initWithFrame:[pdfView frame]];
+        if (@available(macOS 14.0, *))
+            [pendingView setClipsToBounds:YES];
         pendingSpinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0.0, 0.0, 32.0, 32.0)];
         [pendingSpinner setTranslatesAutoresizingMaskIntoConstraints:NO];
         [pendingSpinner setStyle:NSProgressIndicatorStyleSpinning];

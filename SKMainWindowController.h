@@ -205,7 +205,7 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
         unsigned int needsCleanup:1;
         unsigned int thumbnailsNeedUpdateAfterPresentaton:1;
         unsigned int thumbnailsUpdatedDuringPresentaton:1;
-        unsigned int askOpenedLeftSidePane:1;
+        unsigned int topBarOpenedLeftSidePane:1;
         unsigned int isChangingLeftSidePaneForAsk:1;
     } mwcFlags;
 }

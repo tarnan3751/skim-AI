@@ -49,11 +49,23 @@
 
 #define SKST_SAMPLE_INTERVAL     0.1
 #define SKST_DEFAULT_TIMEOUT     540.0
-// the hard upper limit of the answer panel (+[SKAskSettings answerHeightFraction] is clamped to it)
-#define SKST_MAX_ANSWER_FRACTION 0.70
 #define SKST_DEFAULT_ANSWER_FRACTION 0.18
-#define SKST_MIN_ANSWER_FRACTION 0.08
-#define SKST_MIN_PDF_ROOM        64.0
+// Round 7: the panel's drag range is "the smallest possible draggable range"
+// (the user: no text has to be readable) up to "the whole area under the
+// strip": floor = min(the handle's height, ceiling); ceiling = floor(room
+// from the panel's top to its superview's bottom - 4 pt for the shadow), at
+// most the superview's height.
+#define SKST_ANSWER_BOTTOM_RESERVE   4.0
+#define SKST_ANSWER_BOTTOM_TOLERANCE 1.0
+// The bar reports both limits (points, clamping applied): the find-ask
+// controller's minimumAnswerHeight / maximumAnswerHeight. The floor is the
+// handle, 6 pt, if they cannot be read.
+#define SKST_ANSWER_FLOOR_FALLBACK   6.0
+// under this height the text's 8 pt top and bottom insets leave no line: the
+// answer area hides its scroll view
+#define SKST_ANSWER_SCROLL_HIDDEN_BELOW 16.0
+#define SKST_ANSWER_FLOOR_BAND_LOW   4.0
+#define SKST_ANSWER_FLOOR_BAND_HIGH  12.0
 #define SKST_SHADOW_HEIGHT       4.0
 #define SKST_TOLERANCE           0.5
 #define SKST_MAX_SNAPSHOTS       11
@@ -229,7 +241,7 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey, id> *)change context:(void *)context {
     id value = [change objectForKey:NSKeyValueChangeNewKey];
-    NSString *text = [value isKindOfClass:[NSString class]] ? value : nil;
+    NSString *text = [value isKindOfClass:[NSString class]] ? value : ([value isKindOfClass:[NSNumber class]] ? [(NSNumber *)value stringValue] : nil);
     if ([text length] > 0 && [[[self values] lastObject] isEqualToString:text] == NO)
         [[self values] addObject:text];
 }
@@ -329,7 +341,11 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 @property (nonatomic) BOOL answerGrowing;
 @property (nonatomic) NSUInteger minLengthSinceAsk;
 @property (nonatomic) NSUInteger lastStreamLength;
-@property (nonatomic) CGFloat pinnedClipBeforeWheel;   // round 6: pages-many-pinned   // round 6: the text may get shorter (a note taken back)
+@property (nonatomic) CGFloat pinnedClipBeforeWheel;   // round 6: pages-many-pinned
+@property (nonatomic, strong) SKSTValueRecorder *paneCollapseRecorder;   // round 7: the left split view item's collapsed
+@property (nonatomic, strong) NSTimer *paneWatchTimer;
+@property (nonatomic) NSUInteger paneWatchSamples;
+@property (nonatomic) NSUInteger paneWatchClosedSamples;   // round 6: the text may get shorter (a note taken back)
 // page images: what the replay server saw for the last question
 @property (nonatomic, copy) NSArray<NSString *> *serverImages;
 @property (nonatomic, copy) NSArray<NSString *> *serverImageProblems;
@@ -1237,9 +1253,11 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
                 [self fail:@"answer-top-equals-strip-bottom" detail:[NSString stringWithFormat:@"answer top %.1f, strip bottom %.1f (delta %.1f)", NSMinY(areaRect), NSMaxY(stripRect), NSMinY(areaRect) - NSMaxY(stripRect)]];
             if (NSMaxY(areaRect) > windowHeight + SKST_TOLERANCE || NSMinX(areaRect) < -SKST_TOLERANCE || NSMaxX(areaRect) > NSWidth([w frame]) + SKST_TOLERANCE)
                 [self fail:@"answer-inside-window" detail:[NSString stringWithFormat:@"answer %@ window height %.1f", SKSTRectString(areaRect), windowHeight]];
-            CGFloat contentHeight = superview ? NSHeight([superview frame]) : NSHeight([[w contentView] frame]);
-            if (NSHeight(areaRect) > SKST_MAX_ANSWER_FRACTION * contentHeight + 1.0)
-                [self fail:@"answer-height-at-most-maximum-fraction" detail:[NSString stringWithFormat:@"answer height %.1f > %.2f x content %.1f = %.1f", NSHeight(areaRect), SKST_MAX_ANSWER_FRACTION, contentHeight, SKST_MAX_ANSWER_FRACTION * contentHeight]];
+            // round 7: no fraction ceiling any more; the panel stays inside
+            // the area under the strip (its superview), never past its bottom
+            NSRect superRect = superview ? [self windowRectOfView:superview] : [self windowRectOfView:[w contentView]];
+            if (NSMaxY(areaRect) > NSMaxY(superRect) - SKST_ANSWER_BOTTOM_RESERVE + 1.0)
+                [self fail:@"answer-panel-inside-area-under-strip" detail:[NSString stringWithFormat:@"answer %@ ends at %.1f, the area under the strip at %.1f (%.0f pt kept for the shadow)", SKSTRectString(areaRect), NSMaxY(areaRect), NSMaxY(superRect), SKST_ANSWER_BOTTOM_RESERVE]];
         }
         if ([self streaming]) {
             // Asking replaces a failed attempt or note and swaps the status
@@ -3317,9 +3335,9 @@ static double SKSTInkShare(NSBitmapImageRep *rep) {
 }
 
 // What the bar should show for `fraction` with a text taller than the cap:
-// round(fraction x H), clamped between ceil(0.08 H) and the smaller of 0.70 H
-// and the room below the panel's top less the shadow and 64 pt for the PDF
-// (H: the height of the bar's superview, Skim's centerContentView).
+// round(fraction x H), clamped (round 7) between the floor and the room from
+// the panel's top to the bottom of the bar's superview (Skim's
+// centerContentView, height H) less what is kept free there.
 - (CGFloat)expectedAnswerHeightForFraction:(double)fraction contentHeight:(CGFloat *)contentHeight {
     NSView *area = [self barSubview:SKSTAreaID];
     NSView *superview = [[self barView] superview];
@@ -3329,8 +3347,8 @@ static double SKSTInkShare(NSBitmapImageRep *rep) {
     CGFloat height = NSHeight(bounds);
     NSRect areaRect = [superview convertRect:[area frame] fromView:[area superview]];
     CGFloat below = [superview isFlipped] ? NSMaxY(bounds) - NSMinY(areaRect) : NSMaxY(areaRect) - NSMinY(bounds);
-    CGFloat maximum = floor(MAX(0.0, MIN(SKST_MAX_ANSWER_FRACTION * height, below - SKST_SHADOW_HEIGHT - SKST_MIN_PDF_ROOM)));
-    CGFloat minimum = MIN(ceil(SKST_MIN_ANSWER_FRACTION * height), maximum);
+    CGFloat maximum = floor(MIN(height, MAX(0.0, below - SKST_ANSWER_BOTTOM_RESERVE)));
+    CGFloat minimum = MIN([self answerFloorHeight:NULL], maximum);
     if (contentHeight)
         *contentHeight = height;
     return MAX(minimum, MIN(round(fraction * height), maximum));
@@ -4003,8 +4021,9 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
     [steps addObject:[SKAskSelfTest action:@"height after reopening; double-click" run:^(SKAskSelfTest *t) {
         CGFloat height = [t answerAreaHeight];
         [t check:fabs(height - [t heightAfterDrag]) <= 1.5 name:@"saved-height-restored-on-reopen" detail:[NSString stringWithFormat:@"%.1f, %.1f before closing", height, [t heightAfterDrag]]];
-        [t sendMouseToResizeHandleDragBy:0.0 clickCount:2];
     }]];
+    [steps addObjectsFromArray:[SKAskSelfTest dragToTheEnds]];
+    [steps addObject:[SKAskSelfTest action:@"double-click the handle" run:^(SKAskSelfTest *t) { [t sendMouseToResizeHandleDragBy:0.0 clickCount:2]; }]];
     [steps addObject:[SKAskSelfTest sleep:0.5]];
     [steps addObject:[SKAskSelfTest action:@"after the double-click" run:^(SKAskSelfTest *t) {
         id stored = [t storedAnswerHeightFraction];
@@ -4018,7 +4037,7 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
         }
         [t checkAnswerHeightIsCap:@"double-click-resets-height" fraction:SKST_DEFAULT_ANSWER_FRACTION];
     }]];
-    [self addScenario:@"answer-resize-handle" timeout:30.0 steps:steps];
+    [self addScenario:@"answer-resize-handle" timeout:55.0 steps:steps];
 }
 
 - (void)buildClaudePagesScenarios {
@@ -4076,6 +4095,9 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
     }]];
     [steps addObject:[SKAskSelfTest sleep:0.5]];
     [self addScenario:@"pane-follows-bar" timeout:35.0 steps:steps];
+
+    // round 7: Find opens the pane too, and a swap never closes it
+    [self buildFindOpensPaneScenario];
 
     // Off: no page instructions; Only When Asked: instructions
     steps = [NSMutableArray arrayWithObject:[SKAskSelfTest requireTypesetter]];
@@ -5699,6 +5721,347 @@ static NSInteger SKSTLargestColourDifference(NSArray<NSString *> *a, NSArray<NSS
     }]];
     [steps addObject:[SKAskSelfTest sleep:0.5]];
     [self addScenario:@"pages-many-pinned" timeout:90.0 steps:steps];
+}
+
+#pragma mark Round 7: Find opens the contents pane too
+
+- (BOOL)findBarIsShown {
+    NSViewController *controller = [self findController];
+    NSView *view = [controller isKindOfClass:[NSViewController class]] && [controller isViewLoaded] ? [controller view] : nil;
+    return view && [view window] == [self window] && [view isHiddenOrHasHiddenAncestor] == NO;
+}
+
+- (void)removeFindBar {
+    id controller = [self findController];
+    SKSTLog(@"STEP %@ remove the Find bar (shown=%d, pane open=%d)", [self scn], [self findBarIsShown], [self leftPaneOpen]);
+    if ([controller respondsToSelector:@selector(remove:)])
+        [controller remove:nil];
+}
+
+// The left pane's split view item: its `collapsed` is observed during a swap.
+- (id)leftPaneSplitViewItem {
+    @try {
+        id split = [[self windowController] valueForKey:@"splitViewController"];
+        id items = [split respondsToSelector:@selector(splitViewItems)] ? [split splitViewItems] : nil;
+        return [items isKindOfClass:[NSArray class]] ? [(NSArray *)items firstObject] : nil;
+    }
+    @catch (id exception) {
+        SKSTLog(@"WARN %@ splitViewController raised %@", [self scn], SKSTOneLine([exception description], 200));
+        return nil;
+    }
+}
+
+// Watches the pane across a swap two ways: every change of the split view
+// item's `collapsed` (KVO, so a close and reopen within one pass is still
+// seen), and -leftSidePaneIsOpen sampled every 10 ms in all run-loop modes.
+- (void)startPaneWatch {
+    [[self paneCollapseRecorder] stop];
+    [self setPaneCollapseRecorder:[[SKSTValueRecorder alloc] initWithObject:[self leftPaneSplitViewItem] keyPath:@"collapsed"]];
+    [self setPaneWatchSamples:0];
+    [self setPaneWatchClosedSamples:0];
+    [[self paneWatchTimer] invalidate];
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.01 target:self selector:@selector(paneWatchTick:) userInfo:nil repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    [self setPaneWatchTimer:timer];
+}
+
+- (void)paneWatchTick:(NSTimer *)timer {
+    [self setPaneWatchSamples:[self paneWatchSamples] + 1];
+    if ([self leftPaneOpen] == NO)
+        [self setPaneWatchClosedSamples:[self paneWatchClosedSamples] + 1];
+}
+
+- (void)stopPaneWatchAndCheck:(NSString *)name {
+    [[self paneWatchTimer] invalidate];
+    [self setPaneWatchTimer:nil];
+    NSArray *values = [[[self paneCollapseRecorder] values] copy] ?: @[];
+    [[self paneCollapseRecorder] stop];
+    [self setPaneCollapseRecorder:nil];
+    BOOL collapsedSeen = [values containsObject:@"1"];
+    NSString *detail = [NSString stringWithFormat:@"split view item collapsed values [%@]; %lu of %lu samples closed; open now %d", [values componentsJoinedByString:@","], (unsigned long)[self paneWatchClosedSamples], (unsigned long)[self paneWatchSamples], [self leftPaneOpen]];
+    SKSTLog(@"PANE %@ %@: %@", [self scn], name, detail);
+    [self check:collapsedSeen == NO && [self paneWatchClosedSamples] == 0 && [self leftPaneOpen] name:name detail:detail];
+}
+
++ (NSArray<SKSTStep> *)closeAllBars {
+    return @[
+        [self action:@"no bar" run:^(SKAskSelfTest *t) {
+            [t setExpectBar:NO];
+            if ([t barIsInWindow])
+                [[t askController] remove:nil];
+            if ([t findBarIsShown])
+                [t removeFindBar];
+        }],
+        [self wait:@"no bar shown" timeout:4.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t barIsInWindow] == NO && [t findBarIsShown] == NO; }],
+        [self sleep:0.5]];
+}
+
++ (NSArray<SKSTStep> *)paneClosed {
+    return @[
+        [self action:@"pane closed" run:^(SKAskSelfTest *t) { if ([t leftPaneOpen]) [t toggleLeftPane]; }],
+        [self wait:@"left pane closed" timeout:3.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t leftPaneOpen] == NO; }],
+        [self sleep:0.3]];
+}
+
++ (NSArray<SKSTStep> *)showFind:(NSString *)label {
+    return @[
+        [self action:[@"show the Find bar " stringByAppendingString:label] run:^(SKAskSelfTest *t) { [t setExpectBar:NO]; [[t windowController] showFindBar]; }],
+        [self wait:@"Find bar shown" timeout:4.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t findBarIsShown] && [t barIsInWindow] == NO; }],
+        [self sleep:0.6]];
+}
+
++ (NSArray<SKSTStep> *)removeFind:(NSString *)label {
+    return @[
+        [self action:[@"remove the Find bar " stringByAppendingString:label] run:^(SKAskSelfTest *t) { [t removeFindBar]; }],
+        [self wait:@"Find bar gone" timeout:4.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t findBarIsShown] == NO; }],
+        [self sleep:1.3]];
+}
+
++ (NSArray<SKSTStep> *)removeAsk:(NSString *)label {
+    return @[
+        [self action:[@"remove the Ask bar " stringByAppendingString:label] run:^(SKAskSelfTest *t) { [t setExpectBar:NO]; [[t askController] remove:nil]; }],
+        [self wait:@"Ask bar gone" timeout:4.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t barIsInWindow] == NO; }],
+        [self sleep:1.3]];
+}
+
+// -leftSidePaneOpenedByTopBar on the window controller: 1/0, or -1 when it is not there.
+- (NSInteger)paneOpenedByTopBar {
+    id controller = [self windowController];
+    SEL selector = NSSelectorFromString(@"leftSidePaneOpenedByTopBar");
+    if ([controller respondsToSelector:selector] == NO)
+        return -1;
+    BOOL (*opened)(id, SEL) = (BOOL (*)(id, SEL))[controller methodForSelector:selector];
+    return opened ? (opened(controller, selector) ? 1 : 0) : -1;
+}
+
+// The pane open or closed, and the "a bar opened it" mark as expected.
++ (SKSTStep)checkPane:(BOOL)open mark:(BOOL)mark name:(NSString *)name {
+    return [self action:[@"check " stringByAppendingString:name] run:^(SKAskSelfTest *t) {
+        NSInteger opened = [t paneOpenedByTopBar];
+        NSString *detail = [NSString stringWithFormat:@"pane %@, expected %@; opened by a bar %ld, expected %d; Find bar %d, Ask bar %d; %@", [t leftPaneOpen] ? @"open" : @"closed", open ? @"open" : @"closed", (long)opened, mark, [t findBarIsShown], [t barIsInWindow], [t leftPaneStateDescription]];
+        [t check:[t leftPaneOpen] == open name:name detail:detail];
+        [t check:opened == (mark ? 1 : 0) name:[name stringByAppendingString:@"-mark"] detail:detail];
+    }];
+}
+
+- (void)buildFindOpensPaneScenario {
+    NSMutableArray *steps = [NSMutableArray array];
+    [steps addObject:[SKAskSelfTest action:@"remember the pane" run:^(SKAskSelfTest *t) { [t setPaneWasOpen:[t leftPaneOpen]]; }]];
+    [steps addObjectsFromArray:[SKAskSelfTest closeAllBars]];
+    // Find alone: opens the pane, closes it again
+    [steps addObjectsFromArray:[SKAskSelfTest paneClosed]];
+    [steps addObjectsFromArray:[SKAskSelfTest showFind:@"(pane closed)"]];
+    [steps addObject:[SKAskSelfTest checkPane:YES mark:YES name:@"find-opens-pane"]];
+    [steps addObjectsFromArray:[SKAskSelfTest removeFind:@"(it opened the pane)"]];
+    [steps addObject:[SKAskSelfTest checkPane:NO mark:NO name:@"find-closes-pane-it-opened"]];
+    // a pane the reader opened is left alone
+    [steps addObject:[SKAskSelfTest action:@"the reader opens the pane" run:^(SKAskSelfTest *t) { if ([t leftPaneOpen] == NO) [t toggleLeftPane]; }]];
+    [steps addObject:[SKAskSelfTest wait:@"left pane open" timeout:3.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t leftPaneOpen]; }]];
+    [steps addObjectsFromArray:[SKAskSelfTest showFind:@"(pane already open)"]];
+    [steps addObject:[SKAskSelfTest checkPane:YES mark:NO name:@"find-leaves-open-pane-open"]];
+    [steps addObjectsFromArray:[SKAskSelfTest removeFind:@"(the reader opened the pane)"]];
+    [steps addObject:[SKAskSelfTest checkPane:YES mark:NO name:@"find-leaves-readers-pane-open"]];
+    // the reader closes the pane while Find shows it: it stays closed
+    [steps addObjectsFromArray:[SKAskSelfTest paneClosed]];
+    [steps addObjectsFromArray:[SKAskSelfTest showFind:@"(then the reader closes the pane)"]];
+    [steps addObject:[SKAskSelfTest action:@"the reader closes the pane" run:^(SKAskSelfTest *t) { if ([t leftPaneOpen]) [t toggleLeftPane]; }]];
+    [steps addObject:[SKAskSelfTest wait:@"left pane closed" timeout:3.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t leftPaneOpen] == NO; }]];
+    [steps addObject:[SKAskSelfTest checkPane:NO mark:NO name:@"reader-closing-pane-clears-mark"]];
+    [steps addObjectsFromArray:[SKAskSelfTest removeFind:@"(the reader closed the pane)"]];
+    [steps addObject:[SKAskSelfTest checkPane:NO mark:NO name:@"pane-closed-by-reader-stays-closed"]];
+    // Find -> Ask -> close: no flicker, closed at the end
+    [steps addObjectsFromArray:[SKAskSelfTest showFind:@"(before the swap to Ask)"]];
+    [steps addObject:[SKAskSelfTest checkPane:YES mark:YES name:@"find-opens-pane-before-swap"]];
+    [steps addObject:[SKAskSelfTest action:@"watch the pane; swap to Ask" run:^(SKAskSelfTest *t) { [t startPaneWatch]; [t showAskBar]; }]];
+    [steps addObject:[SKAskSelfTest wait:@"Ask bar in" timeout:4.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t barIsInWindow] && [t findBarIsShown] == NO; }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"pane during Find -> Ask" run:^(SKAskSelfTest *t) { [t stopPaneWatchAndCheck:@"pane-stays-open-find-to-ask"]; }]];
+    [steps addObject:[SKAskSelfTest checkPane:YES mark:YES name:@"mark-carries-find-to-ask"]];
+    [steps addObjectsFromArray:[SKAskSelfTest removeAsk:@"(the pane was opened by Find)"]];
+    [steps addObject:[SKAskSelfTest checkPane:NO mark:NO name:@"pane-opened-by-find-closes-after-ask"]];
+    // Ask -> Find -> close likewise
+    [steps addObjectsFromArray:[SKAskSelfTest openBar:@"(before the swap to Find)"]];
+    [steps addObject:[SKAskSelfTest checkPane:YES mark:YES name:@"ask-opens-pane-before-swap"]];
+    [steps addObject:[SKAskSelfTest action:@"watch the pane; swap to Find" run:^(SKAskSelfTest *t) { [t startPaneWatch]; [t setExpectBar:NO]; [[t windowController] showFindBar]; }]];
+    [steps addObject:[SKAskSelfTest wait:@"Find bar in" timeout:4.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t findBarIsShown] && [t barIsInWindow] == NO; }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"pane during Ask -> Find" run:^(SKAskSelfTest *t) { [t stopPaneWatchAndCheck:@"pane-stays-open-ask-to-find"]; }]];
+    [steps addObject:[SKAskSelfTest checkPane:YES mark:YES name:@"mark-carries-ask-to-find"]];
+    [steps addObjectsFromArray:[SKAskSelfTest removeFind:@"(the pane was opened by Ask)"]];
+    [steps addObject:[SKAskSelfTest checkPane:NO mark:NO name:@"pane-opened-by-ask-closes-after-find"]];
+    // back to how the pane was
+    [steps addObject:[SKAskSelfTest action:@"pane as before" run:^(SKAskSelfTest *t) {
+        if ([t leftPaneOpen] != [t paneWasOpen])
+            [t toggleLeftPane];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    [self addScenario:@"find-opens-pane" timeout:60.0 steps:steps];
+}
+
+#pragma mark Round 7: the answer panel's whole drag range
+
+// A height the bar reports (minimumAnswerHeight, maximumAnswerHeight), or NAN.
+- (CGFloat)barReportedHeight:(NSString *)key {
+    @try {
+        id value = [[self askController] valueForKey:key];
+        return [value respondsToSelector:@selector(doubleValue)] ? [value doubleValue] : NAN;
+    }
+    @catch (id exception) {
+        SKSTLog(@"WARN %@ the bar has no %@ (%@)", [self scn], key, SKSTOneLine([exception description], 120));
+        return NAN;
+    }
+}
+
+// The panel's floor as the bar reports it; the handle's 6 pt if it cannot be read.
+- (CGFloat)answerFloorHeight:(BOOL *)fromCode {
+    CGFloat reported = [self barReportedHeight:@"minimumAnswerHeight"];
+    if (fromCode)
+        *fromCode = SKSTIsNaN(reported) == NO;
+    return SKSTIsNaN(reported) ? SKST_ANSWER_FLOOR_FALLBACK : reported;
+}
+
+- (NSScrollView *)answerScrollView {
+    return [[self answerTextView] enclosingScrollView];
+}
+
+// The transcript is scrolled to its end (the last line in view).
+- (BOOL)transcriptAtEnd {
+    NSTextView *textView = [self answerTextView];
+    NSRect visible = [textView visibleRect];
+    return NSHeight([textView bounds]) <= 0.0 || NSMaxY(visible) >= NSHeight([textView bounds]) - 2.0;
+}
+
+// The handle is inside the window and the hit test at its centre finds it.
+- (BOOL)handleGrabbable:(NSString **)description {
+    NSWindow *w = [self window];
+    NSView *handle = [self barSubview:SKSTResizeHandleID];
+    NSRect r = [self windowRectOfView:handle];
+    NSView *hit = handle ? [self hitViewAtTopLeftPoint:NSMakePoint(NSMidX(r), NSMidY(r))] : nil;
+    BOOL inside = handle && NSMinY(r) >= -0.5 && NSMaxY(r) <= NSHeight([w frame]) + 0.5 && NSMinX(r) >= -0.5 && NSMaxX(r) <= NSWidth([w frame]) + 0.5;
+    BOOL hits = hit && (hit == handle || [hit isDescendantOf:handle]);
+    if (description)
+        *description = [NSString stringWithFormat:@"handle %@ (inside the window %d), hit at its centre %@", handle ? SKSTRectString(r) : @"MISSING", inside, [hit className] ?: @"nil"];
+    return inside && hits;
+}
+
+// Visible height of the transcript and one line of its font.
+- (CGFloat)visibleTextHeight:(CGFloat *)lineHeight {
+    NSTextView *textView = [self answerTextView];
+    NSFont *font = [textView font] ?: [NSFont systemFontOfSize:[NSFont systemFontSize]];
+    NSLayoutManager *layout = [textView layoutManager];
+    if (lineHeight)
+        *lineHeight = layout ? [layout defaultLineHeightForFont:font] : ceil([font ascender] - [font descender] + [font leading]);
+    NSRect visible = [textView visibleRect];
+    return NSHeight(visible);
+}
+
+- (void)checkDragEnd:(NSString *)which {
+    CGFloat contentHeight = 0.0;
+    BOOL minimum = [which isEqualToString:@"minimum"];
+    CGFloat expected = [self expectedAnswerHeightForFraction:minimum ? 0.0 : 1000.0 contentHeight:&contentHeight];
+    CGFloat height = [self answerAreaHeight];
+    CGFloat textHeight = NSHeight([[self answerTextView] frame]);
+    NSString *handle = nil;
+    BOOL grabbable = [self handleGrabbable:&handle];
+    CGFloat line = 0.0;
+    CGFloat visible = [self visibleTextHeight:&line];
+    NSRect area = [self windowRectOfView:[self barSubview:SKSTAreaID]];
+    NSRect under = [self windowRectOfView:[[self barView] superview]];
+    NSRect pdf = [self windowRectOfView:[self pdfView]];
+    SKSTLog(@"HEIGHT %@ dragged to the %@: panel %.1f (%@), expected %.1f by the rule; text %.1f; visible text %.1f, one line %.1f; area under the strip ends at %.1f, PDF view ends at %.1f; %@", [self scn], which, height, SKSTRectString(area), expected, textHeight, visible, line, NSMaxY(under), NSMaxY(pdf), handle);
+    [self check:grabbable name:[NSString stringWithFormat:@"handle-grabbable-at-%@", which] detail:handle];
+    [self check:NSEqualRects([[self window] frame], [self streamWindowFrame]) name:[NSString stringWithFormat:@"window-frame-unchanged-at-%@", which] detail:[NSString stringWithFormat:@"%@ -> %@", NSStringFromRect([self streamWindowFrame]), NSStringFromRect([[self window] frame])]];
+    if (minimum) {
+        BOOL fromCode = NO;
+        CGFloat floorHeight = [self answerFloorHeight:&fromCode];
+        NSView *handleView = [self barSubview:SKSTResizeHandleID];
+        CGFloat handleHeight = handleView ? NSHeight([handleView frame]) : NAN;
+        id raw = nil;
+        @try {
+            raw = [[self barSubview:SKSTAreaID] valueForKey:@"minimumHeight"];
+        }
+        @catch (id exception) {
+        }
+        NSScrollView *scroll = [self answerScrollView];
+        NSRect areaRect = [self windowRectOfView:[self barSubview:SKSTAreaID]];
+        NSView *centreHit = [self hitViewAtTopLeftPoint:NSMakePoint(NSMidX(areaRect), NSMidY(areaRect))];
+        SKSTLog(@"HEIGHT %@ floor %.1f (%@; the answer area's raw minimumHeight %@), handle frame height %.1f, panel %.1f; text scroll view hidden=%d; hit at the panel's centre %@; first responder %@", [self scn], floorHeight, fromCode ? @"minimumAnswerHeight from the bar" : @"FALLBACK 6: the bar reports no minimumAnswerHeight", raw ?: @"?", handleHeight, height, [scroll isHiddenOrHasHiddenAncestor], [centreHit className] ?: @"nil", [[[self window] firstResponder] className] ?: @"nil");
+        [self check:fabs(height - expected) <= 1.0 name:@"drag-far-up-ends-at-minimum" detail:[NSString stringWithFormat:@"panel %.1f, floor %.1f (the bar's %.1f, or the ceiling if lower)", height, expected, floorHeight]];
+        [self check:floorHeight >= SKST_ANSWER_FLOOR_BAND_LOW && floorHeight <= SKST_ANSWER_FLOOR_BAND_HIGH && fabs(floorHeight - handleHeight) <= 1.0 name:@"answer-floor-is-the-handle" detail:[NSString stringWithFormat:@"floor %.1f (expected %.0f to %.0f), handle frame height %.1f", floorHeight, SKST_ANSWER_FLOOR_BAND_LOW, SKST_ANSWER_FLOOR_BAND_HIGH, handleHeight]];
+        if (height < SKST_ANSWER_SCROLL_HIDDEN_BELOW)
+            [self check:scroll && [scroll isHiddenOrHasHiddenAncestor] name:@"text-hidden-at-minimum" detail:[NSString stringWithFormat:@"panel %.1f (< %.0f), scroll view %@ hidden=%d", height, SKST_ANSWER_SCROLL_HIDDEN_BELOW, scroll ? [scroll className] : @"MISSING", [scroll isHiddenOrHasHiddenAncestor]]];
+        [self check:centreHit && handleView && (centreHit == handleView || [centreHit isDescendantOf:handleView]) name:@"panel-centre-is-handle-at-minimum" detail:[NSString stringWithFormat:@"hit at the panel's centre %@", [centreHit className] ?: @"nil"]];
+    } else if (SKSTIsNaN([self barReportedHeight:@"maximumAnswerHeight"]) == NO && fabs([self barReportedHeight:@"maximumAnswerHeight"] - expected) > 1.0) {
+        [self fail:@"ceiling-agrees-with-bar" detail:[NSString stringWithFormat:@"own ceiling %.1f, the bar's maximumAnswerHeight %.1f", expected, [self barReportedHeight:@"maximumAnswerHeight"]]];
+    } else if (textHeight < expected - 1.0) {
+        // "dragging past the end of the text stops at the text"
+        [self check:fabs(height - textHeight) <= 1.5 name:@"drag-far-down-stops-at-text" detail:[NSString stringWithFormat:@"panel %.1f, text %.1f (shorter than the room %.1f)", height, textHeight, expected]];
+    } else {
+        CGFloat reportedMax = [self barReportedHeight:@"maximumAnswerHeight"];
+        if (SKSTIsNaN(reportedMax) == NO) {
+            [self pass:@"ceiling-agrees-with-bar" detail:[NSString stringWithFormat:@"own ceiling %.1f, the bar's %.1f", expected, reportedMax]];
+            [self check:fabs(height - reportedMax) <= 1.0 name:@"drag-far-down-ends-at-maximum" detail:[NSString stringWithFormat:@"panel %.1f, maximumAnswerHeight %.1f", height, reportedMax]];
+        } else {
+            SKSTLog(@"WARN %@ the bar reports no maximumAnswerHeight: only the self-test's own ceiling is checked", [self scn]);
+        }
+        CGFloat gap = NSMaxY(under) - NSMaxY(area);
+        [self check:fabs(gap - SKST_ANSWER_BOTTOM_RESERVE) <= SKST_ANSWER_BOTTOM_TOLERANCE name:@"drag-far-down-reaches-bottom" detail:[NSString stringWithFormat:@"panel ends %.1f pt above the bottom of the area under the strip (%.0f expected, the shadow; within %.0f)", gap, SKST_ANSWER_BOTTOM_RESERVE, SKST_ANSWER_BOTTOM_TOLERANCE]];
+    }
+}
+
+// Far up (to the minimum), far down (to the maximum), back up from there:
+// real mouse events on the handle each time, a capture at each end.
++ (NSArray<SKSTStep> *)dragToTheEnds {
+    NSMutableArray *steps = [NSMutableArray array];
+    [steps addObject:[self action:@"drag far up" run:^(SKAskSelfTest *t) {
+        [t setStreamWindowFrame:[[t window] frame]];
+        [t setKeyWasBusy:[t transcriptAtEnd]];   // was the transcript at its end?
+        // hiding the scroll view while its text view is first responder: logged, not checked
+        BOOL focused = [[t window] makeFirstResponder:[t answerTextView]];
+        SKSTLog(@"STEP %@ answer text made first responder: %d (%@)", [t scn], focused, [[[t window] firstResponder] className] ?: @"nil");
+        [t sendMouseToResizeHandleDragBy:-3000.0 clickCount:1];
+    }]];
+    [steps addObject:[self sleep:0.6]];
+    [steps addObject:[self action:@"at the minimum" run:^(SKAskSelfTest *t) {
+        [t checkDragEnd:@"minimum"];
+        [t setHeightBeforeDrag:[t answerAreaHeight]];
+    }]];
+    [steps addObjectsFromArray:[self screenCapture:@"answer-height-minimum"]];
+    // at the floor the panel is all handle: prove it can be grabbed and dragged open
+    [steps addObject:[self action:@"drag down by 200 from the minimum" run:^(SKAskSelfTest *t) { [t sendMouseToResizeHandleDragBy:200.0 clickCount:1]; }]];
+    [steps addObject:[self sleep:0.6]];
+    [steps addObject:[self action:@"opened again from the minimum" run:^(SKAskSelfTest *t) {
+        CGFloat height = [t answerAreaHeight];
+        CGFloat textHeight = NSHeight([[t answerTextView] frame]);
+        CGFloat expected = MIN([t heightBeforeDrag] + 200.0, textHeight);
+        CGFloat line = 0.0;
+        CGFloat visible = [t visibleTextHeight:&line];
+        BOOL atEnd = [t transcriptAtEnd];
+        SKSTLog(@"HEIGHT %@ drag down by 200 from the minimum: %.1f -> %.1f (text %.1f); visible text %.1f, one line %.1f; at the end %d (was %d before the drags)", [t scn], [t heightBeforeDrag], height, textHeight, visible, line, atEnd, [t keyWasBusy]);
+        [t check:fabs(height - expected) <= 2.0 name:@"drag-open-from-minimum" detail:[NSString stringWithFormat:@"%.1f -> %.1f, expected %.1f", [t heightBeforeDrag], height, expected]];
+        NSScrollView *scroll = [t answerScrollView];
+        SKSTLog(@"STEP %@ after the drag open: scroll view hidden=%d, first responder %@", [t scn], [scroll isHiddenOrHasHiddenAncestor], [[[t window] firstResponder] className] ?: @"nil");
+        [t check:visible >= line - 0.5 && line > 0.0 && scroll && [scroll isHiddenOrHasHiddenAncestor] == NO name:@"transcript-showing-after-reopen-from-minimum" detail:[NSString stringWithFormat:@"visible text %.1f, one line %.1f, scroll view hidden=%d", visible, line, [scroll isHiddenOrHasHiddenAncestor]]];
+        if ([t keyWasBusy])
+            [t check:atEnd name:@"transcript-at-end-after-reopen-from-minimum" detail:@"the transcript was at its end before the drags"];
+        [t check:NSEqualRects([[t window] frame], [t streamWindowFrame]) name:@"window-frame-unchanged-reopening-from-minimum" detail:[NSString stringWithFormat:@"%@ -> %@", NSStringFromRect([t streamWindowFrame]), NSStringFromRect([[t window] frame])]];
+    }]];
+    [steps addObject:[self action:@"drag far down" run:^(SKAskSelfTest *t) { [t sendMouseToResizeHandleDragBy:3000.0 clickCount:1]; }]];
+    [steps addObject:[self sleep:0.6]];
+    [steps addObject:[self action:@"at the maximum; drag back up" run:^(SKAskSelfTest *t) {
+        [t checkDragEnd:@"maximum"];
+        [t setHeightBeforeDrag:[t answerAreaHeight]];
+    }]];
+    [steps addObjectsFromArray:[self screenCapture:@"answer-height-maximum"]];
+    [steps addObject:[self action:@"drag back up by 150" run:^(SKAskSelfTest *t) { [t sendMouseToResizeHandleDragBy:-150.0 clickCount:1]; }]];
+    [steps addObject:[self sleep:0.6]];
+    [steps addObject:[self action:@"the handle was not lost" run:^(SKAskSelfTest *t) {
+        CGFloat height = [t answerAreaHeight];
+        SKSTLog(@"HEIGHT %@ drag back up by 150 from the maximum: %.1f -> %.1f", [t scn], [t heightBeforeDrag], height);
+        [t check:fabs(height - ([t heightBeforeDrag] - 150.0)) <= 2.0 name:@"drag-back-from-maximum" detail:[NSString stringWithFormat:@"%.1f -> %.1f, expected %.1f", [t heightBeforeDrag], height, [t heightBeforeDrag] - 150.0]];
+        [t check:NSEqualRects([[t window] frame], [t streamWindowFrame]) name:@"window-frame-unchanged-by-far-drags" detail:[NSString stringWithFormat:@"%@ -> %@", NSStringFromRect([t streamWindowFrame]), NSStringFromRect([[t window] frame])]];
+    }]];
+    return steps;
 }
 
 @end

@@ -169,6 +169,7 @@
 }
 
 @synthesize scrollView, textView, textStorage, resizeHandle;
+@dynamic minimumHeight;
 @dynamic scrolledToBottom;
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
@@ -291,6 +292,16 @@
     // the text view would size itself lazily; do it now so scrolling sees the new height
     [textView sizeToFit];
     return ceil(NSHeight([layoutManager usedRectForTextContainer:textContainer]) + 2.0 * [textView textContainerInset].height);
+}
+
+- (CGFloat)minimumHeight {
+    return RESIZE_HANDLE_HEIGHT;
+}
+
+- (void)updateForHeight:(CGFloat)height {
+    BOOL showsText = height >= 2.0 * [textView textContainerInset].height;
+    if ([scrollView isHidden] == showsText)
+        [scrollView setHidden:showsText == NO];
 }
 
 - (BOOL)isScrolledToBottom {

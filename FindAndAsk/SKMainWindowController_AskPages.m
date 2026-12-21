@@ -40,7 +40,7 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
 
 @implementation SKMainWindowController (SKAskPages)
 
-@dynamic displayedAskWorkPage;
+@dynamic displayedAskWorkPage, leftSidePaneOpenedByTopBar;
 
 #pragma mark Helpers
 
@@ -50,6 +50,10 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
 
 - (BOOL)isFindAskBarVisible {
     return findAskController && [findAskController isViewLoaded] && [[findAskController view] window] != nil;
+}
+
+- (BOOL)isTopBarVisible {
+    return [self isFindAskBarVisible] || ([findController isViewLoaded] && [[findController view] window] != nil);
 }
 
 - (NSSplitViewItem *)leftSidePaneItem {
@@ -73,13 +77,13 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
     mwcFlags.isChangingLeftSidePaneForAsk = 0;
 }
 
-// Opens a closed pane; if the chat is showing, closing the chat closes it again.
+// Opens a closed pane; if a bar is showing, removing the last bar closes it again.
 - (void)openLeftSidePaneForAskAnimate:(BOOL)animate {
     if ([self interactionMode] == SKPresentationMode || [[self leftSidePaneItem] isCollapsed] == NO)
         return;
     [self setLeftSidePaneCollapsedForAsk:NO animate:animate && [self mayAnimateAroundBar] && [self hasOverview] == NO];
-    if ([self isFindAskBarVisible])
-        mwcFlags.askOpenedLeftSidePane = 1;
+    if ([self isTopBarVisible])
+        mwcFlags.topBarOpenedLeftSidePane = 1;
 }
 
 // Shows the tab, unless the find pane has the pane for search results: then
@@ -103,6 +107,10 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
         return;
     [self openLeftSidePaneForAskAnimate:YES];
     [self setLeftSidePaneState:SKSidePaneStateAskPages];
+}
+
+- (BOOL)leftSidePaneOpenedByTopBar {
+    return mwcFlags.topBarOpenedLeftSidePane != 0;
 }
 
 - (SKAskWorkPage *)displayedAskWorkPage {
@@ -216,26 +224,30 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
     [leftSideController.askPagesListController setPages:[session workPages]];
 }
 
-- (void)askPagesFindAskBarWillShow {
+// One rule for the Find and the Find and Ask bar, which share the slot: the
+// first bar opens a closed pane and remembers that it did; a swap keeps both
+// the pane and that memory; the last bar out closes the pane only if a bar
+// opened it and the reader has not closed it since (that clears the memory,
+// -askPagesLeftSidePaneDidShowOrHide). A pane already open is never marked,
+// so it is left alone. Not in presentation, where the pane is the side
+// window; in full screen as in a window, as the Ask bar always did.
+- (void)topBarWillShowOpeningLeftSidePane {
     if ([self interactionMode] == SKPresentationMode)
         return;
     if ([[self leftSidePaneItem] isCollapsed]) {
         // without animation: the bar is about to slide in, and one animation at a time
         [self setLeftSidePaneCollapsedForAsk:NO animate:NO];
-        mwcFlags.askOpenedLeftSidePane = 1;
-    } else {
-        // the reader's pane: closing the chat leaves it alone
-        mwcFlags.askOpenedLeftSidePane = 0;
+        mwcFlags.topBarOpenedLeftSidePane = 1;
     }
 }
 
-- (void)askPagesFindAskBarDidHideAllowingAnimation:(BOOL)allowAnimation {
-    // the shortcut was pressed during the slide out: the bar comes right back
-    if (pendingTopBarController == findAskController)
+- (void)topBarDidHideClosingLeftSidePaneAllowingAnimation:(BOOL)allowAnimation {
+    // a bar was asked for during the slide out: it takes the slot, and the pane with it
+    if (pendingTopBarController != nil)
         return;
-    if (mwcFlags.askOpenedLeftSidePane == 0)
+    if (mwcFlags.topBarOpenedLeftSidePane == 0)
         return;
-    mwcFlags.askOpenedLeftSidePane = 0;
+    mwcFlags.topBarOpenedLeftSidePane = 0;
     if ([self interactionMode] == SKPresentationMode)
         return;
     [self setLeftSidePaneCollapsedForAsk:YES animate:allowAnimation && [self mayAnimateAroundBar] && [self hasOverview] == NO];
@@ -278,7 +290,7 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
         return;
     // the reader (or full screen) closed the pane: it is no longer ours to close
     if ([[self leftSidePaneItem] isCollapsed])
-        mwcFlags.askOpenedLeftSidePane = 0;
+        mwcFlags.topBarOpenedLeftSidePane = 0;
 }
 
 #pragma mark Notifications

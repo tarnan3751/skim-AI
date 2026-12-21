@@ -35,12 +35,12 @@
 // constraint at 490, below NSLayoutPriorityWindowSizeStayPut (500): nothing
 // about the answer panel may ever resize the window or the views around it.
 // Two backstops, neither of which can ask for height: required
-// height <= SKAskMaximumAnswerHeightFraction x content height, and
-// "ends above the content view's bottom" at 495.
+// height <= SKAskMaximumAnswerHeightFraction (1.0) x content height, and
+// "the shadow under the panel ends above the content view's bottom" at 495.
+// The drag range is in points: from just the resize handle
+// (-minimumAnswerHeight) to the whole area under the strip (-maximumAnswerHeight).
 #define ANSWER_HEIGHT_PRIORITY 490.0
 #define ANSWER_FITS_PRIORITY   495.0
-// the cap always leaves at least this much of the PDF visible below the panel
-#define MIN_PDF_ROOM        64.0
 // At most this many renderings of a streaming answer per second
 #define RENDER_INTERVAL     (1.0 / 30.0)
 #define MAX_TOOLTIP_LENGTH  300
@@ -1801,8 +1801,10 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
 #pragma mark Answer panel height and scrolling
 
-// The largest cap there is room for: a fraction of the content view, and
-// never so tall that the PDF below has less than MIN_PDF_ROOM.
+// The largest cap there is room for: everything from the strip down to the
+// content view's bottom, less the shadow under the panel, so the panel's
+// bottom edge and its handle stay inside the window. It is exactly the 495
+// backstop's limit, so the two never disagree.
 - (CGFloat)maximumAnswerHeight {
     NSView *superview = [[self view] superview];
     if (superview == nil)
@@ -1811,13 +1813,15 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     NSRect areaRect = [superview convertRect:[answerArea frame] fromView:[answerArea superview]];
     // from the panel's top edge to the content view's bottom edge
     CGFloat below = [superview isFlipped] ? NSMaxY(bounds) - NSMinY(areaRect) : NSMaxY(areaRect) - NSMinY(bounds);
-    CGFloat room = below - SHADOW_HEIGHT - MIN_PDF_ROOM;
+    CGFloat room = below - SHADOW_HEIGHT;
     return floor(MAX(0.0, MIN(SKAskMaximumAnswerHeightFraction * NSHeight(bounds), room)));
 }
 
+// The least cap: just the resize handle, so the panel can always be dragged
+// open again (no text has to be readable), unless the window is too short for
+// even that (then the panel takes what there is, down to 0).
 - (CGFloat)minimumAnswerHeight {
-    NSView *superview = [[self view] superview];
-    return MIN(ceil(SKAskMinimumAnswerHeightFraction * NSHeight([superview bounds])), [self maximumAnswerHeight]);
+    return MIN([answerArea minimumHeight], [self maximumAnswerHeight]);
 }
 
 // The cap for a fraction of the content view's height, clamped.
@@ -1854,6 +1858,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     lastTextHeight = hasText ? [answerArea layOutTextAndReturnFittingHeight] : 0.0;
     lastMeasuredWidth = NSWidth([textView frame]);
     CGFloat height = MIN(lastTextHeight, [self answerHeightCap]);
+    [answerArea updateForHeight:height];
     if (fabs(height - [answerHeightConstraint constant]) >= 0.5) {
         [answerHeightConstraint setConstant:height];
         // Scrolling to the end needs the panel's new height; without this the

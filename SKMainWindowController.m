@@ -1889,8 +1889,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
             [findAskController willRemoveFindAskBarAnimating:NO];
         [findBar removeFromSuperview];
         [self askPagesTopBarsDidChange];
-        if (isAskBar)
-            [self askPagesFindAskBarDidHideAllowingAnimation:NO];
+        // a swap: the other bar takes the slot, and the contents pane with it
         return YES;
     }
     
@@ -1920,8 +1919,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
                 
                 mwcFlags.isAnimatingFindBar = NO;
                 [self askPagesTopBarsDidChange];
-                if (isAskBar)
-                    [self askPagesFindAskBarDidHideAllowingAnimation:YES];
+                [self topBarDidHideClosingLeftSidePaneAllowingAnimation:YES];
                 [self showPendingTopBarController];
             }];
     } else {
@@ -1932,8 +1930,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
         [contentView layoutSubtreeIfNeeded];
         [window recalculateKeyViewLoop];
         [self askPagesTopBarsDidChange];
-        if (isAskBar)
-            [self askPagesFindAskBarDidHideAllowingAnimation:YES];
+        [self topBarDidHideClosingLeftSidePaneAllowingAnimation:YES];
     }
     
     return YES;
@@ -1966,9 +1963,8 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
                 return;
         }
         
-        // the chat brings the contents pane, where Claude's Pages are
-        if (isAskBar)
-            [self askPagesFindAskBarWillShow];
+        // either bar brings the contents pane (after a swap it is already there)
+        [self topBarWillShowOpeningLeftSidePane];
         
         BOOL animate = swapping == NO && [NSView shouldShowSlideAnimation];
         CGFloat barHeight = [self heightOfTopBarController:barController];

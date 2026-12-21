@@ -18,8 +18,16 @@ NSString * const SKAskWorkPagesModeKey = @"SKAskWorkPagesMode";
 NSString * const SKAskReadingModeKey = @"SKAskReadingMode";
 NSString * const SKAskAnswerHeightFractionKey = @"SKAskAnswerHeightFraction";
 const double SKAskDefaultAnswerHeightFraction = 0.18;
-const double SKAskMinimumAnswerHeightFraction = 0.08;
-const double SKAskMaximumAnswerHeightFraction = 0.70;
+// The real limits are in points, where the panel is laid out
+// (-[SKFindAskController minimumAnswerHeight] and -maximumAnswerHeight): the
+// handle's own height, and the whole area under the strip. These only keep a
+// saved value sane, and include every value the earlier 0.08...0.70 range
+// could have saved. The minimum must stay above 0 (0 means "the default")
+// and small enough that the fraction of a panel dragged down to its handle
+// (6 pt) is saved as it is in any window: at 0.01 a content area taller than
+// 650 pt would have turned 6 pt into 0.01 x its height on mouse-up.
+const double SKAskMinimumAnswerHeightFraction = 0.0005;
+const double SKAskMaximumAnswerHeightFraction = 1.0;
 
 // Sent instead of the user's key while the self-test endpoint is in use.
 static NSString * const SKAskTestAPIKey = @"skask-self-test-key";

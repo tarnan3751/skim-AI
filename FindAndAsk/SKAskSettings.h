@@ -41,8 +41,8 @@ extern NSString * const SKAskReadingModeKey;   // @"SKAskReadingMode"
 /// The answer area's height cap, as a fraction of the content height.
 extern NSString * const SKAskAnswerHeightFractionKey;   // @"SKAskAnswerHeightFraction"
 extern const double SKAskDefaultAnswerHeightFraction;   // 0.18
-extern const double SKAskMinimumAnswerHeightFraction;   // 0.08
-extern const double SKAskMaximumAnswerHeightFraction;   // 0.70
+extern const double SKAskMinimumAnswerHeightFraction;   // 0.0005 (the panel's own floor is in points)
+extern const double SKAskMaximumAnswerHeightFraction;   // 1.0 (the panel's own ceiling is in points)
 
 /// Posted on the main thread when the stored API key is added, changed or removed.
 extern NSNotificationName const SKAskAPIKeyDidChangeNotification;

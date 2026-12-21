@@ -232,11 +232,21 @@ SKAskContainerView "SKAskBar"         Auto Layout; pinned at the top by SKMainWi
 - Only the strip takes space from the PDF. The answer area overlays the PDF,
   so the PDF does not re-layout while text streams. It grows downward with
   the answer up to a cap, then scrolls. The cap is a fraction of the content
-  height (`+[SKAskSettings answerHeightFraction]`, default 0.18, kept between
-  0.08 and 0.70 and always leaving the PDF 64 pt). The strip on the panel's
-  bottom edge (`SKAskResizeHandle`) drags the cap; mouse-up saves it,
-  double-click goes back to the default. Dragging past the end of the text
-  stops at the text.
+  height (`+[SKAskSettings answerHeightFraction]`, default 0.18), clamped in
+  points where the panel is laid out: never less than the handle's own 6 pt
+  (`-[SKAskAnswerAreaView minimumHeight]`), never more than the whole area
+  under the strip less the 4 pt shadow, so the handle stays inside the
+  window. No text has to be readable at the minimum and no room is reserved
+  for the PDF at the maximum: both ends are the reader's choice. Under 16 pt
+  (the text's two insets) the scroll view is hidden, so no sliver of a line
+  or scroller shows under the handle. The strip on the panel's bottom edge
+  (`SKAskResizeHandle`) drags the cap; mouse-up saves it, double-click goes
+  back to the default. Dragging past the end of the text stops at the text.
+  Zero is not the minimum because the handle is the panel's bottom edge: a
+  panel of no height could not be dragged back.
+- Claude's page overlay keeps at least its 28 pt header (priority 485, above
+  the 480 that holds it below the bars), so a panel dragged to the bottom
+  covers the overlay instead of squeezing its content to a negative height.
 - **Nothing in the bar may be able to resize the window.** A window only
   holds its size at layout priority 500, so every constraint that involves
   the answer height is either satisfiable at height 0 or has a priority below
@@ -344,9 +354,12 @@ confuse it with page images, which are document pages sent *to* Claude.
   Skim's Overview: Esc or the close button dismisses it, and so does going
   somewhere in the document (a citation, a thumbnail, an outline item, a
   search result), Overview, full screen, presentation and closing the chat.
-- Showing the ask bar opens the left pane if it is closed; removing the bar
-  closes it again only if the bar opened it and the reader has not toggled
-  it since.
+- Showing either bar (Find or Ask) opens the left pane if it is closed;
+  removing the last bar closes it again only if a bar opened it and the
+  reader has not toggled it since (`topBarOpenedLeftSidePane`). The two bars
+  share one rule: a swap between them touches neither the pane nor that
+  memory, so a pane Find opened and Ask inherited closes when Ask goes. Not
+  in presentation.
 - Three things the first Mac runs taught, each now guarded by the self-test:
   - `drawRect:` must fill its bounds, never the dirty rect. Since macOS 14
     views are not clipped to their bounds and the dirty rect can be larger;
