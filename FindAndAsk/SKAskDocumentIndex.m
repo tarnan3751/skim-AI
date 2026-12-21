@@ -88,19 +88,25 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
 
 @implementation SKAskRetrievedChunk
 
-@synthesize chunk = _chunk, score = _score, rank = _rank, keywordScore = _keywordScore;
+@synthesize chunk = _chunk, score = _score, rank = _rank, keywordScore = _keywordScore, matchedQueryTermCount = _matchedQueryTermCount, queryTermCount = _queryTermCount;
 
 - (instancetype)initWithChunk:(SKAskChunk *)chunk score:(double)score rank:(NSUInteger)rank {
     return [self initWithChunk:chunk score:score rank:rank keywordScore:0.0];
 }
 
 - (instancetype)initWithChunk:(SKAskChunk *)chunk score:(double)score rank:(NSUInteger)rank keywordScore:(double)keywordScore {
+    return [self initWithChunk:chunk score:score rank:rank keywordScore:keywordScore matchedQueryTermCount:0 queryTermCount:0];
+}
+
+- (instancetype)initWithChunk:(SKAskChunk *)chunk score:(double)score rank:(NSUInteger)rank keywordScore:(double)keywordScore matchedQueryTermCount:(NSUInteger)matchedQueryTermCount queryTermCount:(NSUInteger)queryTermCount {
     self = [super init];
     if (self) {
         _chunk = chunk;
         _score = score;
         _rank = rank;
         _keywordScore = keywordScore > 0.0 ? keywordScore : 0.0;
+        _matchedQueryTermCount = matchedQueryTermCount;
+        _queryTermCount = queryTermCount;
     }
     return self;
 }
@@ -420,6 +426,33 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
 
 #pragma mark Ranking
 
++ (NSSet<NSString *> *)significantTermsForString:(NSString *)string {
+    NSMutableSet *terms = [NSMutableSet set];
+    NSCharacterSet *nonDigits = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet];
+    for (NSString *token in [SKAskBM25Index tokensForString:string ?: @""]) {
+        NSUInteger length = [token length];
+        if (length <= 1)
+            continue;
+        if (length <= 2 && [token rangeOfCharacterFromSet:nonDigits].location == NSNotFound)
+            continue;
+        [terms addObject:token];
+    }
+    return terms;
+}
+
+// Distinct terms of `queryTerms` in `text`.
+static NSUInteger SKAskMatchedTermCount(NSSet<NSString *> *queryTerms, NSString *text) {
+    if ([queryTerms count] == 0)
+        return 0;
+    NSUInteger count = 0;
+    NSSet *textTerms = [NSSet setWithArray:[SKAskBM25Index tokensForString:text ?: @""]];
+    for (NSString *term in queryTerms) {
+        if ([textTerms containsObject:term])
+            count++;
+    }
+    return count;
+}
+
 + (NSArray<NSNumber *> *)fuseRankings:(NSArray<NSArray<NSNumber *> *> *)rankings weights:(NSArray<NSNumber *> *)weights k:(double)k scores:(NSArray<NSNumber *> **)outScores {
     NSMutableDictionary *fused = [NSMutableDictionary dictionary];
     NSMutableArray *order = [NSMutableArray array], *scores = [NSMutableArray array];
@@ -598,6 +631,8 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
     keywordRanking = [self keywordRankingForQuery:query scores:keywordScores];
     NSMutableData *keywordScoreData = [NSMutableData dataWithBytesNoCopy:keywordScores length:n * sizeof(double) freeWhenDone:YES];
     const double *keywordScoreOf = [keywordScoreData bytes];
+    NSSet<NSString *> *queryTerms = [[self class] significantTermsForString:query];
+    NSUInteger queryTermCount = [queryTerms count];
     semanticRanking = [self semanticRankingForQuery:query];
     if ([keywordRanking count] > 0) {
         [rankings addObject:keywordRanking];
@@ -661,7 +696,9 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
             for (i = 0; i < n; i++) {
                 if (isSelected[i] == 0)
                     ranks[i] = nextRank++;
-                [result addObject:[[SKAskRetrievedChunk alloc] initWithChunk:[_chunks objectAtIndex:i] score:ownScores[i] rank:ranks[i] keywordScore:keywordScoreOf[i]]];
+                [result addObject:[[SKAskRetrievedChunk alloc] initWithChunk:[_chunks objectAtIndex:i] score:ownScores[i] rank:ranks[i] keywordScore:keywordScoreOf[i]
+                                                         matchedQueryTermCount:keywordScoreOf[i] > 0.0 ? SKAskMatchedTermCount(queryTerms, [[_chunks objectAtIndex:i] text]) : 0
+                                                                queryTermCount:queryTermCount]];
             }
             free(ranks);
         }
@@ -795,7 +832,9 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
             }
             for (i = 0; i < n; i++) {
                 if (isSelected[i])
-                    [result addObject:[[SKAskRetrievedChunk alloc] initWithChunk:[_chunks objectAtIndex:i] score:scoreOfChunk[i] rank:rankOfChunk[i] keywordScore:keywordScoreOf[i]]];
+                    [result addObject:[[SKAskRetrievedChunk alloc] initWithChunk:[_chunks objectAtIndex:i] score:scoreOfChunk[i] rank:rankOfChunk[i] keywordScore:keywordScoreOf[i]
+                                                             matchedQueryTermCount:keywordScoreOf[i] > 0.0 ? SKAskMatchedTermCount(queryTerms, [[_chunks objectAtIndex:i] text]) : 0
+                                                                    queryTermCount:queryTermCount]];
             }
         }
         free(rankOfChunk);

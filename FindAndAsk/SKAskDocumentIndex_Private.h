@@ -29,6 +29,14 @@ extern const double SKAskOpeningBudgetShare;       // 0.3
 @interface SKAskRetrievedChunk ()
 - (instancetype)initWithChunk:(SKAskChunk *)chunk score:(double)score rank:(NSUInteger)rank;
 - (instancetype)initWithChunk:(SKAskChunk *)chunk score:(double)score rank:(NSUInteger)rank keywordScore:(double)keywordScore;
+- (instancetype)initWithChunk:(SKAskChunk *)chunk score:(double)score rank:(NSUInteger)rank keywordScore:(double)keywordScore
+        matchedQueryTermCount:(NSUInteger)matchedQueryTermCount queryTermCount:(NSUInteger)queryTermCount;
+/// Distinct significant query terms (+significantTermsForString:) that occur
+/// in this chunk; counted only for chunks with a keyword match, else 0.
+@property (nonatomic, readonly) NSUInteger matchedQueryTermCount;
+/// Distinct significant terms of the whole query (the same for every chunk
+/// of one retrieval).
+@property (nonatomic, readonly) NSUInteger queryTermCount;
 /// The chunk's BM25 score for the query (0 when it has no keyword match or is
 /// outside the top SKAskMaximumKeywordHits). Unlike the fused `score`, which
 /// is rank based and which every chunk of a small document gets from the
@@ -80,6 +88,12 @@ extern const NSUInteger SKAskEagerEmbeddingChunkLimit; // 400
 /// The default embedder for a document, or nil: asks the SKAskEmbedder class
 /// (looked up by name) for one suited to a sample of the pages.
 + (nullable id<SKAskEmbedding>)defaultEmbedderForPageStrings:(NSArray<NSString *> *)pageStrings;
+
+/// The analysed tokens of `string` (as BM25 indexes them) that can show a
+/// passage is about the question: single characters and numbers of one or
+/// two digits ("1", "2", "a", "x"), which turn up incidentally in figure
+/// labels, step numbers and test tags, are left out.
++ (NSSet<NSString *> *)significantTermsForString:(NSString *)string;
 
 /// Reciprocal rank fusion. `rankings` are lists of item indexes, best first;
 /// `weights` one per ranking (nil = all 1). Returns item indexes best first;

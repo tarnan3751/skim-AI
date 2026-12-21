@@ -26,6 +26,10 @@ extern const NSUInteger SKAskSparsePageCharacterLimit;   // 500
 /// Rule 3's keyword test: a page counts when one of its passages has a BM25
 /// score at least this fraction of the best passage's BM25 score.
 extern const double SKAskStrongKeywordMatchFraction;     // 0.5
+/// ...and at least this many distinct significant query terms in the
+/// passage (fewer only when the query has fewer); see
+/// +[SKAskDocumentIndex significantTermsForString:] (private header).
+extern const NSUInteger SKAskStrongKeywordMatchMinimumTerms; // 2
 
 /// Which rules chose the pages (for logging).
 typedef NS_OPTIONS(NSUInteger, SKAskPageImageRules) {
@@ -58,10 +62,14 @@ typedef NS_OPTIONS(NSUInteger, SKAskPageImageRules) {
 ///     of SKAskRequestBuilder): the reader's page;
 ///  3. a page with fewer than SKAskSparsePageCharacterLimit characters of
 ///     text that is genuinely relevant: the page of the single top-ranked
-///     passage (a real hit, keyword or semantic), or a page with a strong
-///     keyword match (a passage whose BM25 score is at least
-///     SKAskStrongKeywordMatchFraction of the best one's: a caption sharing
-///     one common word with the question does not count); in rank order, up
+///     passage (a real hit) when keyword search found no strong match, or
+///     found one on that same page; or a page with a strong
+///     keyword match: a passage whose BM25 score is at least
+///     SKAskStrongKeywordMatchFraction of the best one's and that contains at
+///     least two distinct significant query terms (one if the query has only
+///     one; one- and two-digit numbers and single letters do not count), so a
+///     caption sharing one common word or a "1" with the question does not
+///     count; in rank order, up
 ///     to SKAskSparseRulePageLimit. Mere presence in the ranking does not
 ///     count: with semantic search every passage of a small document gets a
 ///     positive fused score.
@@ -80,9 +88,8 @@ typedef NS_OPTIONS(NSUInteger, SKAskPageImageRules) {
 
 /// The pages of the retrieved passages in rank order (best first), each once.
 + (NSArray<NSNumber *> *)rankedPageIndexesForRetrievedChunks:(NSArray<SKAskRetrievedChunk *> *)retrieved;
-/// The pages of the retrieved passages with a strong keyword match (BM25 at
-/// least SKAskStrongKeywordMatchFraction of the best passage's), in rank
-/// order, each once.
+/// The pages of the retrieved passages with a strong keyword match (see
+/// above), in rank order, each once.
 + (NSArray<NSNumber *> *)keywordPageIndexesForRetrievedChunks:(NSArray<SKAskRetrievedChunk *> *)retrieved;
 /// The page of the top-ranked passage when it is a real hit (positive
 /// score), else NSNotFound (nothing matched; the ranking is document order).

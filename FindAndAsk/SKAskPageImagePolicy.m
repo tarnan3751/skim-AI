@@ -37,6 +37,7 @@ const NSUInteger SKAskSparsePageCharacterLimit = 500;
 // terms scores far above one sharing a single common word with it. Half the
 // best keeps several slides that all match the question's key term.
 const double SKAskStrongKeywordMatchFraction = 0.5;
+const NSUInteger SKAskStrongKeywordMatchMinimumTerms = 2;
 
 @implementation SKAskPageImageSelection
 
@@ -107,13 +108,25 @@ static NSArray<SKAskRetrievedChunk *> *SKAskByRank(NSArray<SKAskRetrievedChunk *
     }];
 }
 
+// A strong keyword match: BM25 at least half the query's best, and at least
+// two distinct significant query terms in the passage (one when the query
+// has only one). One incidental token, such as the "1" of "Figure 1" or a
+// shared common word, does not make a tiny caption relevant, however much
+// BM25's length normalisation inflates its score.
+static BOOL SKAskIsStrongKeywordMatch(SKAskRetrievedChunk *item, double best) {
+    if ([item keywordMatch] == NO || [item keywordScore] < SKAskStrongKeywordMatchFraction * best)
+        return NO;
+    NSUInteger needed = MIN([item queryTermCount], SKAskStrongKeywordMatchMinimumTerms);
+    return needed > 0 && [item matchedQueryTermCount] >= needed;
+}
+
 static NSArray<NSNumber *> *SKAskPagesOf(NSArray<SKAskRetrievedChunk *> *sorted, BOOL strongKeywordOnly) {
     NSMutableArray *pages = [NSMutableArray array];
     double best = 0.0;
     for (SKAskRetrievedChunk *item in sorted)
         best = MAX(best, [item keywordScore]);
     for (SKAskRetrievedChunk *item in sorted) {
-        if (strongKeywordOnly && ([item keywordMatch] == NO || [item keywordScore] < SKAskStrongKeywordMatchFraction * best))
+        if (strongKeywordOnly && SKAskIsStrongKeywordMatch(item, best) == NO)
             continue;
         NSNumber *page = [NSNumber numberWithUnsignedInteger:[[item chunk] pageIndex]];
         if ([pages containsObject:page] == NO)
@@ -194,9 +207,16 @@ static NSArray<NSNumber *> *SKAskValidPages(NSArray<NSNumber *> *pages, NSUInteg
         // rule 3: sparse pages that are genuinely relevant
         if (textLength) {
             NSMutableArray<NSNumber *> *relevant = [NSMutableArray array];
-            if (topHitPageIndex < pageCount)
+            NSArray<NSNumber *> *strongKeywordPages = SKAskValidPages(keywordPageIndexes, pageCount);
+            // The top-ranked passage counts on its own only when keyword
+            // search found nothing strong: then it is the best semantic
+            // match ("precipitation" for a "rainfall" caption). When keyword
+            // search did find strong matches, a top rank won by semantics
+            // alone is not evidence (the fused rank of a tiny caption can
+            // edge out the page that matched the question's words).
+            if (topHitPageIndex < pageCount && ([strongKeywordPages count] == 0 || [strongKeywordPages containsObject:[NSNumber numberWithUnsignedInteger:topHitPageIndex]]))
                 [relevant addObject:[NSNumber numberWithUnsignedInteger:topHitPageIndex]];
-            for (NSNumber *page in SKAskValidPages(keywordPageIndexes, pageCount)) {
+            for (NSNumber *page in strongKeywordPages) {
                 if ([relevant containsObject:page] == NO)
                     [relevant addObject:page];
             }

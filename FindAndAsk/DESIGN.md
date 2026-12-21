@@ -134,10 +134,18 @@ in page order. In the default **Automatic** mode images are attached only when:
 2. the question is about the reader's position ("this page", "this slide"):
    the reader's page;
 3. a relevant page has very little text (under 500 non-whitespace
-   characters: slides, title pages, full-page figures). "Relevant" means the
-   page of the top-ranked passage, or a page with a strong keyword match (a
-   BM25 score of at least half the query's best). Presence in the ranking is
-   not enough: with semantic search every chunk of a small document ranks.
+   characters: slides, title pages, full-page figures). "Relevant" means a
+   page with a strong keyword match, or the page of the top-ranked passage
+   when keyword search found no strong match anywhere else (the semantic
+   case: "precipitation" for a "rainfall" caption). A strong keyword match
+   has a BM25 score of at least half the query's best *and* at least two
+   distinct significant query terms in the passage (one if the query has
+   only one); single characters and one- or two-digit numbers are not
+   significant, so "Figure 1" does not match a "1" in the question. Presence
+   in the ranking is not enough: with semantic search every chunk of a small
+   document ranks. (The first Mac run attached the chart page to an ordinary
+   question over exactly such a stray "1"; the self-test's first question
+   now carries SKEXPECT-NOPIX.)
 
 Otherwise the request is exactly the text-only request. **Always** attaches
 the reader's page and the best-ranked pages for every question; **Never**

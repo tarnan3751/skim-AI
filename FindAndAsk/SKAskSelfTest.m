@@ -1913,7 +1913,9 @@ static BOOL SKSTContains(NSString *text, NSString *fragment) {
 - (void)buildScenarios {
     // SKEXPECT-BRIEF / SKEXPECT-DEEP: the answer style the client should pick
     // (effort/max_tokens), checked by the replay server (REQ-EXPECT lines)
-    NSString *shortQ = @"SKTEST-SHORT SKEXPECT-BRIEF How was the lighthouse at Corran Point kept burning?";
+    // SKEXPECT-NOPIX: an ordinary question about a text page gets no page
+    // images (the first run attached the chart page here, over a stray "1")
+    NSString *shortQ = @"SKTEST-SHORT SKEXPECT-BRIEF SKEXPECT-NOPIX How was the lighthouse at Corran Point kept burning?";
     NSString *longQ = @"SKTEST-LONG SKEXPECT-DEEP Give me a detailed overview of everything this document covers.";
     NSString *slowQ = @"SKTEST-SLOW Explain each page of this document in detail.";
 

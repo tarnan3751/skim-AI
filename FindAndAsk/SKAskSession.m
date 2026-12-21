@@ -451,6 +451,11 @@ static NSString *SKAskErrorSummary(NSError *error) {
                                                                           pageCount:[index pageCount]
                                                                    textLengthOfPage:^NSUInteger(NSUInteger pageIndex) { return [index textLengthOfPageAtIndex:pageIndex]; }
                                                                                mode:[SKAskSettings pageImagesMode]];
+    // zero-based page indexes only, so a log shows which part of the rule chose a page
+    SKAskSessionLog(@"page image candidates: top hit %@, strong keyword pages [%@], best ranked [%@]",
+                    topHitPage == NSNotFound ? @"-" : [NSString stringWithFormat:@"%lu", (unsigned long)topHitPage],
+                    [keywordPages componentsJoinedByString:@","] ?: @"",
+                    [[rankedPages subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)4, [rankedPages count]))] componentsJoinedByString:@","] ?: @"");
     NSMutableArray<SKAskPageImage *> *images = [NSMutableArray array];
     if ([[selection pageIndexes] count] == 0) {
         [self sendQuestion:question documentChunks:documentChunks readerPageLabel:pageLabel pageImages:images selection:selection generation:generation];

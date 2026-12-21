@@ -114,15 +114,29 @@ SKASK_TEST(page_images_ranked_pages_from_retrieval) {
     };
     // document order in, rank order out
     NSArray *retrieved = @[[[SKAskRetrievedChunk alloc] initWithChunk:chunk(0, 1) score:0.0 rank:3 keywordScore:0.0],
-                           [[SKAskRetrievedChunk alloc] initWithChunk:chunk(1, 4) score:0.01 rank:1 keywordScore:2.0],
+                           [[SKAskRetrievedChunk alloc] initWithChunk:chunk(1, 4) score:0.01 rank:1 keywordScore:2.0 matchedQueryTermCount:2 queryTermCount:3],
                            [[SKAskRetrievedChunk alloc] initWithChunk:chunk(2, 4) score:0.02 rank:0 keywordScore:0.0],
-                           [[SKAskRetrievedChunk alloc] initWithChunk:chunk(3, 9) score:0.005 rank:2 keywordScore:1.5]];
+                           [[SKAskRetrievedChunk alloc] initWithChunk:chunk(3, 9) score:0.005 rank:2 keywordScore:1.5 matchedQueryTermCount:3 queryTermCount:3]];
     SKAskAssertEqualObjects([SKAskPageImagePolicy rankedPageIndexesForRetrievedChunks:retrieved], (@[@4, @9, @1]));
     SKAskAssertEqualObjects([SKAskPageImagePolicy keywordPageIndexesForRetrievedChunks:retrieved], (@[@4, @9]));
     // a weak keyword match (under half the best BM25 score) does not count
-    NSArray *weak = @[[[SKAskRetrievedChunk alloc] initWithChunk:chunk(0, 1) score:0.02 rank:0 keywordScore:4.0],
-                      [[SKAskRetrievedChunk alloc] initWithChunk:chunk(1, 6) score:0.01 rank:1 keywordScore:1.2]];
+    NSArray *weak = @[[[SKAskRetrievedChunk alloc] initWithChunk:chunk(0, 1) score:0.02 rank:0 keywordScore:4.0 matchedQueryTermCount:3 queryTermCount:3],
+                      [[SKAskRetrievedChunk alloc] initWithChunk:chunk(1, 6) score:0.01 rank:1 keywordScore:1.2 matchedQueryTermCount:3 queryTermCount:3]];
     SKAskAssertEqualObjects([SKAskPageImagePolicy keywordPageIndexesForRetrievedChunks:weak], (@[@1]));
+    // a high score from a single matched term does not count, unless the query has only one term
+    NSArray *single = @[[[SKAskRetrievedChunk alloc] initWithChunk:chunk(0, 1) score:0.02 rank:0 keywordScore:4.0 matchedQueryTermCount:3 queryTermCount:4],
+                        [[SKAskRetrievedChunk alloc] initWithChunk:chunk(1, 6) score:0.01 rank:1 keywordScore:3.9 matchedQueryTermCount:1 queryTermCount:4]];
+    SKAskAssertEqualObjects([SKAskPageImagePolicy keywordPageIndexesForRetrievedChunks:single], (@[@1]));
+    NSArray *oneTermQuery = @[[[SKAskRetrievedChunk alloc] initWithChunk:chunk(0, 6) score:0.02 rank:0 keywordScore:4.0 matchedQueryTermCount:1 queryTermCount:1]];
+    SKAskAssertEqualObjects([SKAskPageImagePolicy keywordPageIndexesForRetrievedChunks:oneTermQuery], (@[@6]));
+    NSArray *noTerms = @[[[SKAskRetrievedChunk alloc] initWithChunk:chunk(0, 6) score:0.02 rank:0 keywordScore:4.0 matchedQueryTermCount:0 queryTermCount:0]];
+    SKAskAssertEqualInt([[SKAskPageImagePolicy keywordPageIndexesForRetrievedChunks:noTerms] count], 0);
+    // significant terms: no single letters or one- and two-digit numbers
+    NSSet *terms = [SKAskDocumentIndex significantTermsForString:@"What does step 2 of figure 1 in 1893 mean, x?"];
+    SKAskAssertFalse([terms containsObject:@"2"]);
+    SKAskAssertFalse([terms containsObject:@"1"]);
+    SKAskAssertFalse([terms containsObject:@"x"]);
+    SKAskAssertTrue([terms containsObject:@"1893"]);
     SKAskAssertEqualInt([SKAskPageImagePolicy topHitPageIndexForRetrievedChunks:retrieved], 4);
     // nothing matched: the ranking is only document order, no top hit
     NSArray *unmatched = @[[[SKAskRetrievedChunk alloc] initWithChunk:chunk(0, 7) score:0.0 rank:1],
@@ -314,4 +328,74 @@ SKASK_TEST(page_images_on_every_answer_snapshot) {
     SKAskAnswer *final = [accumulator finalAnswerForQuestion:@"Q"];
     SKAskAssertEqualObjects([final imagePageIndexes], (@[@2, @7]));
     SKAskAssertEqualObjects([final imagePageLabels], (@[@"3", @"8"]));
+}
+
+// The self-test's document (FindAndAsk/Tests/selftest/selftest.pdf), its page
+// texts as pdftotext extracts them: six text pages, a bar chart whose only
+// text is axis labels and its caption, and a rotated ferry notice.
+static NSArray<NSString *> *SKAskSelfTestPages(void) {
+    return @[
+        @"Page One: The Lighthouse Keepers of Corran Point\nThe lighthouse at Corran Point was built in 1861 to guard the narrow channel between the\nheadland and the Black Skerries. Its lamp burned whale oil for the first twenty years\nand paraffin after that.\nThree keepers lived at the station at any time. Each keeper stood a watch of four hours,\ntrimmed the wicks at dusk and at midnight, and wrote the state of the weather in the\nstation logbook.\nThe principal keeper was responsible for the stores, the fog signal and the monthly\nreport to the Lighthouse Board. Supplies arrived by boat every second Thursday when the\nsea allowed it.\nIn the winter of 1893 the relief boat could not land for six weeks. The keepers rationed\ntheir flour and burned driftwood, and the light never failed during that time.",
+        @"Page Two: Glaciers and the Shaping of Valleys\nA glacier is a body of ice that moves under its own weight. Snow that survives the\nsummer is compressed into firn and, over decades, into dense glacial ice.\nAs a glacier flows it plucks blocks of rock from its bed and drags them along, grinding\nthe valley floor. This abrasion turns a narrow V-shaped river valley into a broad\nU-shaped trough.\nWhere a glacier stops advancing it leaves a ridge of debris called a terminal moraine.\nLakes often form behind these ridges once the ice has melted away.\nHanging valleys are tributary valleys left high above the main trough. Waterfalls such\nas those of Yosemite pour from hanging valleys carved during the last ice age.",
+        @"Page Three: Running a Village Bakery\nThe bakery on Mill Lane opens at six in the morning, but the work begins at three. The\nbaker shapes the sourdough loaves that were left to rise slowly in the cold room\novernight.\nA sourdough starter is a culture of wild yeast and lactic acid bacteria. It is fed with\nequal weights of flour and water every day and kept at about twenty-four degrees\nCelsius.\nRye bread needs a sour starter because rye flour contains enzymes that would otherwise\nbreak down its starch. The acidity keeps the crumb moist and firm.\nOn Saturdays the bakery sells cinnamon buns, and the queue reaches the post office by\nhalf past seven. Anything left at closing time is given to the shelter on Bridge Street.",
+        @"Page Four: The Mechanics of a Pendulum Clock\nA pendulum clock keeps time because the period of a pendulum depends mainly on its\nlength. A pendulum about one metre long beats once per second and is called a seconds\npendulum.\nThe escapement releases the gear train one tooth at a time and gives the pendulum a\nsmall push on every swing. The anchor escapement, invented around 1657, made accurate\nlong-case clocks possible.\nTemperature changes the length of the pendulum rod. Harrison's gridiron pendulum\ncombined brass and steel rods so that their expansions cancelled out.\nThe weight that drives the clock must be wound up once a week. As it descends it turns\nthe great wheel, which carries the motion through the train to the hands.",
+        @"Page Five: Migratory Birds and Navigation\nArctic terns travel from their breeding grounds in the Arctic to the Antarctic and back\nevery year, a round trip of more than seventy thousand kilometres.\nBirds navigate with several compasses at once. They use the position of the sun during\nthe day, the rotation of the star field at night, and the Earth's magnetic field in all\nweathers.\nYoung birds of many species migrate alone on their first journey, guided by an inherited\ndirection and distance. Experience later lets them correct for wind drift and\ndisplacement.\nStopover sites such as estuaries and wetlands let migrating birds rest and refuel.\nLosing these sites can matter as much to a population as losing its breeding grounds.",
+        @"Page Six: Brewing Tea the Traditional Way\nGreen tea is brewed with water well below boiling, around seventy to eighty degrees\nCelsius, because hotter water draws out bitter catechins from the leaves.\nBlack tea is fully oxidised before it is dried. It tolerates boiling water and a\nsteeping time of three to five minutes, which gives a stronger, darker cup.\nIn the gongfu method a small clay pot is packed with leaves and the tea is steeped many\ntimes for a few seconds each. Each infusion tastes slightly different from the one\nbefore.\nWater quality matters as much as the leaves. Soft water with little dissolved mineral\ncontent lets the aroma of the tea come through clearly.",
+        @"150\n\n100\n\n50\n\n0\nJ\n\nF\n\nM\n\nA\n\nM\n\nJ\n\nJ\n\nA\n\nS\n\nO\n\nFigure 1: Monthly rainfall at Kestrel Bay, in millimetres.\n\nN\n\nD",
+        @"TOP\nTOP LEFT\n\nQuillon Ferry Notice\nThe Quillon ferry leaves the north jetty at quarter past every hour."];
+}
+
+static SKAskPageImageSelection *SKAskSelectFixture(SKAskDocumentIndex *index, NSString *question) {
+    return SKAskSelectFromIndex(index, question, NSNotFound);
+}
+
+static void SKAskCheckSelfTestQuestions(SKAskDocumentIndex *index) {
+    SKAskAssertTrue([index textLengthOfPageAtIndex:6] < SKAskSparsePageCharacterLimit);
+    SKAskAssertTrue([index textLengthOfPageAtIndex:7] < SKAskSparsePageCharacterLimit);
+    // the question from the Mac run: shares only the token "1" with the chart page
+    SKAskAssertEqualInt([[SKAskSelectFixture(index, @"SKTEST-SHORT SKEXPECT-BRIEF How was the lighthouse at Corran Point kept burning? [q-S02-short-answer-1]") pageIndexes] count], 0);
+    SKAskAssertEqualObjects([SKAskSelectFixture(index, @"Which month was the wettest at Kestrel Bay?") pageIndexes], (@[@6]));
+    SKAskAssertEqualObjects([SKAskSelectFixture(index, @"When does the Quillon ferry leave the north jetty?") pageIndexes], (@[@7]));
+    SKAskAssertEqualInt([[SKAskSelectFixture(index, @"How many keepers lived at the lighthouse station?") pageIndexes] count], 0);
+    SKAskAssertEqualInt([[SKAskSelectFixture(index, @"What does step 2 mean?") pageIndexes] count], 0);
+}
+
+SKASK_TEST(page_images_self_test_document_keyword_only) {
+    SKAskDocumentIndex *index = [[SKAskDocumentIndex alloc] initWithPageStrings:SKAskSelfTestPages() pageLabels:nil embedder:nil progress:nil shouldCancel:nil];
+    SKAskAssertFalse([index usesSemanticSearch]);
+    SKAskAssertEqualInt([index pageCount], 8);
+    SKAskCheckSelfTestQuestions(index);
+}
+
+SKASK_TEST(page_images_self_test_document_with_semantic_noise) {
+    SKAskDocumentIndex *index = [[SKAskDocumentIndex alloc] initWithPageStrings:SKAskSelfTestPages() pageLabels:nil embedder:[[SKAskNoisyEmbedder alloc] init] progress:nil shouldCancel:nil];
+    SKAskAssertTrue([index usesSemanticSearch]);
+    SKAskCheckSelfTestQuestions(index);
+}
+
+SKASK_TEST(page_images_semantic_top_hit_yields_to_strong_keyword_matches) {
+    // The Mac run's case: Apple's embeddings rank the chart caption first, so
+    // its fused score edges out the keeper page, which matched the question's
+    // keywords strongly. Only the keeper page is relevant.
+    SKAskChunk *keeperPage = [[SKAskChunk alloc] initWithChunkIndex:0 pageIndex:0 pageRange:NSMakeRange(0, 1) text:@"x" pageLabel:nil];
+    SKAskChunk *chartPage = [[SKAskChunk alloc] initWithChunkIndex:6 pageIndex:6 pageRange:NSMakeRange(0, 1) text:@"x" pageLabel:nil];
+    NSArray *retrieved = @[[[SKAskRetrievedChunk alloc] initWithChunk:keeperPage score:0.0289 rank:1 keywordScore:7.2 matchedQueryTermCount:3 queryTermCount:11],
+                           [[SKAskRetrievedChunk alloc] initWithChunk:chartPage score:0.0290 rank:0 keywordScore:2.5 matchedQueryTermCount:0 queryTermCount:11]];
+    NSUInteger (^lengths)(NSUInteger) = ^NSUInteger(NSUInteger page) { return page == 6 ? 113 : 900; };
+    SKAskPageImageSelection *selection = [SKAskPageImagePolicy selectionForQuestion:@"How was the lighthouse at Corran Point kept burning?"
+                                                                  rankedPageIndexes:[SKAskPageImagePolicy rankedPageIndexesForRetrievedChunks:retrieved]
+                                                                 keywordPageIndexes:[SKAskPageImagePolicy keywordPageIndexesForRetrievedChunks:retrieved]
+                                                                    topHitPageIndex:[SKAskPageImagePolicy topHitPageIndexForRetrievedChunks:retrieved]
+                                                                   currentPageIndex:NSNotFound pageCount:8 textLengthOfPage:lengths mode:SKAskPageImagesModeAutomatic];
+    SKAskAssertEqualInt([SKAskPageImagePolicy topHitPageIndexForRetrievedChunks:retrieved], 6);
+    SKAskAssertEqualInt([[selection pageIndexes] count], 0);
+    // with no strong keyword match anywhere, the semantic top hit still counts
+    NSArray *semanticOnly = @[[[SKAskRetrievedChunk alloc] initWithChunk:keeperPage score:0.0130 rank:1 keywordScore:0.0 matchedQueryTermCount:0 queryTermCount:2],
+                              [[SKAskRetrievedChunk alloc] initWithChunk:chartPage score:0.0131 rank:0 keywordScore:0.0 matchedQueryTermCount:0 queryTermCount:2]];
+    selection = [SKAskPageImagePolicy selectionForQuestion:@"How wet was it?"
+                                         rankedPageIndexes:[SKAskPageImagePolicy rankedPageIndexesForRetrievedChunks:semanticOnly]
+                                        keywordPageIndexes:[SKAskPageImagePolicy keywordPageIndexesForRetrievedChunks:semanticOnly]
+                                           topHitPageIndex:[SKAskPageImagePolicy topHitPageIndexForRetrievedChunks:semanticOnly]
+                                          currentPageIndex:NSNotFound pageCount:8 textLengthOfPage:lengths mode:SKAskPageImagesModeAutomatic];
+    SKAskAssertEqualObjects([selection pageIndexes], (@[@6]));
 }
