@@ -1215,7 +1215,7 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
     [[NSColor whiteColor] setFill];
     NSRect target = NSMakeRect(0.0, 0.0, (CGFloat)width, (CGFloat)height);
     NSRectFill(target);
-    [rep drawInRect:target fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlags:NO hints:nil];
+    [rep drawInRect:target fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:NO hints:nil];
     [NSGraphicsContext restoreGraphicsState];
     NSData *data = [small representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @0.5}];
     [self setSnapshotCount:[self snapshotCount] + 1];

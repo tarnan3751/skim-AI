@@ -85,6 +85,10 @@ jobs:
               | grep -vE ':[0-9]+:([0-9]+:)? (fatal )?error: ' | sort -u | head -50 || true
             echo "------------------ failed commands -------------------------"
             sed -n '/The following build commands failed:/,$p' "$LOG" | head -40
+            echo "---------- warnings in Find and Ask code ----------"
+            grep -E ': warning: ' "$LOG" \
+              | grep -E '(/FindAndAsk/|[Ff]indAsk|TopBarController|SKAsk)' \
+              | sed "s#$GITHUB_WORKSPACE/##" | sort -u | head -150 || true
             exit $status
           fi
           grep -cE ': warning: ' "$LOG" | sed 's/^/warnings: /' || true
