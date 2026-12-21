@@ -572,3 +572,322 @@ SKASK_TEST(tool_answer_read_pages) {
     SKAskAssertEqualInt([[plain readPageIndexes] count], 0);
     SKAskAssertEqualInt([[plain readPageLabels] count], 0);
 }
+
+SKASK_TEST(tool_answer_prefetched_pages) {
+    SKAskAnswer *answer = [[SKAskAnswer alloc] initWithQuestion:@"Q" text:@"A" citations:@[] complete:YES imagePageIndexes:nil imagePageLabels:nil workPages:nil rawText:nil readPageIndexes:nil readPageLabels:nil prefetchedPageIndexes:@[@7, @3, @4, @3]];
+    SKAskAssertEqualObjects([answer prefetchedPageIndexes], (@[@3, @4, @7])); // page order, each once
+    SKAskAssertEqualInt([[answer readPageIndexes] count], 0);
+    SKAskAnswer *plain = [[SKAskAnswer alloc] initWithQuestion:@"Q" text:@"A" citations:@[] complete:YES imagePageIndexes:nil imagePageLabels:nil workPages:nil rawText:nil readPageIndexes:@[@1] readPageLabels:nil];
+    SKAskAssertNotNil([plain prefetchedPageIndexes]);
+    SKAskAssertEqualInt([[plain prefetchedPageIndexes] count], 0);
+}
+
+#pragma mark Round 9: a 40-page field manual (excerpts, named sections, exact search)
+
+// Like the live check's document: 40 pages, a checkpoint code in the running
+// text of every page, "quillwort" on pages 2, 9, 14, 19, 23 (twice), 27, 31,
+// 35, 39 (written "Quillwort," on 9 and hyphenated across a line on 14),
+// "quillworts" (another word) on page 5, and "red", "fox" and "den" apart on
+// pages 10 and 30.
+static NSArray *SKAskManualPages(void) {
+    NSMutableArray *pages = [NSMutableArray array];
+    NSIndexSet *quillwort = ({ NSMutableIndexSet *set = [NSMutableIndexSet indexSet]; for (NSNumber *n in @[@2, @9, @14, @19, @23, @27, @31, @35, @39]) [set addIndex:[n unsignedIntegerValue]]; set; });
+    NSUInteger page, i;
+    for (page = 1; page <= 40; page++) {
+        NSMutableString *text = [NSMutableString string];
+        for (i = 0; i < 9; i++) {
+            if (i == 4)
+                [text appendFormat:@"The checkpoint code for stretch %lu is KX-%03lu, painted on a post. ", (unsigned long)page, (unsigned long)(page * 7 % 1000)];
+            else if (i == 6 && [quillwort containsIndex:page]) {
+                if (page == 9)
+                    [text appendString:@"Quillwort, a small fern, grows in the shallow pools along this stretch of the route. "];
+                else if (page == 14)
+                    [text appendString:@"Walkers often find quill-\nwort in the ditches beside the track after heavy rain. "];
+                else if (page == 23)
+                    [text appendString:@"The quillwort here is rare; do not tread on quillwort beds when crossing the marsh. "];
+                else
+                    [text appendString:@"A patch of quillwort marks the edge of the wet ground near the old survey cairn. "];
+            } else if (i == 6 && page == 5)
+                [text appendString:@"Several quillworts were recorded by the first survey team on this part of the coast. "];
+            else if (i == 7 && (page == 10 || page == 30))
+                [text appendString:@"A red cloth on the gate warns that a fox has its den somewhere in the bank above. "];
+            else
+                [text appendFormat:@"Stretch %lu, note %lu: keep to the marked path and record the weather in the log book. ", (unsigned long)page, (unsigned long)i];
+        }
+        [pages addObject:text];
+    }
+    return pages;
+}
+
+static NSArray *SKAskManualOutline(void) {
+    return @[@{@"title": @"Using This Manual", @"page": @0},
+             @{@"title": @"2. Coastline Survey", @"page": @3},
+             @{@"title": @"Tide Tables", @"page": @8},
+             @{@"title": @"Introduction", @"page": @11},
+             @{@"title": @"Chapter 5: Inland Trails", @"page": @16, @"children": @[@{@"title": @"Trail Markers", @"page": @16}, @{@"title": @"Exercises", @"page": @19}]},
+             @{@"title": @"Radio Procedure", @"page": @22, @"children": @[@{@"title": @"Exercises", @"page": @25}]},
+             @{@"title": @"Signal Fires", @"page": @27},
+             @{@"title": @"Weather Lore", @"page": @30},
+             @{@"title": @"Appendix A Glossary", @"page": @34},
+             @{@"title": @"Index", @"page": @37}];
+}
+
+static SKAskDocumentIndex *SKAskManualIndex(void) {
+    SKAskDocumentIndex *index = [[SKAskDocumentIndex alloc] initWithPageStrings:SKAskManualPages() pageLabels:nil embedder:nil progress:nil shouldCancel:nil];
+    [index setDocumentMap:[[SKAskDocumentMap alloc] initWithPageCount:40 pageLabels:nil outline:SKAskManualOutline()]];
+    return index;
+}
+
+static NSString *SKAskSummaryText(SKAskToolOutcome *outcome) {
+    for (NSDictionary *item in [[outcome toolResult] objectForKey:@"content"]) {
+        if ([item isKindOfClass:[NSDictionary class]] && [[item objectForKey:@"title"] isEqual:@"Search summary"])
+            return [[[item objectForKey:@"content"] firstObject] objectForKey:@"text"];
+    }
+    return nil;
+}
+
+SKASK_TEST(tool_search_lists_every_page_with_an_exact_match) {
+    SKAskDocumentIndex *index = SKAskManualIndex();
+    SKAskToolDispatcher *dispatcher = SKAskLoopDispatcher(index);
+    SKAskToolOutcome *outcome = [dispatcher outcomeForToolUseBlock:SKAskToolUse(@"t1", @"search_document", @{@"query": @"quillwort"})];
+    SKAskAssertFalse([outcome isError]);
+    NSString *summary = SKAskSummaryText(outcome);
+    // case and punctuation ignored, the line-end hyphen joined; "quillworts" is another word
+    SKAskAssertTrue([summary hasPrefix:@"Exact matches for \"quillwort\": 9 pages (2, 9, 14, 19, 23, 27, 31, 35, 39), 10 occurrences. "]);
+    SKAskAssertTrue([summary rangeOfString:@"This list is complete: it was computed over the full text of every page. The results above have passages from all of these pages."].location != NSNotFound);
+    // shape: one search_result per matching page, in page order, then the summary last
+    NSArray *content = SKAskRoundTripJSON([outcome toolResult])[@"content"];
+    SKAskAssertEqualInt([content count], 10);
+    NSArray *expectedPages = @[@2, @9, @14, @19, @23, @27, @31, @35, @39];
+    NSUInteger i;
+    for (i = 0; i < 9; i++) {
+        NSDictionary *item = [content objectAtIndex:i];
+        SKAskAssertEqualObjects([item objectForKey:@"type"], @"search_result");
+        SKAskAssertEqualObjects([item objectForKey:@"source"], ([NSString stringWithFormat:@"skim://page/%@", [expectedPages objectAtIndex:i]]));
+        SKAskAssertEqualObjects([item objectForKey:@"title"], ([NSString stringWithFormat:@"Page %@ (excerpt)", [expectedPages objectAtIndex:i]]));
+        SKAskAssertEqualInt([[item objectForKey:@"content"] count], 1); // one best passage per page
+        NSString *passage = [[[item objectForKey:@"content"] firstObject] objectForKey:@"text"];
+        SKAskAssertTrue([[passage lowercaseString] rangeOfString:@"quill"].location != NSNotFound);
+    }
+    NSDictionary *last = [content lastObject];
+    SKAskAssertEqualObjects(last, (@{@"type": @"search_result", @"source": @"skim://search-summary", @"title": @"Search summary", @"content": @[@{@"type": @"text", @"text": summary}], @"citations": @{@"enabled": @YES}}));
+    // sources line up: passages for the pages, NSNull for the summary (citations dropped)
+    NSArray *sources = [outcome searchResultSources];
+    SKAskAssertEqualInt([sources count], 10);
+    SKAskAssertTrue([sources lastObject] == [NSNull null]);
+    NSArray *pages = SKAskManualPages();
+    for (i = 0; i < 9; i++) {
+        SKAskChunk *passage = [[sources objectAtIndex:i] firstObject];
+        SKAskAssertEqualObjects([[pages objectAtIndex:[passage pageIndex]] substringWithRange:[passage pageRange]], [passage text]);
+    }
+    SKAskAssertEqualInt([[outcome pageIndexesRead] count], 9);
+    SKAskAssertTrue([outcome fetchedTokens] <= SKAskSearchDocumentTokens);
+    SKAskAssertTrue([[outcome logSummary] rangeOfString:@"quill"].location == NSNotFound); // never content
+
+    // a phrase on every page: runs are shown as ranges
+    SKAskToolOutcome *codes = [dispatcher outcomeForToolUseBlock:SKAskToolUse(@"t2", @"search_document", @{@"query": @"Checkpoint code"})];
+    SKAskAssertTrue([SKAskSummaryText(codes) hasPrefix:@"Exact matches for \"checkpoint code\": 40 pages (1-40), 40 occurrences. "]);
+    // as many pages as the size limit allows, one passage each, then a pointer to read_pages
+    SKAskAssertTrue([[codes pageIndexesRead] count] >= 10);
+    SKAskAssertTrue([SKAskSummaryText(codes) rangeOfString:@"of these pages; read_pages shows the others."].location != NSNotFound);
+    for (NSDictionary *item in [[codes toolResult] objectForKey:@"content"])
+        SKAskAssertEqualInt([[item objectForKey:@"content"] count], 1);
+}
+
+SKASK_TEST(tool_search_phrase_falls_back_to_pages_with_all_words) {
+    SKAskToolDispatcher *dispatcher = SKAskLoopDispatcher(SKAskManualIndex());
+    SKAskToolOutcome *outcome = [dispatcher outcomeForToolUseBlock:SKAskToolUse(@"t", @"search_document", @{@"query": @"red fox den"})];
+    NSString *summary = SKAskSummaryText(outcome);
+    SKAskAssertTrue([summary hasPrefix:@"No exact matches for \"red fox den\" on any page. Pages containing all of the words red, fox, den (anywhere on the page): 2 pages (10, 30). This list is complete"]);
+    SKAskAssertEqualObjects([outcome pageIndexesRead], ({ NSMutableIndexSet *set = [NSMutableIndexSet indexSetWithIndex:9]; [set addIndex:29]; set; }));
+    // a phrase that is there is found as a phrase
+    SKAskToolOutcome *phrase = [dispatcher outcomeForToolUseBlock:SKAskToolUse(@"t", @"search_document", @{@"query": @"the fox"})];
+    SKAskAssertFalse([SKAskSummaryText(phrase) hasPrefix:@"Exact matches"]); // "a fox", never "the fox"
+    SKAskToolOutcome *found = [dispatcher outcomeForToolUseBlock:SKAskToolUse(@"t", @"search_document", @{@"query": @"\"its den\""})];
+    SKAskAssertTrue([SKAskSummaryText(found) hasPrefix:@"Exact matches for \"its den\": 2 pages (10, 30), 2 occurrences."]);
+    // the plural is a word of its own: only page 5
+    SKAskToolOutcome *plural = [dispatcher outcomeForToolUseBlock:SKAskToolUse(@"t", @"search_document", @{@"query": @"quillworts"})];
+    SKAskAssertTrue([SKAskSummaryText(plural) hasPrefix:@"Exact matches for \"quillworts\": 1 page (5), 1 occurrence. This list is complete: it was computed over the full text of every page. The result above has a passage from that page."]);
+    // one word with no exact match: said, then ranked passages, not called complete
+    SKAskToolOutcome *ranked = [dispatcher outcomeForToolUseBlock:SKAskToolUse(@"t", @"search_document", @{@"query": @"cairns"})];
+    SKAskAssertEqualObjects(SKAskSummaryText(ranked), @"No exact matches for \"cairns\" on any page. The passages above are the closest matches from a ranked search, not a complete list.");
+    SKAskAssertTrue([[ranked pageIndexesRead] count] > 0);
+    SKAskToolOutcome *missing = [dispatcher outcomeForToolUseBlock:SKAskToolUse(@"t", @"search_document", @{@"query": @"survey cairns"})];
+    SKAskAssertTrue([SKAskSummaryText(missing) hasPrefix:@"No exact matches for \"survey cairns\" on any page. Pages containing all of the words survey, cairns"]);
+    // nothing at all: a plain string, as before
+    SKAskToolOutcome *nothing = [dispatcher outcomeForToolUseBlock:SKAskToolUse(@"t", @"search_document", @{@"query": @"zyzzyva"})];
+    SKAskAssertTrue([[[nothing toolResult] objectForKey:@"content"] isKindOfClass:[NSString class]]);
+    SKAskAssertTrue([[[nothing toolResult] objectForKey:@"content"] hasPrefix:@"No exact matches for \"zyzzyva\" on any page. No passages match"]);
+}
+
+SKASK_TEST(tool_search_long_page_lists_are_capped_and_scans_are_named) {
+    NSMutableArray *pages = [NSMutableArray array];
+    NSUInteger i;
+    for (i = 0; i < 300; i++) {
+        if (i == 7)
+            [pages addObject:@""]; // a scan
+        else
+            [pages addObject:[NSString stringWithFormat:@"Page %lu. %@The rest of this page is ordinary text about nothing in particular.", (unsigned long)i, i % 2 == 0 ? @"Alpha appears here. " : @""]];
+    }
+    SKAskDocumentIndex *index = [[SKAskDocumentIndex alloc] initWithPageStrings:pages pageLabels:nil embedder:nil progress:nil shouldCancel:nil];
+    SKAskToolDispatcher *dispatcher = [[SKAskToolDispatcher alloc] initWithIndex:index map:[[SKAskDocumentMap alloc] initWithPageCount:300 pageLabels:nil outline:nil] imagesAlreadyUsed:0];
+    [dispatcher setLastToolRound:YES];
+    SKAskToolOutcome *outcome = [dispatcher outcomeForToolUseBlock:SKAskToolUse(@"t", @"search_document", @{@"query": @"alpha"})];
+    NSString *summary = SKAskSummaryText(outcome);
+    // 150 pages (every odd position; the scan is page 8): 60 listed, the rest counted
+    SKAskAssertTrue([summary hasPrefix:@"Exact matches for \"alpha\": 150 pages (1, 3, 5, 7, 9, "]);
+    SKAskAssertTrue([summary rangeOfString:@", 117, 119 and 90 more pages), 150 occurrences."].location != NSNotFound);
+    SKAskAssertTrue([summary rangeOfString:@"Page 8 has no text layer and could not be searched"].location != NSNotFound);
+    // the last round: the Note stays last, after the summary
+    NSArray *content = [[outcome toolResult] objectForKey:@"content"];
+    SKAskAssertEqualObjects([[content lastObject] objectForKey:@"title"], @"Note");
+    SKAskAssertEqualObjects([[content objectAtIndex:[content count] - 2] objectForKey:@"title"], @"Search summary");
+    SKAskAssertEqualInt([[outcome searchResultSources] count], [content count]);
+    SKAskAssertTrue([[outcome searchResultSources] objectAtIndex:[content count] - 2] == [NSNull null]);
+    SKAskAssertTrue([[outcome searchResultSources] lastObject] == [NSNull null]);
+    SKAskAssertTrue([[content objectAtIndex:0] objectForKey:@"title"] != nil);
+    SKAskAssertTrue([[outcome pageIndexesRead] count] <= 20);
+}
+
+SKASK_TEST(tool_sections_named_by_title) {
+    SKAskDocumentMap *map = [[SKAskDocumentMap alloc] initWithPageCount:40 pageLabels:nil outline:SKAskManualOutline()];
+    NSArray *(^ids)(NSString *) = ^NSArray *(NSString *question) {
+        return [[SKAskToolDispatcher sectionsNamedInQuestion:question map:map] valueForKey:@"identifier"];
+    };
+    // the exact title, ignoring case, punctuation and the leading number; quoted or not
+    SKAskAssertEqualObjects(ids(@"List, in order, the five checkpoint codes given in the section \"Coastline Survey\"."), (@[@"s2"]));
+    SKAskAssertEqualObjects(ids(@"what's in coastline survey?"), (@[@"s2"]));
+    SKAskAssertEqualObjects(ids(@"Summarise 2. Coastline Survey"), (@[@"s2"]));
+    SKAskAssertEqualObjects(ids(@"Summarise “Inland Trails”"), (@[@"s5"]));
+    SKAskAssertEqualObjects(ids(@"Compare the sections 'Coastline Survey' and 'Inland Trails': list each section's checkpoint codes in order"), (@[@"s2", @"s5"]));
+    SKAskAssertEqualObjects(ids(@"Compare Inland Trails with Coastline Survey and Tide Tables"), (@[@"s5", @"s2", @"s3"]));
+    // a subsection inside a named section is covered by it
+    SKAskAssertEqualObjects(ids(@"What do Inland Trails and Trail Markers say about posts?"), (@[@"s5"]));
+    SKAskAssertEqualObjects(ids(@"What do trail markers look like?"), (@[@"s5.1"]));
+    // one significant word: only quoted or next to "section"/"chapter"
+    SKAskAssertEqualObjects(ids(@"Give me an introduction to tides"), (@[]));
+    SKAskAssertEqualObjects(ids(@"Summarise the introduction"), (@[]));
+    SKAskAssertEqualObjects(ids(@"Summarise the \"Introduction\""), (@[@"s4"]));
+    SKAskAssertEqualObjects(ids(@"Summarise the introduction section"), (@[@"s4"]));
+    SKAskAssertEqualObjects(ids(@"what does the glossary chapter define?"), (@[@"s9"]));
+    SKAskAssertEqualObjects(ids(@"Is there an index?"), (@[]));
+    // a title shared by several entries is ambiguous
+    SKAskAssertEqualObjects(ids(@"Solve the \"Exercises\""), (@[]));
+    // not titles: words apart, part of a word, nothing
+    SKAskAssertEqualObjects(ids(@"Which survey of the coastline is best?"), (@[]));
+    SKAskAssertEqualObjects(ids(@"What are tide tablets?"), (@[]));
+    SKAskAssertEqualObjects(ids(@""), (@[]));
+    SKAskAssertEqualObjects([SKAskToolDispatcher sectionsNamedInQuestion:@"Coastline Survey" map:[[SKAskDocumentMap alloc] initWithPageCount:40 pageLabels:nil outline:nil]], (@[]));
+}
+
+SKASK_TEST(tool_prefetch_sends_a_named_section_whole) {
+    SKAskDocumentIndex *index = SKAskManualIndex();
+    SKAskDocumentMap *map = [index documentMap];
+    SKAskPrefetch *prefetch = [SKAskToolDispatcher prefetchForQuestion:@"List, in order, the five checkpoint codes given in the section \"Coastline Survey\"." map:map index:index];
+    SKAskAssertEqualObjects([[prefetch sections] valueForKey:@"identifier"], (@[@"s2"]));
+    SKAskAssertEqualInt([[prefetch namedPageIndexes] count], 0);
+    NSMutableIndexSet *pages = [NSMutableIndexSet indexSet];
+    for (SKAskChunk *chunk in [prefetch chunks])
+        [pages addIndex:[chunk pageIndex]];
+    SKAskAssertEqualObjects(pages, [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(3, 5)]);
+    // with one excerpt of page 6 from retrieval, the request sends pages 4-8 whole
+    SKAskChunk *excerpt = [[index chunksOnPageIndex:5] firstObject];
+    excerpt = [[SKAskChunk alloc] initWithChunkIndex:[excerpt chunkIndex] pageIndex:5 pageRange:NSMakeRange([excerpt pageRange].location, 40) text:[[excerpt text] substringToIndex:40] pageLabel:@"6"];
+    NSMutableArray *chunks = [NSMutableArray arrayWithObject:excerpt];
+    SKAskChunk *other = [[index chunksOnPageIndex:20] firstObject];
+    other = [[SKAskChunk alloc] initWithChunkIndex:[other chunkIndex] pageIndex:20 pageRange:NSMakeRange([other pageRange].location, 40) text:[[other text] substringToIndex:40] pageLabel:@"21"];
+    [chunks addObject:other];
+    for (SKAskChunk *chunk in [prefetch chunks]) {
+        if ([chunk chunkIndex] != [excerpt chunkIndex])
+            [chunks addObject:chunk];
+    }
+    [chunks addObject:[[index chunksOnPageIndex:5] firstObject]];
+    [chunks sortUsingComparator:^NSComparisonResult(SKAskChunk *a, SKAskChunk *b) {
+        return [[NSNumber numberWithUnsignedInteger:[a chunkIndex]] compare:[NSNumber numberWithUnsignedInteger:[b chunkIndex]]];
+    }];
+    NSArray *documentChunks = [SKAskRequestBuilder documentChunksForChunks:chunks];
+    NSIndexSet *whole = [SKAskToolDispatcher wholePageIndexesForDocumentChunks:documentChunks index:index];
+    SKAskAssertEqualObjects(whole, [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(3, 5)]);
+    SKAskAssertEqualObjects([prefetch logDescriptionForWholePageIndexes:whole], @"pages 4-8 (section s2)");
+    SKAskAssertEqualObjects([[[SKAskPrefetch alloc] init] logDescriptionForWholePageIndexes:[NSIndexSet indexSet]], @"none");
+
+    NSArray *tools = [SKAskToolDispatcher toolDefinitionsIncludingSections:YES];
+    NSDictionary *body = [SKAskRequestBuilder requestBodyForQuestion:@"List the codes in \"Coastline Survey\"." chunks:documentChunks previousAnswers:@[] model:@"claude-opus-5-5" readerPageLabel:nil pageImages:nil workPagesMode:SKAskWorkPagesModeOff typesetterAvailable:NO documentMapText:[map textWithReaderPageIndex:NSNotFound] tools:tools wholePageIndexes:whole includedSections:[prefetch sections]];
+    NSArray *content = [[[body objectForKey:@"messages"] lastObject] objectForKey:@"content"];
+    // map, the sections note, the documents (page 6 once, whole), the question
+    SKAskAssertTrue([[[content objectAtIndex:0] objectForKey:@"text"] hasPrefix:@"<document_map>"]);
+    SKAskAssertEqualObjects([content objectAtIndex:1], (@{@"type": @"text", @"text": @"Included in full with this question, one document per page titled \"Page N (full page)\": section s2 \"2. Coastline Survey\" (pages 4-8). These are the complete sections, not excerpts."}));
+    NSMutableArray *titles = [NSMutableArray array];
+    for (NSDictionary *block in content) {
+        if ([[block objectForKey:@"type"] isEqual:@"document"])
+            [titles addObject:[block objectForKey:@"title"]];
+    }
+    SKAskAssertEqualObjects(titles, (@[@"Page 4 (full page)", @"Page 5 (full page)", @"Page 6 (full page)", @"Page 7 (full page)", @"Page 8 (full page)", @"Page 21 (excerpt)"]));
+    // document_index i is still documentChunks[i]: the note is a text block
+    SKAskAssertEqualInt([titles count], [documentChunks count]);
+    // the code of page 6 is in its document
+    NSUInteger i;
+    BOOL found = NO;
+    for (i = 0; i < [documentChunks count]; i++)
+        found = found || [[[documentChunks objectAtIndex:i] text] rangeOfString:@"KX-042"].location != NSNotFound;
+    SKAskAssertTrue(found);
+
+    // Passages Only: titles say the same, but no note (and no map or tools)
+    NSDictionary *passagesOnly = [SKAskRequestBuilder requestBodyForQuestion:@"Q" chunks:documentChunks previousAnswers:@[] model:@"claude-opus-5-5" readerPageLabel:nil pageImages:nil workPagesMode:SKAskWorkPagesModeOff typesetterAvailable:NO documentMapText:@"<document_map>x</document_map>" tools:nil wholePageIndexes:whole includedSections:[prefetch sections]];
+    NSArray *plainContent = [[[passagesOnly objectForKey:@"messages"] lastObject] objectForKey:@"content"];
+    SKAskAssertEqualObjects([[plainContent objectAtIndex:0] objectForKey:@"type"], @"document");
+    SKAskAssertEqualObjects([[plainContent objectAtIndex:0] objectForKey:@"title"], @"Page 4 (full page)");
+    SKAskAssertEqualInt([plainContent count], [documentChunks count] + 1);
+    SKAskAssertNil([passagesOnly objectForKey:@"tools"]);
+}
+
+SKASK_TEST(tool_prefetch_cap_named_pages_and_long_sections) {
+    // 60 long pages, two sections: s1 pages 1-10 (fits), s2 pages 11-60 (too long)
+    NSMutableArray *pages = [NSMutableArray array];
+    NSUInteger i, k;
+    for (i = 0; i < 60; i++) {
+        NSMutableString *page = [NSMutableString string];
+        for (k = 0; k < 30; k++)
+            [page appendFormat:@"Long page %lu has sentence %lu with several words in it to fill space. ", (unsigned long)i, (unsigned long)k];
+        [pages addObject:page];
+    }
+    SKAskDocumentIndex *index = [[SKAskDocumentIndex alloc] initWithPageStrings:pages pageLabels:nil embedder:nil progress:nil shouldCancel:nil];
+    SKAskDocumentMap *map = [[SKAskDocumentMap alloc] initWithPageCount:60 pageLabels:nil outline:@[@{@"title": @"Opening Remarks", @"page": @0}, @{@"title": @"Main Body of Work", @"page": @10}]];
+    SKAskPrefetch *prefetch = [SKAskToolDispatcher prefetchForQuestion:@"Compare Opening Remarks with Main Body of Work" map:map index:index];
+    SKAskAssertEqualObjects([[prefetch sections] valueForKey:@"identifier"], (@[@"s1"]));
+    SKAskAssertEqualObjects([[prefetch skippedSections] valueForKey:@"identifier"], (@[@"s2"]));
+    NSUInteger tokens = 0;
+    for (SKAskChunk *chunk in [SKAskRequestBuilder documentChunksForChunks:[prefetch chunks]])
+        tokens += [SKAskDocumentIndex estimatedTokenCountForString:[chunk text]];
+    SKAskAssertTrue(tokens <= SKAskMaximumPrefetchTokens);
+    // named pages come first and share the cap with sections
+    SKAskPrefetch *both = [SKAskToolDispatcher prefetchForQuestion:@"Read pages 30-45 and Opening Remarks" map:map index:index];
+    SKAskAssertTrue([[both namedPageIndexes] count] > 0);
+    SKAskAssertEqualInt([[both sections] count], 0);
+    SKAskAssertEqualObjects([[both skippedSections] valueForKey:@"identifier"], (@[@"s1"]));
+    // a named page inside a named section is not sent twice
+    SKAskPrefetch *inside = [SKAskToolDispatcher prefetchForQuestion:@"page 3 of Opening Remarks" map:map index:index];
+    SKAskAssertEqualObjects([[inside sections] valueForKey:@"identifier"], (@[@"s1"]));
+    NSMutableSet *seen = [NSMutableSet set];
+    for (SKAskChunk *chunk in [inside chunks]) {
+        SKAskAssertFalse([seen containsObject:[NSNumber numberWithUnsignedInteger:[chunk chunkIndex]]]);
+        [seen addObject:[NSNumber numberWithUnsignedInteger:[chunk chunkIndex]]];
+    }
+    SKAskAssertEqualObjects([inside logDescriptionForWholePageIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 10)]], @"pages 1-10 (section s1)");
+    SKAskAssertEqualObjects([inside logDescriptionForWholePageIndexes:({ NSMutableIndexSet *set = [NSMutableIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 10)]; [set addIndex:40]; set; })], @"pages 1-10 (section s1), 41");
+    SKAskPrefetch *named = [SKAskToolDispatcher prefetchForQuestion:@"what is on page 41?" map:map index:index];
+    SKAskAssertEqualObjects([named logDescriptionForWholePageIndexes:[NSIndexSet indexSetWithIndex:40]], @"pages 41 (named)");
+}
+
+SKASK_TEST(tool_prompt_says_passages_are_excerpts) {
+    NSString *system = [SKAskRequestBuilder systemPrompt];
+    SKAskAssertTrue([system rangeOfString:@"\"Page 12 (excerpt)\" is part of page 12"].location != NSNotFound);
+    SKAskAssertTrue([system rangeOfString:@"Never conclude from excerpts that something is absent from a page, a section or the document"].location != NSNotFound);
+    NSString *reading = [SKAskRequestBuilder readingPromptParagraph];
+    SKAskAssertTrue([reading rangeOfString:@"asks for every item of something, a count or a complete list, read that section or those pages first"].location != NSNotFound);
+    SKAskAssertTrue([reading rangeOfString:@"search_document to find every page"].location != NSNotFound);
+    NSArray *tools = [SKAskToolDispatcher toolDefinitionsIncludingSections:YES];
+    SKAskAssertTrue([[[tools objectAtIndex:1] objectForKey:@"description"] rangeOfString:@"Use it for any question about a named section or chapter"].location != NSNotFound);
+    SKAskAssertTrue([[[tools objectAtIndex:2] objectForKey:@"description"] rangeOfString:@"That page list is complete"].location != NSNotFound);
+    SKAskAssertEqualObjects([SKAskRequestBuilder titleForChunk:[[SKAskChunk alloc] initWithChunkIndex:0 pageIndex:3 pageRange:NSMakeRange(0, 1) text:@"x" pageLabel:@"iv"]], @"Page iv (excerpt)");
+}

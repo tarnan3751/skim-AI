@@ -69,8 +69,8 @@ NS_ASSUME_NONNULL_BEGIN
                  imagePageLabels:(nullable NSArray<NSString *> *)imagePageLabels
                        workPages:(nullable NSArray<SKAskWorkPage *> *)workPages
                          rawText:(nullable NSString *)rawText;
-/// The designated initializer: also the pages Claude read with the tools.
-/// Labels are aligned to the indexes as for the image pages.
+/// Also the pages Claude read with the tools. Labels are aligned to the
+/// indexes as for the image pages. No pre-fetched pages.
 - (instancetype)initWithQuestion:(NSString *)question
                             text:(NSString *)text
                        citations:(NSArray<SKAskCitation *> *)citations
@@ -80,7 +80,20 @@ NS_ASSUME_NONNULL_BEGIN
                        workPages:(nullable NSArray<SKAskWorkPage *> *)workPages
                          rawText:(nullable NSString *)rawText
                  readPageIndexes:(nullable NSArray<NSNumber *> *)readPageIndexes
-                  readPageLabels:(nullable NSArray<NSString *> *)readPageLabels NS_DESIGNATED_INITIALIZER;
+                  readPageLabels:(nullable NSArray<NSString *> *)readPageLabels;
+/// The designated initializer: also the pages whose full text went out with
+/// the question (sorted and made unique here).
+- (instancetype)initWithQuestion:(NSString *)question
+                            text:(NSString *)text
+                       citations:(NSArray<SKAskCitation *> *)citations
+                        complete:(BOOL)complete
+                imagePageIndexes:(nullable NSArray<NSNumber *> *)imagePageIndexes
+                 imagePageLabels:(nullable NSArray<NSString *> *)imagePageLabels
+                       workPages:(nullable NSArray<SKAskWorkPage *> *)workPages
+                         rawText:(nullable NSString *)rawText
+                 readPageIndexes:(nullable NSArray<NSNumber *> *)readPageIndexes
+                  readPageLabels:(nullable NSArray<NSString *> *)readPageLabels
+           prefetchedPageIndexes:(nullable NSArray<NSNumber *> *)prefetchedPageIndexes NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
 @property (nonatomic, readonly, copy) NSString *question;
@@ -103,6 +116,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly, copy) NSArray<NSNumber *> *readPageIndexes;
 /// The labels of those pages, same order and count.
 @property (nonatomic, readonly, copy) NSArray<NSString *> *readPageLabels;
+/// Zero-based indexes, in page order, each once, of the pages whose full
+/// text went out with the question itself (document blocks titled
+/// "Page N (full page)"): pages the question names ("pages 4-8"), the pages
+/// of a section it names by its title, and pages that retrieval happened to
+/// send whole. Empty when only excerpts were sent. Pages Claude fetched
+/// later with the tools are in readPageIndexes instead.
+@property (nonatomic, readonly, copy) NSArray<NSNumber *> *prefetchedPageIndexes;
 /// The pages Claude made for this answer, in the order made. Empty when none.
 @property (nonatomic, readonly, copy) NSArray<SKAskWorkPage *> *workPages;
 /// The reply as Claude wrote it, with its <skim_page> sections (and without

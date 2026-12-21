@@ -17,6 +17,15 @@
 //    titled "Note"; its citations are dropped.
 //  - Bad input is an `is_error` result with a plain message saying what
 //    would work.
+//  - search_document answers "where does X occur" exactly: a "Search
+//    summary" search_result, after the page results and before any Note,
+//    lists every page on which the query occurs as written, computed over
+//    the whole text. It goes after the page results so that it shifts no
+//    page result's search_result_index within the tool result (the saved API
+//    notes do not say how those indexes count; tool-loop-shapes.md reads
+//    them as counted over every search_result in the request, which the
+//    session's searchResultSources already follow, with NSNull for it as
+//    for the Note). Its citations are dropped like the Note's.
 //
 
 #import "SKAskDocumentTools.h"
@@ -25,6 +34,7 @@
 #import "SKAskChunk.h"
 #import "SKAskTextChunker.h"
 #import "SKAskRequestBuilder.h"
+#import "SKAskBM25Index.h"
 
 const NSUInteger SKAskMaximumToolRounds = 6;
 const NSUInteger SKAskMaximumTokensPerToolCall = 15000;
@@ -32,12 +42,20 @@ const NSUInteger SKAskMaximumFetchedTokensPerQuestion = 60000;
 const NSUInteger SKAskMaximumImagesPerQuestion = 6;
 const NSUInteger SKAskSearchDocumentTokens = 4000;
 const NSUInteger SKAskProgressNoteMaximumLength = 400;
+const NSUInteger SKAskMaximumPrefetchTokens = 15000;
+const NSUInteger SKAskMaximumPrefetchSections = 4;
+const NSUInteger SKAskMaximumSearchSummaryEntries = 60;
+
+// Passages in one search_document result: enough for one or two from each
+// of many matching pages within SKAskSearchDocumentTokens.
+static const NSUInteger SKAskMaximumSearchPassages = 20;
 
 // Passages in a search_result: a few sentences each, so a citation selects a
 // passage of the page rather than the whole page.
 static const NSUInteger SKAskPassageTargetLength = 600;
 
 static NSString * const SKAskNoteSource = @"skim://note";
+static NSString * const SKAskSearchSummarySource = @"skim://search-summary";
 
 @interface SKAskToolOutcome ()
 @property (nonatomic, copy) NSString *toolUseID;
@@ -95,6 +113,192 @@ static NSString *SKAskShortened(NSString *string, NSUInteger length) {
     return [[string substringToIndex:[string rangeOfComposedCharacterSequenceAtIndex:length - 1].location] stringByAppendingString:@"…"];
 }
 
+#pragma mark Words as written
+
+// Characters the keyword index ignores inside words (SKAskBM25Index): soft
+// hyphen, combining marks left by decomposition, zero-width characters,
+// variation selectors.
+static BOOL SKAskIgnorableCharacter(unichar ch) {
+    return ch == 0x00AD || (ch >= 0x0300 && ch <= 0x036F) || (ch >= 0x200B && ch <= 0x200D) || ch == 0x2060 || ch == 0xFEFF || (ch >= 0xFE00 && ch <= 0xFE0F);
+}
+
+// Han and kana, written without spaces: each character is a word of its own,
+// so a phrase of them still matches as a sequence.
+static BOOL SKAskIdeographCharacter(unichar ch) {
+    return (ch >= 0x3040 && ch <= 0x30FF && ch != 0x30FB) || (ch >= 0x31F0 && ch <= 0x31FF) || (ch >= 0x3400 && ch <= 0x4DBF) || (ch >= 0x4E00 && ch <= 0x9FFF) || (ch >= 0xF900 && ch <= 0xFAFF);
+}
+
+// `string` as its words, as written (no stemming, stopwords kept), with the
+// index's normalisation: words hyphenated across a line joined, case and
+// diacritics folded, compatibility forms decomposed, punctuation dropped.
+// The result is " w1 w2 ... wn " (a single space when there are none), so a
+// phrase is found on word boundaries by a literal search for " p1 p2 ".
+static NSString *SKAskPlainWordString(NSString *string) {
+    NSString *folded = [[[SKAskBM25Index stringByJoiningHyphenatedLineBreaksInString:string ?: @""] decomposedStringWithCompatibilityMapping] lowercaseString];
+    NSUInteger n = [folded length], i, k = 0;
+    static NSCharacterSet *alphanumerics = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        alphanumerics = [NSCharacterSet alphanumericCharacterSet];
+    });
+    unichar *c = malloc((n + 1) * sizeof(unichar));
+    unichar *o = malloc((2 * n + 2) * sizeof(unichar));
+    if (c == NULL || o == NULL) {
+        free(c);
+        free(o);
+        return @" ";
+    }
+    [folded getCharacters:c range:NSMakeRange(0, n)];
+    o[k++] = ' ';
+    for (i = 0; i < n; i++) {
+        unichar ch = c[i];
+        if (SKAskIgnorableCharacter(ch))
+            continue;
+        if (SKAskIdeographCharacter(ch)) {
+            if (o[k - 1] != ' ')
+                o[k++] = ' ';
+            o[k++] = ch;
+            o[k++] = ' ';
+        } else if ((ch >= 0xD800 && ch <= 0xDFFF) || [alphanumerics characterIsMember:ch]) {
+            o[k++] = ch;
+        } else if (o[k - 1] != ' ') {
+            o[k++] = ' ';
+        }
+    }
+    if (o[k - 1] != ' ')
+        o[k++] = ' ';
+    NSString *result = [[NSString alloc] initWithCharacters:o length:k];
+    free(c);
+    free(o);
+    return result;
+}
+
+static NSArray<NSString *> *SKAskPlainWords(NSString *string) {
+    NSString *plain = [SKAskPlainWordString(string) stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" "]];
+    return [plain length] > 0 ? [plain componentsSeparatedByString:@" "] : @[];
+}
+
+// Occurrences of `needle` (" p1 p2 ") in `haystack` (" w1 ... "), counting
+// repeats that share a space ("a a" holds " a " twice).
+static NSUInteger SKAskOccurrenceCount(NSString *haystack, NSString *needle) {
+    NSUInteger count = 0, from = 0, length = [haystack length];
+    if ([needle length] < 3)
+        return 0;
+    while (from < length) {
+        NSRange found = [haystack rangeOfString:needle options:NSLiteralSearch range:NSMakeRange(from, length - from)];
+        if (found.location == NSNotFound)
+            break;
+        count++;
+        from = NSMaxRange(found) - 1;
+    }
+    return count;
+}
+
+// "2, 9, 14-20" for zero-based pages (shown 1-based), runs of three or more
+// as ranges, at most `maximumEntries` entries, then " and N more pages".
+static NSString *SKAskCappedPageList(NSIndexSet *pages, NSUInteger maximumEntries) {
+    NSMutableArray<NSString *> *entries = [NSMutableArray array];
+    __block NSUInteger listedPages = 0;
+    [pages enumerateRangesUsingBlock:^(NSRange range, BOOL *stop) {
+        NSUInteger page = range.location;
+        while (page < NSMaxRange(range)) {
+            if ([entries count] >= maximumEntries) {
+                *stop = YES;
+                return;
+            }
+            NSUInteger runEnd = NSMaxRange(range);
+            if (runEnd - page >= 3) {
+                [entries addObject:[NSString stringWithFormat:@"%lu-%lu", (unsigned long)(page + 1), (unsigned long)runEnd]];
+                listedPages += runEnd - page;
+                page = runEnd;
+            } else {
+                [entries addObject:[NSString stringWithFormat:@"%lu", (unsigned long)(page + 1)]];
+                listedPages++;
+                page++;
+            }
+        }
+    }];
+    NSString *list = [entries componentsJoinedByString:@", "];
+    if (listedPages < [pages count]) {
+        NSUInteger more = [pages count] - listedPages;
+        list = [NSString stringWithFormat:@"%@ and %lu more page%@", list, (unsigned long)more, more == 1 ? @"" : @"s"];
+    }
+    return list;
+}
+
+static NSString *SKAskCount(NSUInteger count, NSString *singular, NSString *plural) {
+    return [NSString stringWithFormat:@"%lu %@", (unsigned long)count, count == 1 ? singular : plural];
+}
+
+static NSComparisonResult SKAskCompareChunksByIndex(SKAskChunk *a, SKAskChunk *b) {
+    if ([a chunkIndex] < [b chunkIndex]) return NSOrderedAscending;
+    if ([a chunkIndex] > [b chunkIndex]) return NSOrderedDescending;
+    return NSOrderedSame;
+}
+
+#pragma mark Pre-fetch
+
+@interface SKAskPrefetch ()
+@property (nonatomic, copy) NSArray<SKAskChunk *> *chunks;
+@property (nonatomic, copy) NSIndexSet *namedPageIndexes;
+@property (nonatomic, copy) NSArray<SKAskOutlineEntry *> *sections;
+@property (nonatomic, copy) NSArray<SKAskOutlineEntry *> *skippedSections;
+@end
+
+@implementation SKAskPrefetch
+
+@synthesize chunks = _chunks, namedPageIndexes = _namedPageIndexes, sections = _sections, skippedSections = _skippedSections;
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _chunks = @[];
+        _namedPageIndexes = [NSIndexSet indexSet];
+        _sections = @[];
+        _skippedSections = @[];
+    }
+    return self;
+}
+
+static NSString *SKAskRunsString(NSIndexSet *pages) {
+    NSMutableArray *parts = [NSMutableArray array];
+    [pages enumerateRangesUsingBlock:^(NSRange range, BOOL *stop) {
+        if (range.length == 1)
+            [parts addObject:[NSString stringWithFormat:@"%lu", (unsigned long)(range.location + 1)]];
+        else
+            [parts addObject:[NSString stringWithFormat:@"%lu-%lu", (unsigned long)(range.location + 1), (unsigned long)NSMaxRange(range)]];
+    }];
+    return [parts componentsJoinedByString:@", "];
+}
+
+- (NSString *)logDescriptionForWholePageIndexes:(NSIndexSet *)wholePageIndexes {
+    NSMutableIndexSet *rest = [wholePageIndexes mutableCopy] ?: [NSMutableIndexSet indexSet];
+    NSMutableArray *parts = [NSMutableArray array];
+    for (SKAskOutlineEntry *section in _sections) {
+        NSRange range = NSMakeRange([section firstPageIndex], [section lastPageIndex] - [section firstPageIndex] + 1);
+        NSIndexSet *pages = [NSIndexSet indexSetWithIndexesInRange:range];
+        [parts addObject:[NSString stringWithFormat:@"%@ (section %@)", SKAskRunsString(pages), [section identifier]]];
+        [rest removeIndexesInRange:range];
+    }
+    NSIndexSet *named = _namedPageIndexes ?: [NSIndexSet indexSet];
+    NSMutableIndexSet *namedSent = [NSMutableIndexSet indexSet];
+    [named enumerateIndexesUsingBlock:^(NSUInteger page, BOOL *stop) {
+        if ([rest containsIndex:page])
+            [namedSent addIndex:page];
+    }];
+    if ([namedSent count] > 0) {
+        [parts addObject:[NSString stringWithFormat:@"%@ (named)", SKAskRunsString(namedSent)]];
+        [rest removeIndexes:namedSent];
+    }
+    if ([rest count] > 0)
+        [parts addObject:SKAskRunsString(rest)];
+    if ([parts count] == 0)
+        return @"none";
+    return [@"pages " stringByAppendingString:[parts componentsJoinedByString:@", "]];
+}
+
+@end
+
 @implementation SKAskToolDispatcher {
     SKAskDocumentIndex *_index;
     SKAskDocumentMap *_map;
@@ -104,6 +308,12 @@ static NSString *SKAskShortened(NSString *string, NSUInteger length) {
     NSMutableIndexSet *_pagesRead;
     NSMutableArray<NSNumber *> *_viewedPages;
     BOOL _lastToolRound;
+    // search_document's view of the whole text, built at its first call
+    NSArray<NSString *> *_pageTexts;        // a page's merged chunk texts, "" without text
+    NSArray<NSString *> *_plainPages;       // SKAskPlainWordString of each page text
+    NSArray *_pageTokenSets;                // NSSet of index tokens per page, on demand
+    NSMutableIndexSet *_pagesWithoutText;
+    NSMutableDictionary<NSNumber *, NSArray<SKAskChunk *> *> *_passagesByPage;
 }
 
 @synthesize fetchedTokens = _fetchedTokens, budgetExhausted = _budgetExhausted, lastToolRound = _lastToolRound;
@@ -133,19 +343,19 @@ static NSString *SKAskShortened(NSString *string, NSUInteger length) {
 + (NSArray<NSDictionary *> *)toolDefinitionsIncludingSections:(BOOL)includeSections {
     NSMutableArray *tools = [NSMutableArray array];
     [tools addObject:@{@"name": @"read_pages",
-                       @"description": @"Read the full text of a range of pages of the PDF the reader has open. Use it when the passages you were given are not enough: to read a page, a chapter whose pages you know from the document map, the table of contents, or the text around a passage. Pages are 1-based positions in the file, as in the document map, not the printed page numbers. One call returns at most about 15,000 tokens of text; a larger range returns its first pages and says which pages were left out. The text comes back as citable search results, one per page; pages without a text layer (scans) are listed so you can look at them with view_page.",
+                       @"description": @"Read the full text of a range of pages of the PDF the reader has open. The passages sent with the question are excerpts: a page usually has more text than its passage shows. So read the pages before saying what a page or page range contains or lacks, before listing or counting everything on them, and for the table of contents or the text around a passage. Pages are 1-based positions in the file, as in the document map, not the printed page numbers. One call returns at most about 15,000 tokens of text; a larger range returns its first pages and says which pages were left out. The text comes back as citable search results, one per page; pages without a text layer (scans) are listed so you can look at them with view_page.",
                        @"input_schema": @{@"type": @"object",
                                           @"properties": @{@"first": @{@"type": @"integer", @"description": @"First page to read, 1-based position in the file."},
                                                            @"last": @{@"type": @"integer", @"description": @"Last page to read, inclusive. Use the same number as first for one page."}},
                                           @"required": @[@"first", @"last"]}}];
     if (includeSections)
         [tools addObject:@{@"name": @"read_section",
-                           @"description": @"Read the full text of one section of the PDF, by its id in the document map's outline (for example s2 for a chapter or s2.3 for a subsection). Use it for questions about a chapter or section by name, such as summarising or comparing chapters. It reads the section's pages with the same size limit as read_pages and says which pages were left out if the section is longer.",
+                           @"description": @"Read the full text of one section of the PDF, by its id in the document map's outline (for example s2 for a chapter or s2.3 for a subsection). Use it for any question about a named section or chapter: what is in it, listing or counting what it contains, summarising it, comparing it with another; call it even when passages from that section were sent, since they are only excerpts. It reads the section's pages with the same size limit as read_pages and says which pages were left out if the section is longer.",
                            @"input_schema": @{@"type": @"object",
                                               @"properties": @{@"section": @{@"type": @"string", @"description": @"A section id from the document map, such as s2 or s2.3."}},
                                               @"required": @[@"section"]}}];
     [tools addObject:@{@"name": @"search_document",
-                       @"description": @"Search the whole PDF for passages about a term, name or phrase, when you do not know on which pages it is discussed. Returns the best-matching passages (about 4,000 tokens) as citable search results, grouped by page in page order. Use specific words that would appear in the text; a short query works best.",
+                       @"description": @"Find where a word, name or phrase occurs in the PDF. The result has citable passages from the matching pages (about 4,000 tokens, in page order, one per page before a second from any page) and then a search summary computed over the full text of every page: every page on which the query occurs exactly as written (ignoring case and punctuation), with the number of occurrences; for several words with no exact match of the phrase, the pages that contain all of them. That page list is complete, so you do not need to read the document to confirm where something occurs or that it occurs nowhere else. Use words as they appear in the text; a short query works best.",
                        @"input_schema": @{@"type": @"object",
                                           @"properties": @{@"query": @{@"type": @"string", @"description": @"The words to search for."}},
                                           @"required": @[@"query"]}}];
@@ -194,9 +404,16 @@ static NSDictionary *SKAskTextResult(NSString *toolUseID, NSString *message) {
 // sentence boundaries into blocks of about SKAskPassageTargetLength
 // characters. Each passage's text is exactly the page substring at its range.
 - (NSArray<SKAskChunk *> *)passagesOfPage:(NSUInteger)pageIndex {
+    NSNumber *key = [NSNumber numberWithUnsignedInteger:pageIndex];
+    NSArray<SKAskChunk *> *cached = [_passagesByPage objectForKey:key];
+    if (cached)
+        return cached;
     NSMutableArray<SKAskChunk *> *passages = [NSMutableArray array];
     for (SKAskChunk *chunk in [SKAskRequestBuilder documentChunksForChunks:[_index chunksOnPageIndex:pageIndex]])
         [passages addObjectsFromArray:[[self class] passagesOfChunk:chunk]];
+    if (_passagesByPage == nil)
+        _passagesByPage = [[NSMutableDictionary alloc] init];
+    [_passagesByPage setObject:passages forKey:key];
     return passages;
 }
 
@@ -224,11 +441,17 @@ static NSDictionary *SKAskTextResult(NSString *toolUseID, NSString *message) {
     return passages;
 }
 
+// `excerpts`: the passages are a selection from the page (search_document),
+// not its whole text, and the title says so.
 - (NSDictionary *)searchResultForPage:(NSUInteger)pageIndex passages:(NSArray<SKAskChunk *> *)passages {
+    return [self searchResultForPage:pageIndex passages:passages excerpts:NO];
+}
+
+- (NSDictionary *)searchResultForPage:(NSUInteger)pageIndex passages:(NSArray<SKAskChunk *> *)passages excerpts:(BOOL)excerpts {
     NSMutableArray *content = [NSMutableArray arrayWithCapacity:[passages count]];
     for (SKAskChunk *passage in passages)
         [content addObject:@{@"type": @"text", @"text": [passage text]}];
-    NSString *title = [NSString stringWithFormat:@"Page %@", [_map describePageIndex:pageIndex]];
+    NSString *title = [NSString stringWithFormat:excerpts ? @"Page %@ (excerpt)" : @"Page %@", [_map describePageIndex:pageIndex]];
     return @{@"type": @"search_result",
              @"source": [NSString stringWithFormat:@"skim://page/%lu", (unsigned long)(pageIndex + 1)],
              @"title": title,
@@ -439,6 +662,69 @@ static NSUInteger SKAskPassageTokens(NSArray<SKAskChunk *> *passages) {
     return outcome;
 }
 
+// The whole text as search_document sees it, built once per dispatcher.
+- (void)prepareSearchText {
+    if (_plainPages)
+        return;
+    NSUInteger pageCount = [_map pageCount], page;
+    NSMutableArray *texts = [NSMutableArray arrayWithCapacity:pageCount], *plain = [NSMutableArray arrayWithCapacity:pageCount];
+    _pagesWithoutText = [[NSMutableIndexSet alloc] init];
+    NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    for (page = 0; page < pageCount; page++) {
+        NSMutableArray *parts = [NSMutableArray array];
+        for (SKAskChunk *chunk in [SKAskRequestBuilder documentChunksForChunks:[_index chunksOnPageIndex:page]])
+            [parts addObject:[chunk text]];
+        // merged chunks of a page are disjoint, so nothing is counted twice
+        NSString *text = [parts componentsJoinedByString:@"\n"];
+        if ([[text stringByTrimmingCharactersInSet:whitespace] length] == 0) {
+            [_pagesWithoutText addIndex:page];
+            text = @"";
+        }
+        [texts addObject:text];
+        [plain addObject:SKAskPlainWordString(text)];
+    }
+    _pageTexts = texts;
+    _plainPages = plain;
+}
+
+- (NSSet<NSString *> *)tokenSetOfPage:(NSUInteger)page {
+    if (_pageTokenSets == nil) {
+        NSMutableArray *sets = [NSMutableArray arrayWithCapacity:[_pageTexts count]];
+        for (NSString *text in _pageTexts)
+            [sets addObject:[NSSet setWithArray:[SKAskBM25Index tokensForString:text]]];
+        _pageTokenSets = sets;
+    }
+    return page < [_pageTokenSets count] ? [_pageTokenSets objectAtIndex:page] : [NSSet set];
+}
+
+static NSUInteger SKAskSharedTermCount(NSString *text, NSSet<NSString *> *terms) {
+    if ([terms count] == 0)
+        return 0;
+    NSMutableSet *shared = [[SKAskDocumentIndex significantTermsForString:text] mutableCopy];
+    [shared intersectSet:terms];
+    return [shared count];
+}
+
+// `passages` sorted by score, best first; equal scores keep page order.
+static NSArray<SKAskChunk *> *SKAskPassagesByScore(NSArray<SKAskChunk *> *passages, NSArray<NSNumber *> *scores) {
+    NSMutableArray *order = [NSMutableArray array];
+    NSUInteger i;
+    for (i = 0; i < [passages count]; i++) {
+        if ([[scores objectAtIndex:i] unsignedIntegerValue] > 0)
+            [order addObject:[NSNumber numberWithUnsignedInteger:i]];
+    }
+    [order sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        NSUInteger sa = [[scores objectAtIndex:[a unsignedIntegerValue]] unsignedIntegerValue], sb = [[scores objectAtIndex:[b unsignedIntegerValue]] unsignedIntegerValue];
+        if (sa > sb) return NSOrderedAscending;
+        if (sa < sb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:[order count]];
+    for (NSNumber *position in order)
+        [result addObject:[passages objectAtIndex:[position unsignedIntegerValue]]];
+    return result;
+}
+
 - (SKAskToolOutcome *)searchOutcomeForQuery:(NSString *)query toolUseID:(NSString *)toolUseID {
     SKAskToolOutcome *outcome = [[SKAskToolOutcome alloc] init];
     [outcome setActivityDescription:[NSString stringWithFormat:NSLocalizedString(@"Searching for “%@”…", @"Find and Ask status while Claude searches the document; argument is the search query"), SKAskShortened(query, 40)]];
@@ -450,61 +736,214 @@ static NSUInteger SKAskPassageTokens(NSArray<SKAskChunk *> *passages) {
         return outcome;
     }
     NSUInteger budget = MIN(SKAskSearchDocumentTokens, questionRemaining);
-    // the best matches: keyword hits when there are any (a document that fits
-    // a large budget is otherwise returned whole), else the best few by rank
-    NSArray<SKAskRetrievedChunk *> *retrieved = [_index retrieveChunksForQuery:query tokenBudget:MAX(budget * 4, (NSUInteger)16000)];
-    NSMutableArray<SKAskRetrievedChunk *> *hits = [NSMutableArray array];
-    for (SKAskRetrievedChunk *item in retrieved) {
-        if ([item keywordMatch])
-            [hits addObject:item];
-    }
-    if ([hits count] == 0) {
-        for (SKAskRetrievedChunk *item in retrieved) {
-            if ([item score] > 0.0)
-                [hits addObject:item];
+    [self prepareSearchText];
+
+    // 1. The complete answer to "where does it occur", over the whole text.
+    NSArray<NSString *> *queryWords = SKAskPlainWords(query);
+    NSString *needle = SKAskPlainWordString(query);
+    NSString *shownQuery = SKAskShortened([queryWords componentsJoinedByString:@" "], 80);
+    NSMutableArray<NSString *> *summary = [NSMutableArray array];
+    NSMutableIndexSet *listedPages = nil; // the pages the summary lists, when it lists any
+    NSMutableArray<NSNumber *> *pageOrder = [NSMutableArray array];
+    NSMutableDictionary<NSNumber *, NSArray<SKAskChunk *> *> *candidates = [NSMutableDictionary dictionary];
+    NSString *mode = @"ranked";
+    NSUInteger page, pageCount = [_plainPages count];
+    if ([queryWords count] > 0) {
+        NSMutableIndexSet *exactPages = [NSMutableIndexSet indexSet];
+        NSUInteger occurrences = 0;
+        for (page = 0; page < pageCount; page++) {
+            NSUInteger count = SKAskOccurrenceCount([_plainPages objectAtIndex:page], needle);
+            if (count > 0) {
+                [exactPages addIndex:page];
+                occurrences += count;
+            }
+        }
+        if ([exactPages count] > 0) {
+            mode = @"exact";
+            listedPages = exactPages;
+            [summary addObject:[NSString stringWithFormat:@"Exact matches for \"%@\": %@ (%@), %@.", shownQuery, SKAskCount([exactPages count], @"page", @"pages"), SKAskCappedPageList(exactPages, SKAskMaximumSearchSummaryEntries), SKAskCount(occurrences, @"occurrence", @"occurrences")]];
+            NSSet *terms = [SKAskDocumentIndex significantTermsForString:query];
+            [exactPages enumerateIndexesUsingBlock:^(NSUInteger matchPage, BOOL *stop) {
+                NSArray<SKAskChunk *> *passages = [self passagesOfPage:matchPage];
+                NSMutableArray *scores = [NSMutableArray arrayWithCapacity:[passages count]];
+                for (SKAskChunk *passage in passages)
+                    [scores addObject:[NSNumber numberWithUnsignedInteger:SKAskOccurrenceCount(SKAskPlainWordString([passage text]), needle)]];
+                NSArray *best = SKAskPassagesByScore(passages, scores);
+                if ([best count] == 0) {
+                    // the phrase runs across two passages: those with its words
+                    [scores removeAllObjects];
+                    for (SKAskChunk *passage in passages)
+                        [scores addObject:[NSNumber numberWithUnsignedInteger:SKAskSharedTermCount([passage text], terms)]];
+                    best = SKAskPassagesByScore(passages, scores);
+                }
+                if ([best count] == 0 && [passages count] > 0)
+                    best = @[[passages firstObject]];
+                NSNumber *key = [NSNumber numberWithUnsignedInteger:matchPage];
+                [pageOrder addObject:key];
+                [candidates setObject:best forKey:key];
+            }];
+        } else {
+            [summary addObject:[NSString stringWithFormat:@"No exact matches for \"%@\" on any page.", shownQuery]];
+            NSSet<NSString *> *terms = [SKAskDocumentIndex significantTermsForString:query];
+            if ([queryWords count] >= 2 && [terms count] > 0) {
+                NSMutableArray *shownWords = [NSMutableArray array];
+                for (NSString *word in queryWords) {
+                    if ([[SKAskDocumentIndex significantTermsForString:word] count] > 0 && [shownWords containsObject:word] == NO)
+                        [shownWords addObject:word];
+                }
+                NSString *wordList = [shownWords componentsJoinedByString:@", "];
+                NSMutableIndexSet *allPages = [NSMutableIndexSet indexSet];
+                for (page = 0; page < pageCount; page++) {
+                    if ([_pagesWithoutText containsIndex:page] == NO && [terms isSubsetOfSet:[self tokenSetOfPage:page]])
+                        [allPages addIndex:page];
+                }
+                if ([allPages count] > 0) {
+                    mode = @"all words";
+                    listedPages = allPages;
+                    [summary addObject:[NSString stringWithFormat:@"Pages containing all of the words %@ (anywhere on the page): %@ (%@).", wordList, SKAskCount([allPages count], @"page", @"pages"), SKAskCappedPageList(allPages, SKAskMaximumSearchSummaryEntries)]];
+                    [allPages enumerateIndexesUsingBlock:^(NSUInteger matchPage, BOOL *stop) {
+                        NSArray<SKAskChunk *> *passages = [self passagesOfPage:matchPage];
+                        NSMutableArray *scores = [NSMutableArray arrayWithCapacity:[passages count]];
+                        for (SKAskChunk *passage in passages)
+                            [scores addObject:[NSNumber numberWithUnsignedInteger:SKAskSharedTermCount([passage text], terms)]];
+                        NSArray *best = SKAskPassagesByScore(passages, scores);
+                        if ([best count] == 0 && [passages count] > 0)
+                            best = @[[passages firstObject]];
+                        NSNumber *key = [NSNumber numberWithUnsignedInteger:matchPage];
+                        [pageOrder addObject:key];
+                        [candidates setObject:best forKey:key];
+                    }];
+                } else {
+                    [summary addObject:[NSString stringWithFormat:@"No page contains all of the words %@.", wordList]];
+                }
+            }
         }
     }
-    [hits sortUsingComparator:^NSComparisonResult(SKAskRetrievedChunk *a, SKAskRetrievedChunk *b) {
-        if ([a rank] < [b rank]) return NSOrderedAscending;
-        if ([a rank] > [b rank]) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
-    NSMutableArray<SKAskChunk *> *chosen = [NSMutableArray array];
-    NSUInteger used = 0;
-    for (SKAskRetrievedChunk *item in hits) {
-        NSUInteger cost = [SKAskDocumentIndex estimatedTokenCountForString:[[item chunk] text]];
-        if (used + cost > budget)
-            continue;
-        [chosen addObject:[item chunk]];
-        used += cost;
-        if ([chosen count] >= 12)
-            break;
+
+    // 2. Without such pages: the best passages of a ranked search, as before.
+    if ([pageOrder count] == 0) {
+        NSArray<SKAskRetrievedChunk *> *retrieved = [_index retrieveChunksForQuery:query tokenBudget:MAX(budget * 4, (NSUInteger)16000)];
+        NSMutableArray<SKAskRetrievedChunk *> *hits = [NSMutableArray array];
+        for (SKAskRetrievedChunk *item in retrieved) {
+            if ([item keywordMatch])
+                [hits addObject:item];
+        }
+        if ([hits count] == 0) {
+            for (SKAskRetrievedChunk *item in retrieved) {
+                if ([item score] > 0.0)
+                    [hits addObject:item];
+            }
+        }
+        [hits sortUsingComparator:^NSComparisonResult(SKAskRetrievedChunk *a, SKAskRetrievedChunk *b) {
+            if ([a rank] < [b rank]) return NSOrderedAscending;
+            if ([a rank] > [b rank]) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+        NSSet *terms = [SKAskDocumentIndex significantTermsForString:query];
+        NSMutableDictionary<NSNumber *, NSMutableArray<SKAskChunk *> *> *ranked = [NSMutableDictionary dictionary];
+        for (SKAskRetrievedChunk *item in hits) {
+            SKAskChunk *chunk = [item chunk];
+            NSNumber *key = [NSNumber numberWithUnsignedInteger:[chunk pageIndex]];
+            NSMutableArray *list = [ranked objectForKey:key];
+            if (list == nil) {
+                list = [NSMutableArray array];
+                [ranked setObject:list forKey:key];
+                [pageOrder addObject:key];
+            }
+            // the page's passages that this hit covers, those sharing most query words first
+            NSMutableArray *covered = [NSMutableArray array], *scores = [NSMutableArray array];
+            for (SKAskChunk *passage in [self passagesOfPage:[chunk pageIndex]]) {
+                if (NSIntersectionRange([passage pageRange], [chunk pageRange]).length > 0 && [list containsObject:passage] == NO) {
+                    [covered addObject:passage];
+                    // +1: a semantic hit sharing no word still counts
+                    [scores addObject:[NSNumber numberWithUnsignedInteger:SKAskSharedTermCount([passage text], terms) + 1]];
+                }
+            }
+            [list addObjectsFromArray:SKAskPassagesByScore(covered, scores)];
+        }
+        [candidates addEntriesFromDictionary:ranked];
+        if ([summary count] > 0)
+            [summary addObject:@"The passages above are the closest matches from a ranked search, not a complete list."];
     }
-    if ([chosen count] == 0) {
-        [outcome setToolResult:SKAskTextResult(toolUseID, [self sentenceWithLastRound:[NSString stringWithFormat:@"No passages match \"%@\". Try other words, or read pages from the document map.", SKAskShortened(query, 80)]])];
-        [outcome setLogSummary:@"search_document: no match"];
+
+    // 3. Passages: one from each page, in order, before a second from any page.
+    NSMutableDictionary<NSNumber *, NSMutableArray<SKAskChunk *> *> *chosenByPage = [NSMutableDictionary dictionary];
+    NSUInteger used = 0, chosenCount = 0, round = 0, rounds = 0;
+    for (NSNumber *key in pageOrder)
+        rounds = MAX(rounds, [[candidates objectForKey:key] count]);
+    for (round = 0; round < rounds && chosenCount < SKAskMaximumSearchPassages; round++) {
+        for (NSNumber *key in pageOrder) {
+            NSArray<SKAskChunk *> *list = [candidates objectForKey:key];
+            if (round >= [list count])
+                continue;
+            SKAskChunk *passage = [list objectAtIndex:round];
+            NSUInteger cost = [SKAskDocumentIndex estimatedTokenCountForString:[passage text]];
+            if (used + cost > budget)
+                continue;
+            NSMutableArray *pagePassages = [chosenByPage objectForKey:key];
+            if (pagePassages == nil) {
+                pagePassages = [NSMutableArray array];
+                [chosenByPage setObject:pagePassages forKey:key];
+            }
+            [pagePassages addObject:passage];
+            used += cost;
+            if (++chosenCount >= SKAskMaximumSearchPassages)
+                break;
+        }
+    }
+    NSMutableIndexSet *pages = [NSMutableIndexSet indexSet];
+    for (NSNumber *key in chosenByPage)
+        [pages addIndex:[key unsignedIntegerValue]];
+
+    if (listedPages) {
+        NSMutableIndexSet *shown = [NSMutableIndexSet indexSet];
+        [listedPages enumerateIndexesUsingBlock:^(NSUInteger listed, BOOL *stop) {
+            if ([pages containsIndex:listed])
+                [shown addIndex:listed];
+        }];
+        NSString *coverage;
+        if ([shown count] == [listedPages count])
+            coverage = [listedPages count] == 1 ? @"The result above has a passage from that page." : @"The results above have passages from all of these pages.";
+        else
+            coverage = [NSString stringWithFormat:@"The results above have passages from %lu of these pages; read_pages shows the others.", (unsigned long)[shown count]];
+        [summary addObject:[NSString stringWithFormat:@"This list is complete: it was computed over the full text of every page. %@", coverage]];
+    }
+    if ([summary count] > 0 && [_pagesWithoutText count] > 0)
+        [summary addObject:[_pagesWithoutText count] == 1 ? [NSString stringWithFormat:@"Page %@ has no text layer and could not be searched; view_page shows it.", SKAskCappedPageList(_pagesWithoutText, 20)] : [NSString stringWithFormat:@"Pages %@ have no text layer and could not be searched; view_page shows them.", SKAskCappedPageList(_pagesWithoutText, 20)]];
+
+    if ([pages count] == 0) {
+        NSMutableArray *message = [NSMutableArray array];
+        if (listedPages) {
+            [message addObject:[summary firstObject]];
+            [message addObject:@"No passages could be included because the reading limit for this question is nearly used up."];
+        } else {
+            if ([summary count] > 0)
+                [message addObject:[summary firstObject]];
+            [message addObject:[NSString stringWithFormat:@"No passages match \"%@\". Try other words, or read pages from the document map.", SKAskShortened(query, 80)]];
+        }
+        [outcome setToolResult:SKAskTextResult(toolUseID, [self sentenceWithLastRound:[message componentsJoinedByString:@" "]])];
+        [outcome setLogSummary:[NSString stringWithFormat:@"search_document (%lu characters): %@, %lu pages listed, no passages", (unsigned long)[query length], mode, (unsigned long)[listedPages count]]];
         return outcome;
     }
-    [chosen sortUsingComparator:^NSComparisonResult(SKAskChunk *a, SKAskChunk *b) {
-        if ([a chunkIndex] < [b chunkIndex]) return NSOrderedAscending;
-        if ([a chunkIndex] > [b chunkIndex]) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
-    // one search_result per page, its matching passages merged and cut into blocks
+
+    // one search_result per page in page order, its passages in page order
     NSMutableArray *content = [NSMutableArray array], *sources = [NSMutableArray array];
-    NSMutableIndexSet *pages = [NSMutableIndexSet indexSet];
-    NSArray<SKAskChunk *> *merged = [SKAskRequestBuilder documentChunksForChunks:chosen];
-    NSUInteger i = 0;
-    while (i < [merged count]) {
-        NSUInteger page = [[merged objectAtIndex:i] pageIndex];
-        NSMutableArray<SKAskChunk *> *passages = [NSMutableArray array];
-        while (i < [merged count] && [[merged objectAtIndex:i] pageIndex] == page)
-            [passages addObjectsFromArray:[[self class] passagesOfChunk:[merged objectAtIndex:i++]]];
-        if ([passages count] == 0)
-            continue;
-        [content addObject:[self searchResultForPage:page passages:passages]];
+    [pages enumerateIndexesUsingBlock:^(NSUInteger resultPage, BOOL *stop) {
+        NSArray *passages = [[chosenByPage objectForKey:[NSNumber numberWithUnsignedInteger:resultPage]] sortedArrayUsingComparator:^NSComparisonResult(SKAskChunk *a, SKAskChunk *b) {
+            if ([a pageRange].location < [b pageRange].location) return NSOrderedAscending;
+            if ([a pageRange].location > [b pageRange].location) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+        [content addObject:[self searchResultForPage:resultPage passages:passages excerpts:YES]];
         [sources addObject:passages];
-        [pages addIndex:page];
+    }];
+    if ([summary count] > 0) {
+        [content addObject:@{@"type": @"search_result",
+                             @"source": SKAskSearchSummarySource,
+                             @"title": @"Search summary",
+                             @"content": @[@{@"type": @"text", @"text": [summary componentsJoinedByString:@" "]}],
+                             @"citations": @{@"enabled": @YES}}];
+        [sources addObject:[NSNull null]];
     }
     if (_lastToolRound) {
         [content addObject:[self noteSearchResult:@[[self lastRoundSentence]]]];
@@ -518,7 +957,7 @@ static NSUInteger SKAskPassageTokens(NSArray<SKAskChunk *> *passages) {
     [outcome setSearchResultSources:sources];
     [outcome setPageIndexesRead:pages];
     [outcome setFetchedTokens:used];
-    [outcome setLogSummary:[NSString stringWithFormat:@"search_document (%lu characters): %lu passages on pages %@, ~%lu tokens", (unsigned long)[query length], (unsigned long)[chosen count], [self pageListString:pages], (unsigned long)used]];
+    [outcome setLogSummary:[NSString stringWithFormat:@"search_document (%lu characters): %@, %lu pages listed; %lu passages on pages %@, ~%lu tokens", (unsigned long)[query length], mode, (unsigned long)[listedPages count], (unsigned long)chosenCount, [self pageListString:pages], (unsigned long)used]];
     return outcome;
 }
 
@@ -598,6 +1037,233 @@ static NSUInteger SKAskPageForReference(NSString *reference, SKAskDocumentMap *m
         [result addObjectsFromArray:chunks];
     }];
     return result;
+}
+
+#pragma mark Sections named in the question
+
+static BOOL SKAskIsDigits(NSString *word) {
+    return [word length] > 0 && [word rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound;
+}
+
+static BOOL SKAskIsRomanNumeral(NSString *word) {
+    return [word length] > 0 && [word length] <= 7 && [word rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"ivxlcdm"] invertedSet]].location == NSNotFound;
+}
+
+// The words of an outline title without its leading number: "2. Coastline
+// Survey", "2.3 Coastline Survey", "Chapter 2: Coastline Survey", "Part II
+// Coastline Survey", "IV. Coastline Survey" all give "coastline survey".
+static NSArray<NSString *> *SKAskTitleCoreWords(NSString *title) {
+    NSArray<NSString *> *words = SKAskPlainWords(title);
+    NSUInteger i = 0, count = [words count];
+    static NSSet *divisions = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        divisions = [[NSSet alloc] initWithObjects:@"chapter", @"section", @"part", @"appendix", @"unit", @"lesson", @"lecture", @"module", @"book", @"volume", @"article", nil];
+    });
+    if (i + 1 < count && [divisions containsObject:[words objectAtIndex:i]]) {
+        NSString *next = [words objectAtIndex:i + 1];
+        if (SKAskIsDigits(next) || SKAskIsRomanNumeral(next) || [next length] == 1)
+            i += 2;
+    }
+    while (i < count && SKAskIsDigits([words objectAtIndex:i]))
+        i++;
+    // a roman numeral only when the title writes it as a number: "IV. ", "II) "
+    if (i == 0 && count > 1 && SKAskIsRomanNumeral([words objectAtIndex:0])) {
+        NSString *trimmed = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSUInteger length = [[words objectAtIndex:0] length];
+        if ([trimmed length] > length && [@".):" rangeOfString:[trimmed substringWithRange:NSMakeRange(length, 1)]].location != NSNotFound)
+            i = 1;
+    }
+    return [words subarrayWithRange:NSMakeRange(i, count - i)];
+}
+
+// The phrases the question puts in quotation marks, as plain word strings.
+static NSSet<NSString *> *SKAskQuotedPhrases(NSString *question) {
+    static NSRegularExpression *expression = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // "…", “…”, ‘…’, and '…' only when the quote marks are not apostrophes
+        expression = [[NSRegularExpression alloc] initWithPattern:@"\"([^\"]{1,200})\"|“([^”]{1,200})”|‘([^’]{1,200})’|(?:^|(?<=[\\s(\\[]))'([^']{1,200})'(?=$|[\\s).,;:?!\\]])" options:0 error:NULL];
+    });
+    NSMutableSet *phrases = [NSMutableSet set];
+    for (NSTextCheckingResult *match in [expression matchesInString:question options:0 range:NSMakeRange(0, [question length])]) {
+        NSUInteger group;
+        for (group = 1; group < [match numberOfRanges]; group++) {
+            NSRange range = [match rangeAtIndex:group];
+            if (range.location != NSNotFound)
+                [phrases addObject:SKAskPlainWordString([question substringWithRange:range])];
+        }
+    }
+    return phrases;
+}
+
++ (NSArray<SKAskOutlineEntry *> *)sectionsNamedInQuestion:(NSString *)question map:(SKAskDocumentMap *)map {
+    NSArray<SKAskOutlineEntry *> *entries = [map outlineEntries];
+    if ([question length] == 0 || [entries count] == 0)
+        return @[];
+    NSArray<NSString *> *questionWords = SKAskPlainWords(question);
+    NSSet<NSString *> *quoted = SKAskQuotedPhrases(question);
+    static NSSet *sectionNouns = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sectionNouns = [[NSSet alloc] initWithObjects:@"section", @"sections", @"chapter", @"chapters", @"part", @"appendix", nil];
+    });
+
+    // titles shared by several entries are ambiguous
+    NSMutableDictionary<NSString *, NSNumber *> *titleCounts = [NSMutableDictionary dictionary];
+    NSMutableArray *cores = [NSMutableArray arrayWithCapacity:[entries count]];
+    for (SKAskOutlineEntry *entry in entries) {
+        NSArray *core = SKAskTitleCoreWords([entry title]);
+        [cores addObject:core];
+        if ([core count] > 0) {
+            NSString *key = [core componentsJoinedByString:@" "];
+            [titleCounts setObject:[NSNumber numberWithUnsignedInteger:[[titleCounts objectForKey:key] unsignedIntegerValue] + 1] forKey:key];
+        }
+    }
+
+    // every match: [entry index, first word, word count]
+    NSMutableArray<NSArray<NSNumber *> *> *matches = [NSMutableArray array];
+    NSUInteger e, n = [questionWords count];
+    for (e = 0; e < [entries count]; e++) {
+        NSArray<NSString *> *core = [cores objectAtIndex:e];
+        NSUInteger length = [core count], start;
+        if (length == 0 || length > n)
+            continue;
+        NSString *key = [core componentsJoinedByString:@" "];
+        if ([[titleCounts objectForKey:key] unsignedIntegerValue] > 1)
+            continue;
+        NSUInteger significant = [[SKAskDocumentIndex significantTermsForString:key] count];
+        if (significant == 0)
+            continue;
+        BOOL isQuoted = [quoted containsObject:[NSString stringWithFormat:@" %@ ", key]];
+        for (start = 0; start + length <= n; start++) {
+            if ([[questionWords subarrayWithRange:NSMakeRange(start, length)] isEqualToArray:core] == NO)
+                continue;
+            BOOL accepted = significant >= 2 || isQuoted;
+            if (accepted == NO) {
+                // one significant word: only next to "section", "chapter"...
+                BOOL before = start > 0 && [sectionNouns containsObject:[questionWords objectAtIndex:start - 1]];
+                BOOL after = start + length < n && [sectionNouns containsObject:[questionWords objectAtIndex:start + length]];
+                accepted = before || after;
+            }
+            if (accepted) {
+                [matches addObject:@[[NSNumber numberWithUnsignedInteger:e], [NSNumber numberWithUnsignedInteger:start], [NSNumber numberWithUnsignedInteger:length]]];
+                break;
+            }
+        }
+    }
+
+    // of overlapping matches the longest wins ("Coastline Survey Methods" over "Coastline Survey")
+    NSMutableArray *kept = [NSMutableArray array];
+    for (NSArray<NSNumber *> *match in matches) {
+        NSUInteger start = [[match objectAtIndex:1] unsignedIntegerValue], end = start + [[match objectAtIndex:2] unsignedIntegerValue];
+        BOOL inside = NO;
+        for (NSArray<NSNumber *> *other in matches) {
+            if (other == match)
+                continue;
+            NSUInteger otherStart = [[other objectAtIndex:1] unsignedIntegerValue], otherEnd = otherStart + [[other objectAtIndex:2] unsignedIntegerValue];
+            if (otherStart <= start && end <= otherEnd && otherEnd - otherStart > end - start) {
+                inside = YES;
+                break;
+            }
+        }
+        if (inside == NO)
+            [kept addObject:match];
+    }
+    [kept sortUsingComparator:^NSComparisonResult(NSArray<NSNumber *> *a, NSArray<NSNumber *> *b) {
+        return [[a objectAtIndex:1] compare:[b objectAtIndex:1]];
+    }];
+
+    // an entry inside another named entry is covered by it
+    NSMutableArray<SKAskOutlineEntry *> *result = [NSMutableArray array];
+    for (NSArray<NSNumber *> *match in kept) {
+        SKAskOutlineEntry *entry = [entries objectAtIndex:[[match objectAtIndex:0] unsignedIntegerValue]];
+        BOOL covered = NO;
+        for (NSArray<NSNumber *> *other in kept) {
+            SKAskOutlineEntry *otherEntry = [entries objectAtIndex:[[other objectAtIndex:0] unsignedIntegerValue]];
+            if (otherEntry != entry && [[entry identifier] hasPrefix:[[otherEntry identifier] stringByAppendingString:@"."]]) {
+                covered = YES;
+                break;
+            }
+        }
+        if (covered == NO && [result containsObject:entry] == NO)
+            [result addObject:entry];
+        if ([result count] >= SKAskMaximumPrefetchSections)
+            break;
+    }
+    return result;
+}
+
++ (SKAskPrefetch *)prefetchForQuestion:(NSString *)question map:(SKAskDocumentMap *)map index:(SKAskDocumentIndex *)index {
+    SKAskPrefetch *prefetch = [[SKAskPrefetch alloc] init];
+    NSMutableArray<SKAskChunk *> *chunks = [NSMutableArray array];
+    NSMutableIndexSet *included = [NSMutableIndexSet indexSet];
+    NSUInteger used = 0;
+
+    // pages named outright, as before (whole pages, within the cap)
+    NSIndexSet *named = [self pageIndexesNamedInQuestion:question map:map];
+    for (SKAskChunk *chunk in [self prefetchChunksForPageIndexes:named index:index]) {
+        [chunks addObject:chunk];
+        [included addIndex:[chunk pageIndex]];
+        used += [SKAskDocumentIndex estimatedTokenCountForString:[chunk text]];
+    }
+    [prefetch setNamedPageIndexes:included];
+
+    // then sections named by title, each whole or not at all
+    NSMutableArray *sections = [NSMutableArray array], *skipped = [NSMutableArray array];
+    NSUInteger pageCount = [map pageCount];
+    for (SKAskOutlineEntry *entry in [self sectionsNamedInQuestion:question map:map]) {
+        if (pageCount == 0 || [entry firstPageIndex] >= pageCount)
+            continue;
+        NSUInteger last = MIN([entry lastPageIndex], pageCount - 1), page, cost = 0;
+        NSMutableArray *sectionChunks = [NSMutableArray array];
+        for (page = [entry firstPageIndex]; page <= last; page++) {
+            if ([included containsIndex:page])
+                continue;
+            NSArray *pageChunks = [index chunksOnPageIndex:page];
+            for (SKAskChunk *merged in [SKAskRequestBuilder documentChunksForChunks:pageChunks])
+                cost += [SKAskDocumentIndex estimatedTokenCountForString:[merged text]];
+            [sectionChunks addObjectsFromArray:pageChunks];
+        }
+        if (used + cost > SKAskMaximumPrefetchTokens) {
+            [skipped addObject:entry];
+            continue;
+        }
+        used += cost;
+        [chunks addObjectsFromArray:sectionChunks];
+        [included addIndexesInRange:NSMakeRange([entry firstPageIndex], last - [entry firstPageIndex] + 1)];
+        [sections addObject:entry];
+    }
+    [chunks sortUsingComparator:^NSComparisonResult(SKAskChunk *a, SKAskChunk *b) {
+        return SKAskCompareChunksByIndex(a, b);
+    }];
+    [prefetch setChunks:chunks];
+    [prefetch setSections:sections];
+    [prefetch setSkippedSections:skipped];
+    return prefetch;
+}
+
++ (NSIndexSet *)wholePageIndexesForDocumentChunks:(NSArray<SKAskChunk *> *)documentChunks index:(SKAskDocumentIndex *)index {
+    NSMutableIndexSet *whole = [NSMutableIndexSet indexSet];
+    NSMutableDictionary<NSNumber *, NSValue *> *extents = [NSMutableDictionary dictionary];
+    for (SKAskChunk *chunk in documentChunks) {
+        NSNumber *key = [NSNumber numberWithUnsignedInteger:[chunk pageIndex]];
+        NSValue *extent = [extents objectForKey:key];
+        if (extent == nil) {
+            // the span of all the page's text in the index
+            NSUInteger low = NSNotFound, high = 0;
+            for (SKAskChunk *pageChunk in [index chunksOnPageIndex:[chunk pageIndex]]) {
+                low = MIN(low, [pageChunk pageRange].location);
+                high = MAX(high, NSMaxRange([pageChunk pageRange]));
+            }
+            extent = [NSValue valueWithRange:low == NSNotFound ? NSMakeRange(NSNotFound, 0) : NSMakeRange(low, high - low)];
+            [extents setObject:extent forKey:key];
+        }
+        NSRange span = [extent rangeValue], range = [chunk pageRange];
+        if (span.location != NSNotFound && range.location <= span.location && NSMaxRange(range) >= NSMaxRange(span))
+            [whole addIndex:[chunk pageIndex]];
+    }
+    return whole;
 }
 
 @end

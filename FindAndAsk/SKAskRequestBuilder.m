@@ -19,7 +19,9 @@
 //    then locate inside the chunk. Custom content documents would only cite
 //    whole blocks; one big document would make chunk boundaries ambiguous.
 //    Documents come before the question, as in every example on that page.
-//    The title ("Page 12") is passed to the model but is not citable.
+//    The title ("Page 12 (excerpt)", or "Page 12 (full page)" when the
+//    document is the page's whole text) is passed to the model but is not
+//    citable, and nothing in the app reads it back.
 //  - `thinking: {"type": "adaptive", "display": "omitted"}`:
 //    build-with-claude/thinking. Adaptive thinking is the default on all
 //    three models and "adaptive" is accepted by all three (Opus 5.5 rejects
@@ -78,6 +80,7 @@
 #import "SKAskChunk.h"
 #import "SKAskAnswer.h"
 #import "SKAskPageSectionSplitter.h"
+#import "SKAskDocumentMap.h"
 
 NSString * const SKAskMessagesEndpointURLString = @"https://api.anthropic.com/v1/messages";
 NSString * const SKAskAnthropicVersion = @"2026-10-21";
@@ -124,12 +127,15 @@ static NSInteger const SKAskDetailedMaxTokens = 16000;
     @"paragraphs or bullets and stay under about 350 words.\n"
     @"\n"
     @"Sources:\n"
-    @"- With each question you receive passages from the document, each as a separate document "
-    @"titled with the page it comes from (\"Page 12\"). They are the parts most relevant to the "
-    @"question, in reading order, not the whole document.\n"
+    @"- With each question you receive passages from the document, each a separate document titled "
+    @"with its page, in reading order. \"Page 12 (excerpt)\" is part of page 12, chosen by a search on "
+    @"the question's words: the page usually has more text than the excerpt shows, and most pages are "
+    @"not sent at all. \"Page 12 (full page)\" is all of page 12.\n"
     @"- Answer only from these passages. General knowledge may only explain or connect what they "
     @"say. If they do not contain the answer, say so in one sentence and, if it helps, name what "
-    @"they do cover. Never invent quotations or page numbers.\n"
+    @"they do cover. Never conclude from excerpts that something is absent from a page, a section or "
+    @"the document; say only that the excerpts you were given do not show it. Never invent quotations "
+    @"or page numbers.\n"
     @"- Do not write page references or citation marks yourself; the app links your sources.\n"
     @"- When the message says which page the reader is on, \"this page\", \"this section\", "
     @"\"here\" and \"this\" refer to that page.\n"
@@ -153,18 +159,23 @@ static NSInteger const SKAskDetailedMaxTokens = 16000;
 
 + (NSString *)readingPromptParagraph {
     return
-    @"Reading more of the document: the passages come from a search on the question's words and are often not "
-    @"enough for questions about a whole section or chapter, the table of contents, comparisons, or pages the "
-    @"reader names. The message starts with a document map (the pages, the outline with section ids, where the "
-    @"reader is). When the passages are not enough, use the tools: read_pages and read_section for text, "
-    @"search_document to find where something is discussed, view_page to look at a figure, a chart or a scanned "
-    @"page. Page numbers in the tools are positions in the file, as in the map, not printed page numbers.\n"
+    @"Reading more of the document: the excerpts are often not enough for questions about a whole section or "
+    @"chapter, the table of contents, comparisons, or pages the reader names. The message starts with a document "
+    @"map (the pages, the outline with section ids, where the reader is). When the passages are not enough, use "
+    @"the tools: read_section and read_pages for text, search_document to find every page where a word or phrase "
+    @"occurs, view_page to look at a figure, a chart or a scanned page. Page numbers in the tools are positions in "
+    @"the file, as in the map, not printed page numbers.\n"
+    @"\n"
+    @"When the question is about a whole section, chapter or page range, or asks for every item of something, a "
+    @"count or a complete list, read that section or those pages first, even when excerpts from them are already "
+    @"here. Documents titled \"(full page)\" and sections the message says are included in full are complete: "
+    @"answer from them without reading them again.\n"
     @"\n"
     @"Do all your reading first and write the answer afterwards, in your last reply. Anything you write before a "
     @"tool call is shown only as a short status note and then removed, so keep it to a few words or write "
     @"nothing. Read only what the question needs: you have a few reading rounds and a limited amount of text per "
     @"question, and when a tool result says the limit is reached, answer with what you have. Cite text from the "
-    @"tools as you cite the passages. If the reader names pages, their text may already be among the passages.";
+    @"tools as you cite the passages.";
 }
 
 + (NSUInteger)maximumHistoryWorkPages {
@@ -343,7 +354,27 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
 }
 
 + (NSString *)titleForChunk:(SKAskChunk *)chunk {
-    return [NSString stringWithFormat:@"Page %@", [chunk pageLabel]];
+    return [self titleForChunk:chunk wholePage:NO];
+}
+
++ (NSString *)titleForChunk:(SKAskChunk *)chunk wholePage:(BOOL)wholePage {
+    return [NSString stringWithFormat:wholePage ? @"Page %@ (full page)" : @"Page %@ (excerpt)", [chunk pageLabel]];
+}
+
++ (NSString *)includedSectionsTextForSections:(NSArray<SKAskOutlineEntry *> *)sections wholePageIndexes:(NSIndexSet *)wholePageIndexes {
+    NSMutableArray *parts = [NSMutableArray array];
+    for (SKAskOutlineEntry *section in sections) {
+        NSUInteger first = [section firstPageIndex], last = [section lastPageIndex], page;
+        NSString *pages = first == last ? [NSString stringWithFormat:@"page %lu", (unsigned long)(first + 1)] : [NSString stringWithFormat:@"pages %lu-%lu", (unsigned long)(first + 1), (unsigned long)(last + 1)];
+        NSMutableArray *withoutText = [NSMutableArray array];
+        for (page = first; page <= last; page++) {
+            if ([wholePageIndexes containsIndex:page] == NO)
+                [withoutText addObject:[NSString stringWithFormat:@"%lu", (unsigned long)(page + 1)]];
+        }
+        NSString *missing = [withoutText count] > 0 ? [NSString stringWithFormat:@"; no text on page%@ %@, see view_page", [withoutText count] == 1 ? @"" : @"s", [withoutText componentsJoinedByString:@", "]] : @"";
+        [parts addObject:[NSString stringWithFormat:@"section %@ \"%@\" (%@%@)", [section identifier], [section title], pages, missing]];
+    }
+    return [NSString stringWithFormat:@"Included in full with this question, one document per page titled \"Page N (full page)\": %@. These are the complete sections, not excerpts.", [parts componentsJoinedByString:@"; "]];
 }
 
 // One chunk covering `first` followed by `second` when both are exact
@@ -397,12 +428,12 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
     return [model isEqualToString:@"claude-sonnet-5-5"] || [model isEqualToString:@"claude-haiku-5-5"] || [model isEqualToString:@"claude-opus-5-5"];
 }
 
-+ (NSDictionary *)documentBlockForChunk:(SKAskChunk *)chunk {
++ (NSDictionary *)documentBlockForChunk:(SKAskChunk *)chunk wholePage:(BOOL)wholePage {
     return @{@"type": @"document",
              @"source": @{@"type": @"text",
                           @"media_type": @"text/plain",
                           @"data": [chunk text]},
-             @"title": [self titleForChunk:chunk],
+             @"title": [self titleForChunk:chunk wholePage:wholePage],
              @"citations": @{@"enabled": @YES}};
 }
 
@@ -457,6 +488,10 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
 }
 
 + (NSDictionary *)requestBodyForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel pageImages:(NSArray<SKAskPageImage *> *)pageImages workPagesMode:(SKAskWorkPagesMode)workPagesMode typesetterAvailable:(BOOL)typesetterAvailable documentMapText:(NSString *)documentMapText tools:(NSArray<NSDictionary *> *)tools {
+    return [self requestBodyForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:readerPageLabel pageImages:pageImages workPagesMode:workPagesMode typesetterAvailable:typesetterAvailable documentMapText:documentMapText tools:tools wholePageIndexes:nil includedSections:nil];
+}
+
++ (NSDictionary *)requestBodyForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel pageImages:(NSArray<SKAskPageImage *> *)pageImages workPagesMode:(SKAskWorkPagesMode)workPagesMode typesetterAvailable:(BOOL)typesetterAvailable documentMapText:(NSString *)documentMapText tools:(NSArray<NSDictionary *> *)tools wholePageIndexes:(NSIndexSet *)wholePageIndexes includedSections:(NSArray<SKAskOutlineEntry *> *)includedSections {
     BOOL reading = [tools count] > 0;
     BOOL workPagesEnabled = typesetterAvailable && (workPagesMode == SKAskWorkPagesModeAutomatic || workPagesMode == SKAskWorkPagesModeWhenAsked);
     NSArray<SKAskPageImage *> *images = [self orderedPageImages:pageImages];
@@ -486,9 +521,13 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
     NSMutableArray *content = [NSMutableArray array];
     if (reading && [documentMapText length] > 0)
         [content addObject:@{@"type": @"text", @"text": documentMapText}];
+    // sections sent whole: said once, before the documents (text blocks do
+    // not count in document_index)
+    if (reading && [includedSections count] > 0)
+        [content addObject:@{@"type": @"text", @"text": [self includedSectionsTextForSections:includedSections wholePageIndexes:wholePageIndexes ?: [NSIndexSet indexSet]]}];
     NSArray *documentChunks = [self documentChunksForChunks:chunks];
     for (SKAskChunk *chunk in documentChunks)
-        [content addObject:[self documentBlockForChunk:chunk]];
+        [content addObject:[self documentBlockForChunk:chunk wholePage:[wholePageIndexes containsIndex:[chunk pageIndex]]]];
     for (SKAskPageImage *image in images) {
         [content addObject:@{@"type": @"text", @"text": [NSString stringWithFormat:@"Image of page %@:", [image pageLabel]]}];
         [content addObject:@{@"type": @"image",

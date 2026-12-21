@@ -25,7 +25,7 @@
 #  Step names (the app checks them; an unknown one gives a NOT RUN verdict
 #  that names it): plain, read-pages, read-section, view-page, follow-up,
 #  passages-only, F1, F2, F3, F4, F5 (the 7-page document), long-section,
-#  long-search, long-compare (a 40-page document).
+#  long-section-loose, long-search, long-compare (a 40-page document).
 #  Per step it also prints the session's own TOOLS lines (passages
 #  retrieved, every tool call with its arguments in short, each round).
 #
@@ -53,7 +53,7 @@ BIN="$APP/Contents/MacOS/Skim"
 for LIST_VALUE in "$STEPS" "$SECOND_STEPS"; do
     if [ -n "$LIST_VALUE" ] && ! printf '%s' "$LIST_VALUE" | grep -Eq '^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$'; then
         echo "LIVECHECK: the step list '$LIST_VALUE' is not a comma list of step names; nothing was run"
-        echo "LIVECHECK VERDICT: NOT RUN (bad step list '$LIST_VALUE'; names: plain, read-pages, read-section, view-page, follow-up, passages-only, F1, F2, F3, F4, F5, long-section, long-search, long-compare)"
+        echo "LIVECHECK VERDICT: NOT RUN (bad step list '$LIST_VALUE'; names: plain, read-pages, read-section, view-page, follow-up, passages-only, F1, F2, F3, F4, F5, long-section, long-section-loose, long-search, long-compare)"
         exit 0
     fi
 done
@@ -140,7 +140,7 @@ total = [0, 0, 0, 0]
 total_requests = 0
 usage = re.compile(r"usage input (\S+), output (\S+), cache read (\S+), cache creation (\S+)")
 # the session's own record of each tool call and of the passages sent
-tool = re.compile(r"SKAskSession: (tool round \d+: .*|retrieved \d+ passages.*|round \d+ done: .*)$")
+tool = re.compile(r"SKAskSession: (tool round \d+: .*|retrieved \d+ passages.*|round \d+ done: .*|pages named in the question: .*)$")
 calls = []
 step = re.compile(r"SKASK-LIVECHECK (STEP \d+/\d+ \S+)")
 def num(s):

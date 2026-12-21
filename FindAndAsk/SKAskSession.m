@@ -147,6 +147,9 @@ static NSString *SKAskErrorSummary(NSError *error) {
     SKAskDocumentMap *_pendingMap;          // round 1 inputs, between retrieval and sending
     SKAskDocumentIndex *_pendingIndex;
     NSUInteger _pendingReaderPage;
+    NSArray<SKAskOutlineEntry *> *_pendingSections; // sections sent whole with round 1
+    NSIndexSet *_pendingWholePages;         // pages whose whole text round 1 sends
+    NSArray<NSNumber *> *_prefetchedPageIndexes; // the same, for the answer
 
     NSMutableArray<SKAskWorkPage *> *_workPages;      // the whole conversation's
     NSUInteger _workPageCount;                         // numbers pages, 1-based
@@ -342,6 +345,9 @@ static NSString *SKAskErrorSummary(NSError *error) {
     _pendingMap = nil;
     _pendingIndex = nil;
     _pendingReaderPage = NSNotFound;
+    _pendingSections = nil;
+    _pendingWholePages = nil;
+    _prefetchedPageIndexes = nil;
     // _toolRoundCount stays: it describes the answer just finished until the next -ask:
     [_client cancel];
     _client = nil;
@@ -480,14 +486,15 @@ static NSString *SKAskErrorSummary(NSError *error) {
         NSMutableArray<SKAskChunk *> *chunks = [NSMutableArray arrayWithCapacity:[retrieved count]];
         for (SKAskRetrievedChunk *item in retrieved)
             [chunks addObject:[item chunk]];
-        // pages the question names outright go in up front, on top of the passages
-        NSIndexSet *namedPages = map ? [SKAskToolDispatcher pageIndexesNamedInQuestion:question map:map] : nil;
+        // pages the question names outright, and sections it names by title,
+        // go in up front, whole, on top of the passages
+        SKAskPrefetch *prefetch = map ? [SKAskToolDispatcher prefetchForQuestion:question map:map index:index] : nil;
         NSUInteger prefetched = 0;
-        if ([namedPages count] > 0) {
+        if ([[prefetch chunks] count] > 0) {
             NSMutableIndexSet *have = [NSMutableIndexSet indexSet];
             for (SKAskChunk *chunk in chunks)
                 [have addIndex:[chunk chunkIndex]];
-            for (SKAskChunk *chunk in [SKAskToolDispatcher prefetchChunksForPageIndexes:namedPages index:index]) {
+            for (SKAskChunk *chunk in [prefetch chunks]) {
                 if ([have containsIndex:[chunk chunkIndex]] == NO) {
                     [have addIndex:[chunk chunkIndex]];
                     [chunks addObject:chunk];
@@ -500,8 +507,12 @@ static NSString *SKAskErrorSummary(NSError *error) {
                 return NSOrderedSame;
             }];
         }
-        if ([namedPages count] > 0)
-            SKAskSessionLog(@"pages named in the question: %lu, %lu chunks added up front", (unsigned long)[namedPages count], (unsigned long)prefetched);
+        if ([[prefetch chunks] count] > 0 || [[prefetch skippedSections] count] > 0)
+            SKAskSessionLog(@"pages named in the question: %lu; sections named: %@; left to read_section (too long): %@; %lu chunks added up front",
+                            (unsigned long)[[prefetch namedPageIndexes] count],
+                            [[prefetch sections] count] > 0 ? [[[prefetch sections] valueForKey:@"identifier"] componentsJoinedByString:@","] : @"-",
+                            [[prefetch skippedSections] count] > 0 ? [[[prefetch skippedSections] valueForKey:@"identifier"] componentsJoinedByString:@","] : @"-",
+                            (unsigned long)prefetched);
         // Nothing matched ("what is this about?", a question of stopwords):
         // send the opening of the document (title, abstract, contents)
         // rather than no passages at all.
@@ -521,7 +532,7 @@ static NSString *SKAskErrorSummary(NSError *error) {
             topHitPage = NSNotFound;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf sendQuestion:question chunks:chunks rankedPages:rankedPages keywordPages:keywordPages topHitPage:topHitPage index:index readerPage:page readerPageLabel:pageLabel focus:focus map:map generation:generation];
+            [weakSelf sendQuestion:question chunks:chunks rankedPages:rankedPages keywordPages:keywordPages topHitPage:topHitPage index:index readerPage:page readerPageLabel:pageLabel focus:focus map:map prefetch:prefetch generation:generation];
         });
     });
 }
@@ -541,20 +552,27 @@ static NSString *SKAskErrorSummary(NSError *error) {
     return map;
 }
 
-- (void)sendQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks rankedPages:(NSArray<NSNumber *> *)rankedPages keywordPages:(NSArray<NSNumber *> *)keywordPages topHitPage:(NSUInteger)topHitPage index:(SKAskDocumentIndex *)index readerPage:(NSUInteger)readerPage readerPageLabel:(NSString *)pageLabel focus:(SKAskRetrievalFocus)focus map:(SKAskDocumentMap *)map generation:(NSUInteger)generation {
+- (void)sendQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks rankedPages:(NSArray<NSNumber *> *)rankedPages keywordPages:(NSArray<NSNumber *> *)keywordPages topHitPage:(NSUInteger)topHitPage index:(SKAskDocumentIndex *)index readerPage:(NSUInteger)readerPage readerPageLabel:(NSString *)pageLabel focus:(SKAskRetrievalFocus)focus map:(SKAskDocumentMap *)map prefetch:(SKAskPrefetch *)prefetch generation:(NSUInteger)generation {
     if (generation != _generation)
         return;
 
     // Retrieval returns document order; keep it, the order of the documents
     // is the order of document_index in citations.
     NSArray<SKAskChunk *> *documentChunks = [SKAskRequestBuilder documentChunksForChunks:chunks];
-    SKAskSessionLog(@"retrieved %lu passages (focus %ld, reader page %@, style %ld)",
+    // pages whose whole text goes out (titled "full page"): pre-fetched or
+    // sent whole by retrieval
+    NSIndexSet *wholePages = [SKAskToolDispatcher wholePageIndexesForDocumentChunks:documentChunks index:index];
+    SKAskPrefetch *described = prefetch ?: [[SKAskPrefetch alloc] init];
+    SKAskSessionLog(@"retrieved %lu passages (focus %ld, reader page %@, style %ld); sent whole: %@",
                     (unsigned long)[documentChunks count], (long)focus, pageLabel ?: @"-",
-                    (long)[SKAskRequestBuilder answerStyleForQuestion:question]);
+                    (long)[SKAskRequestBuilder answerStyleForQuestion:question],
+                    [described logDescriptionForWholePageIndexes:wholePages]);
 
     _pendingMap = map;
     _pendingIndex = index;
     _pendingReaderPage = readerPage;
+    _pendingSections = [prefetch sections];
+    _pendingWholePages = wholePages;
 
     // Page images: decided now, rendered on the main thread one page per
     // run loop turn (still in the Retrieving state), then sent. Images come
@@ -631,7 +649,8 @@ static NSString *SKAskErrorSummary(NSError *error) {
     } else {
         _reading = NO;
     }
-    NSDictionary *roundBody = [SKAskRequestBuilder requestBodyForQuestion:question chunks:documentChunks previousAnswers:_answers model:model readerPageLabel:pageLabel pageImages:images workPagesMode:workPagesMode typesetterAvailable:typesetterAvailable documentMapText:mapText tools:tools];
+    NSIndexSet *wholePages = _pendingWholePages ?: [NSIndexSet indexSet];
+    NSDictionary *roundBody = [SKAskRequestBuilder requestBodyForQuestion:question chunks:documentChunks previousAnswers:_answers model:model readerPageLabel:pageLabel pageImages:images workPagesMode:workPagesMode typesetterAvailable:typesetterAvailable documentMapText:mapText tools:tools wholePageIndexes:wholePages includedSections:_reading ? _pendingSections : nil];
     NSData *body = [NSJSONSerialization dataWithJSONObject:roundBody options:0 error:&error];
     if (body == nil) {
         [self failWithError:[SKAskErrors errorWithCode:SKAskErrorAPI
@@ -660,6 +679,13 @@ static NSString *SKAskErrorSummary(NSError *error) {
     SKAskSessionLog(@"reading %@%@", _reading ? @"more when needed" : @"passages only", _reading ? [NSString stringWithFormat:@" (%lu tools, map %lu characters, outline %@)", (unsigned long)[tools count], (unsigned long)[mapText length], [_pendingMap hasOutline] ? @"yes" : @"no"] : @"");
     _pendingMap = nil;
     _pendingIndex = nil;
+    _pendingSections = nil;
+    _pendingWholePages = nil;
+    NSMutableArray *prefetchedIndexes = [NSMutableArray arrayWithCapacity:[wholePages count]];
+    [wholePages enumerateIndexesUsingBlock:^(NSUInteger wholePage, BOOL *stop) {
+        [prefetchedIndexes addObject:[NSNumber numberWithUnsignedInteger:wholePage]];
+    }];
+    _prefetchedPageIndexes = [prefetchedIndexes copy];
     _roundBody = roundBody;
     _requestBody = body;
     _documentChunks = documentChunks;
@@ -923,7 +949,8 @@ static NSArray<SKAskCitation *> *SKAskShiftedCitations(NSArray<SKAskCitation *> 
     }
     return [[SKAskAnswer alloc] initWithQuestion:[roundAnswer question] text:text citations:citations complete:[roundAnswer isComplete]
                                 imagePageIndexes:_imagePageIndexes imagePageLabels:_imagePageLabels workPages:[_answerWorkPages copy]
-                                         rawText:raw readPageIndexes:readIndexes readPageLabels:readLabels];
+                                         rawText:raw readPageIndexes:readIndexes readPageLabels:readLabels
+                           prefetchedPageIndexes:_prefetchedPageIndexes];
 }
 
 // A round ended with tool calls: keep or take back its text, run the calls,

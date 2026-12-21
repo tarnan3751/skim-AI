@@ -58,7 +58,7 @@
 
 @implementation SKAskAnswer
 
-@synthesize question = _question, text = _text, citations = _citations, complete = _complete, imagePageIndexes = _imagePageIndexes, imagePageLabels = _imagePageLabels, workPages = _workPages, rawText = _rawText, readPageIndexes = _readPageIndexes, readPageLabels = _readPageLabels;
+@synthesize question = _question, text = _text, citations = _citations, complete = _complete, imagePageIndexes = _imagePageIndexes, imagePageLabels = _imagePageLabels, workPages = _workPages, rawText = _rawText, readPageIndexes = _readPageIndexes, readPageLabels = _readPageLabels, prefetchedPageIndexes = _prefetchedPageIndexes;
 
 - (instancetype)initWithQuestion:(NSString *)question
                             text:(NSString *)text
@@ -122,6 +122,20 @@ static void SKAskAlignedPages(NSArray *pageIndexes, NSArray *pageLabels, NSArray
                          rawText:(NSString *)rawText
                  readPageIndexes:(NSArray<NSNumber *> *)readPageIndexes
                   readPageLabels:(NSArray<NSString *> *)readPageLabels {
+    return [self initWithQuestion:question text:text citations:citations complete:complete imagePageIndexes:imagePageIndexes imagePageLabels:imagePageLabels workPages:workPages rawText:rawText readPageIndexes:readPageIndexes readPageLabels:readPageLabels prefetchedPageIndexes:nil];
+}
+
+- (instancetype)initWithQuestion:(NSString *)question
+                            text:(NSString *)text
+                       citations:(NSArray<SKAskCitation *> *)citations
+                        complete:(BOOL)complete
+                imagePageIndexes:(NSArray<NSNumber *> *)imagePageIndexes
+                 imagePageLabels:(NSArray<NSString *> *)imagePageLabels
+                       workPages:(NSArray<SKAskWorkPage *> *)workPages
+                         rawText:(NSString *)rawText
+                 readPageIndexes:(NSArray<NSNumber *> *)readPageIndexes
+                  readPageLabels:(NSArray<NSString *> *)readPageLabels
+           prefetchedPageIndexes:(NSArray<NSNumber *> *)prefetchedPageIndexes {
     self = [super init];
     if (self) {
         _question = [(question ?: @"") copy];
@@ -154,6 +168,16 @@ static void SKAskAlignedPages(NSArray *pageIndexes, NSArray *pageLabels, NSArray
         SKAskAlignedPages(readPageIndexes, readPageLabels, &readIndexes, &readLabels);
         _readPageIndexes = readIndexes;
         _readPageLabels = readLabels;
+        NSMutableIndexSet *prefetched = [NSMutableIndexSet indexSet];
+        for (id pageIndex in prefetchedPageIndexes ?: @[]) {
+            if ([pageIndex isKindOfClass:[NSNumber class]])
+                [prefetched addIndex:[pageIndex unsignedIntegerValue]];
+        }
+        NSMutableArray *prefetchedIndexes = [NSMutableArray arrayWithCapacity:[prefetched count]];
+        [prefetched enumerateIndexesUsingBlock:^(NSUInteger page, BOOL *stop) {
+            [prefetchedIndexes addObject:[NSNumber numberWithUnsignedInteger:page]];
+        }];
+        _prefetchedPageIndexes = [prefetchedIndexes copy];
     }
     return self;
 }

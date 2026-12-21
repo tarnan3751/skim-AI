@@ -461,6 +461,7 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
 @property (nonatomic) BOOL forbidFailedLibraries;
 // the long document's steps (section reading, search)
 @property (nonatomic) BOOL longDocument;
+@property (nonatomic) BOOL freshConversation;   // a New Conversation before it
 @property (nonatomic, copy) NSString *longKind;                       // section, search, compare
 @property (nonatomic, copy) NSArray<NSArray<NSNumber *> *> *longSectionPages;   // [first, last], 1-based
 @property (nonatomic, copy) NSArray<NSArray<NSString *> *> *longCodes;
@@ -986,6 +987,7 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     if (builtInDocument) {
         step = [[SKLCStep alloc] init];
         [step setName:@"F1"];
+    [step setFreshConversation:YES];
         [step setPurpose:@"a page with a flowchart and a chart"];
         [step setQuestion:@"Make me a page with a flowchart of how the hill bakers keep a sourdough starter going, and a bar chart comparing the Corvath lighthouse's height with the Vellan glacier's thickness."];
         [step setMakesPages:YES];
@@ -995,6 +997,7 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
 
     step = [[SKLCStep alloc] init];
     [step setName:@"F2"];
+    [step setFreshConversation:YES];
     [step setPurpose:@"a mathematical page with TikZ figures"];
     [step setQuestion:@"Make me a page with TikZ figures: a right triangle with labelled sides, a pgfplots plot of y = x squared, and a commutative square."];
     [step setMakesPages:YES];
@@ -1003,6 +1006,7 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
 
     step = [[SKLCStep alloc] init];
     [step setName:@"F3"];
+    [step setFreshConversation:YES];
     [step setPurpose:@"a study sheet: callouts, footnote, pseudocode, Python, chemistry"];
     [step setQuestion:@"Make me a study sheet on binary search with a definition and a theorem callout, a footnote, pseudocode, a Python version, and the chemical equation for burning methane."];
     [step setMakesPages:YES];
@@ -1012,6 +1016,7 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
 
     step = [[SKLCStep alloc] init];
     [step setName:@"F4"];
+    [step setFreshConversation:YES];
     [step setPurpose:@"free choice of figures"];
     [step setQuestion:@"Make a one-page study sheet for this document with whatever figures help."];
     [step setMakesPages:YES];
@@ -1020,6 +1025,7 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     // what Claude draws for a timeline (a table, a flowchart, a Mermaid timeline)
     step = [[SKLCStep alloc] init];
     [step setName:@"F5"];
+    [step setFreshConversation:YES];
     [step setPurpose:@"a timeline of the dated events"];
     [step setQuestion:@"Make me a page with a timeline of the dated events in this document."];
     [step setMakesPages:YES];
@@ -1328,6 +1334,7 @@ static NSString *SKLCLongPageProse(NSUInteger page, NSString *topic) {
 
     step = [[SKLCStep alloc] init];
     [step setName:@"long-section"];
+    [step setFreshConversation:YES];
     [step setPurpose:@"a whole five-page section of a 40-page document, read_section"];
     [step setQuestion:@"List, in order, the five checkpoint codes given in the section “Coastline Survey”."];
     [step setLongDocument:YES];
@@ -1336,8 +1343,22 @@ static NSString *SKLCLongPageProse(NSUInteger page, NSString *topic) {
     [step setLongCodes:@[coast]];
     [steps addObject:step];
 
+    // no exact title: nothing can be pre-fetched, Claude must pick the
+    // section from the document map itself
+    step = [[SKLCStep alloc] init];
+    [step setName:@"long-section-loose"];
+    [step setFreshConversation:YES];
+    [step setPurpose:@"a five-page section named loosely, read_section chosen from the map"];
+    [step setQuestion:@"List, in order, the checkpoint codes in the chapter about surveying the coast."];
+    [step setLongDocument:YES];
+    [step setLongKind:@"section-loose"];
+    [step setLongSectionPages:@[@[@4, @8]]];
+    [step setLongCodes:@[coast]];
+    [steps addObject:step];
+
     step = [[SKLCStep alloc] init];
     [step setName:@"long-search"];
+    [step setFreshConversation:YES];
     [step setPurpose:@"a rare word on nine scattered pages, search_document"];
     [step setQuestion:[NSString stringWithFormat:@"On which pages does the word “%@” appear? List every page.", SKLCRareWord]];
     [step setLongDocument:YES];
@@ -1346,6 +1367,7 @@ static NSString *SKLCLongPageProse(NSUInteger page, NSString *topic) {
 
     step = [[SKLCStep alloc] init];
     [step setName:@"long-compare"];
+    [step setFreshConversation:YES];
     [step setPurpose:@"two five-page sections in one question, several fetches"];
     [step setQuestion:@"Compare the sections “Coastline Survey” and “Inland Trails”: list each section's checkpoint codes in order."];
     [step setLongDocument:YES];
@@ -1374,25 +1396,61 @@ static BOOL SKLCCodesInOrder(NSString *text, NSArray<NSString *> *codes, NSUInte
     return ordered && count == [codes count];
 }
 
-// Page numbers listed in an answer: whole numbers 1-40 not part of a
-// decimal ("3.1") or a code.
+// The pages an answer lists: the numbers that follow "page", "pages",
+// "p." or "pp." (with ":" allowed), separated by commas, "and", "&", "or"
+// or line breaks, with ranges "a-b" expanded; a number before "pages" (a
+// count, "all 40 pages") or after a word such as "section" is not a page.
+// Without any such list, every whole number 1-40 that is not part of a
+// decimal or a code (the old reading).
 static NSIndexSet *SKLCListedPages(NSString *text) {
-    static NSRegularExpression *number = nil;
+    static NSRegularExpression *list = nil, *item = nil, *number = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        list = [NSRegularExpression regularExpressionWithPattern:@"\\b(?:pages?|pp?\\.)[\\s:*_]*((?:[0-9]{1,2}(?:\\s*[-–]\\s*[0-9]{1,2})?(?:(?:\\s*(?:,|;|&|\\band\\b|\\bor\\b|\\n))+\\s*(?:(?:pages?|pp?\\.)\\s*)?(?=[0-9]))?)+)" options:NSRegularExpressionCaseInsensitive error:NULL];
+        item = [NSRegularExpression regularExpressionWithPattern:@"([0-9]{1,2})(?:\\s*[-–]\\s*([0-9]{1,2}))?" options:0 error:NULL];
         number = [NSRegularExpression regularExpressionWithPattern:@"(?<![0-9.\\-A-Za-z])([0-9]{1,2})(?![0-9]|\\.[0-9])" options:0 error:NULL];
     });
     NSMutableIndexSet *pages = [NSMutableIndexSet indexSet];
-    for (NSTextCheckingResult *m in [number matchesInString:text ?: @"" options:0 range:NSMakeRange(0, [text length])]) {
-        NSInteger value = [[text substringWithRange:[m rangeAtIndex:1]] integerValue];
+    NSString *source = text ?: @"";
+    for (NSTextCheckingResult *m in [list matchesInString:source options:0 range:NSMakeRange(0, [source length])]) {
+        NSString *run = [source substringWithRange:[m rangeAtIndex:1]];
+        for (NSTextCheckingResult *n in [item matchesInString:run options:0 range:NSMakeRange(0, [run length])]) {
+            NSInteger first = [[run substringWithRange:[n rangeAtIndex:1]] integerValue];
+            NSInteger last = [n rangeAtIndex:2].location != NSNotFound ? [[run substringWithRange:[n rangeAtIndex:2]] integerValue] : first;
+            for (NSInteger value = first; value <= last && value - first < 40; value++) {
+                if (value >= 1 && value <= (NSInteger)SKLCLongPageCount)
+                    [pages addIndex:(NSUInteger)value];
+            }
+        }
+    }
+    if ([pages count] > 0)
+        return pages;
+    for (NSTextCheckingResult *m in [number matchesInString:source options:0 range:NSMakeRange(0, [source length])]) {
+        NSInteger value = [[source substringWithRange:[m rangeAtIndex:1]] integerValue];
         if (value >= 1 && value <= (NSInteger)SKLCLongPageCount)
             [pages addIndex:(NSUInteger)value];
     }
     return pages;
 }
 
-- (void)evaluateLongStep:(SKLCStep *)step text:(NSString *)text rounds:(NSUInteger)rounds read:(NSArray *)read failures:(NSMutableArray *)failures warnings:(NSMutableArray *)warnings {
+// The pages the app sent with the question itself (a section named by its
+// title is pre-fetched since round 9), if the answer reports them: looked up
+// by name so that this file builds without the new property.
+static NSArray *SKLCPrefetchedPages(id answer) {
+    for (NSString *key in @[@"prefetchedPageIndexes", @"sentPageIndexes"]) {
+        if ([answer respondsToSelector:NSSelectorFromString(key)]) {
+            id value = [answer valueForKey:key];
+            if ([value isKindOfClass:[NSArray class]])
+                return value;
+        }
+    }
+    return nil;
+}
+
+- (void)evaluateLongStep:(SKLCStep *)step answer:(SKAskAnswer *)answer text:(NSString *)text rounds:(NSUInteger)rounds read:(NSArray *)read failures:(NSMutableArray *)failures warnings:(NSMutableArray *)warnings {
     NSIndexSet *readSet = SKLCIndexSet(read);   // zero-based
+    NSArray *prefetched = SKLCPrefetchedPages(answer);
+    NSIndexSet *prefetchedSet = SKLCIndexSet(prefetched ?: @[]);
     NSArray *activities = [[self rawActivities] copy] ?: @[];
     BOOL searched = NO, sectionRead = NO, pagesRead = NO;
     for (NSString *activity in activities) {
@@ -1417,8 +1475,11 @@ static NSIndexSet *SKLCListedPages(NSString *text) {
             [failures addObject:[NSString stringWithFormat:@"pages: %lu missing, %lu wrong", (unsigned long)[missing count], (unsigned long)[extra count]]];
         else if (searched == NO)
             [warnings addObject:@"right, but no search_document call was seen"];
+        if (rounds > 2)
+            [warnings addObject:[NSString stringWithFormat:@"%lu tool rounds for one search (more than two)", (unsigned long)rounds]];
+        [factNotes addObject:[NSString stringWithFormat:@"%lu tool round%@", (unsigned long)rounds, rounds == 1 ? @"" : @"s"]];
     } else {
-        NSUInteger sectionsCovered = 0;
+        NSUInteger sectionsCovered = 0, sectionsSent = 0;
         for (NSUInteger i = 0; i < [[step longCodes] count]; i++) {
             NSUInteger found = 0;
             BOOL inOrder = SKLCCodesInOrder(text, [[step longCodes] objectAtIndex:i], &found);
@@ -1429,21 +1490,31 @@ static NSIndexSet *SKLCListedPages(NSString *text) {
             NSIndexSet *pages = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange([[range objectAtIndex:0] unsignedIntegerValue] - 1, [[range objectAtIndex:1] unsignedIntegerValue] - [[range objectAtIndex:0] unsignedIntegerValue] + 1)];
             if ([readSet containsIndexes:pages])
                 sectionsCovered++;
+            else if ([prefetchedSet containsIndexes:pages])
+                sectionsSent++;
         }
         if (factsRight == NO)
             [failures addObject:@"a code is missing or out of order"];
         NSString *how = sectionRead ? @"read_section" : (pagesRead ? @"read_pages" : @"a tool (not seen which)");
         if ([[step longKind] isEqualToString:@"section"]) {
+            // read through a tool, or sent whole with the question (pre-fetched by title)
+            if (factsRight && sectionsCovered == 0 && sectionsSent == 0)
+                [warnings addObject:rounds == 0 ? @"right, but no tool call and the section was not sent with the question: answered from passages" : @"right, but the section's pages were not all read"];
+            [factNotes addObject:sectionsCovered > 0 ? [NSString stringWithFormat:@"the section read whole with %@", how] : (sectionsSent > 0 ? @"the section sent whole with the question" : (prefetched ? @"the section was not read whole" : @"the section was not read whole through a tool (whether it was sent with the question is not reported by this build)"))];
+        } else if ([[step longKind] isEqualToString:@"section-loose"]) {
             if (factsRight && sectionsCovered == 0)
-                [warnings addObject:rounds == 0 ? @"right, but no tool call: answered from what it was sent" : @"right, but the section's pages were not all read"];
-            [factNotes addObject:sectionsCovered > 0 ? [NSString stringWithFormat:@"the section read with %@", how] : @"the section was not read whole"];
+                [warnings addObject:@"right, but the section was not read whole through a tool"];
+            [factNotes addObject:sectionsCovered > 0 ? [NSString stringWithFormat:@"the section read whole with %@", how] : (sectionsSent > 0 ? @"the section was sent with the question (not expected for a loose title)" : @"the section was not read whole")];
         } else {
-            // two sections whole: either two rounds, two activities, or one
-            // read_section per round (a call covers one section)
+            // both sections whole: sent with the question (named by title),
+            // or read through tools, needing two calls (two rounds, two
+            // activities, or one read_section per section in one round)
             BOOL several = rounds >= 2 || [activities count] >= 2 || (sectionsCovered == 2 && sectionRead);
-            if (factsRight && (sectionsCovered < 2 || several == NO))
-                [warnings addObject:[NSString stringWithFormat:@"right, but %@", sectionsCovered < 2 ? @"not both sections were read whole" : @"only one tool call was seen"]];
-            [factNotes addObject:[NSString stringWithFormat:@"%lu of 2 sections read whole, %@", (unsigned long)sectionsCovered, rounds >= 2 ? @"over two or more rounds" : @"in one round"]];
+            if (factsRight && sectionsCovered + sectionsSent < 2)
+                [warnings addObject:@"right, but not both sections were sent or read whole"];
+            else if (factsRight && sectionsCovered == 2 && several == NO)
+                [warnings addObject:@"right, but only one tool call was seen"];
+            [factNotes addObject:[NSString stringWithFormat:@"%lu of 2 sections sent whole with the question, %lu read whole through tools (%@)", (unsigned long)sectionsSent, (unsigned long)sectionsCovered, rounds == 0 ? @"no tool round" : (rounds >= 2 ? @"over two or more rounds" : @"in one round")]];
         }
     }
     SKLCLog(@"LONG %@ %@; %@; document %lu pages, about %lu tokens, passages up to %d tokens per question (%.0f%% of it); pages read %@", [step name], [factNotes componentsJoinedByString:@"; "], calls, (unsigned long)SKLCLongPageCount, (unsigned long)[self longDocumentTokens], SKLC_PASSAGE_BUDGET, [self longDocumentTokens] > 0 ? 100.0 * SKLC_PASSAGE_BUDGET / (double)[self longDocumentTokens] : 0.0, SKLCPageList(read));
@@ -1557,6 +1628,11 @@ static NSIndexSet *SKLCListedPages(NSString *text) {
         return;
     }
 
+    // a step that must not see another step's answers starts its own conversation
+    if ([step freshConversation] && [[[self session] answers] count] > 0) {
+        [[self session] resetConversation];
+        SKLCLog(@"%@ (a new conversation)", [self stepLabel:step]);
+    }
     [self setMaxToolRounds:0];
     [self setRetries:0];
     [[self retryReasons] removeAllObjects];
@@ -1729,7 +1805,7 @@ static NSIndexSet *SKLCListedPages(NSString *text) {
     }
 
     if ([step longDocument])
-        [self evaluateLongStep:step text:text rounds:rounds read:read failures:failures warnings:warnings];
+        [self evaluateLongStep:step answer:answer text:text rounds:rounds read:read failures:failures warnings:warnings];
     void (^conclude)(void) = ^{
         NSString *result = [failures count] > 0 ? @"FAIL" : ([warnings count] > 0 ? @"WARN" : @"PASS");
         [step setResult:result];

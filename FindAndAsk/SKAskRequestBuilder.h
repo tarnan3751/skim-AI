@@ -11,7 +11,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class SKAskChunk, SKAskAnswer;
+@class SKAskChunk, SKAskAnswer, SKAskOutlineEntry;
 
 /// A rendered page sent with a question as an image. Immutable.
 @interface SKAskPageImage : NSObject
@@ -58,7 +58,7 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
 ///         {"role": "user", "content": [
 ///           {"type": "document",
 ///            "source": {"type": "text", "media_type": "text/plain", "data": "<chunk text>"},
-///            "title": "Page 12",
+///            "title": "Page 12 (excerpt)",                     // "(full page)" when whole
 ///            "citations": {"enabled": true}},
 ///           ...one per chunk, in document order...,
 ///           {"type": "text", "text": "<reader position, if known>\n\n<question>"}
@@ -88,8 +88,13 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
 + (nullable NSString *)effortForModel:(NSString *)model style:(SKAskAnswerStyle)style;
 + (NSInteger)maxTokensForStyle:(SKAskAnswerStyle)style;
 
-/// Title of the document block for a chunk ("Page 12", "Page iv").
+/// Title of the document block for a chunk: "Page 12 (excerpt)",
+/// "Page iv (excerpt)" (the chunk's label), or with `wholePage` "Page 12
+/// (full page)". +titleForChunk: is the excerpt form.
 + (NSString *)titleForChunk:(SKAskChunk *)chunk;
++ (NSString *)titleForChunk:(SKAskChunk *)chunk wholePage:(BOOL)wholePage;
+/// The text block that says which sections are included in full.
++ (NSString *)includedSectionsTextForSections:(NSArray<SKAskOutlineEntry *> *)sections wholePageIndexes:(NSIndexSet *)wholePageIndexes;
 
 /// The chunks that become document blocks: `chunks` without those whose text
 /// is empty or only whitespace, in the given order, with consecutive chunks of
@@ -192,6 +197,26 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
                                      typesetterAvailable:(BOOL)typesetterAvailable
                                          documentMapText:(nullable NSString *)documentMapText
                                                    tools:(nullable NSArray<NSDictionary *> *)tools;
+
+/// The full form (round 9). `wholePageIndexes`: zero-based pages whose
+/// document block is the page's whole text (+[SKAskToolDispatcher
+/// wholePageIndexesForDocumentChunks:index:]); their blocks are titled
+/// "Page N (full page)", all others "Page N (excerpt)" (also in Passages
+/// Only). `includedSections`: sections sent whole; with tools, a text block
+/// (+includedSectionsTextForSections:wholePageIndexes:) goes after the map
+/// and before the documents. nil for both: the method above.
++ (NSDictionary<NSString *, id> *)requestBodyForQuestion:(NSString *)question
+                                                  chunks:(NSArray<SKAskChunk *> *)chunks
+                                         previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers
+                                                   model:(NSString *)model
+                                         readerPageLabel:(nullable NSString *)readerPageLabel
+                                              pageImages:(nullable NSArray<SKAskPageImage *> *)pageImages
+                                           workPagesMode:(SKAskWorkPagesMode)workPagesMode
+                                     typesetterAvailable:(BOOL)typesetterAvailable
+                                         documentMapText:(nullable NSString *)documentMapText
+                                                   tools:(nullable NSArray<NSDictionary *> *)tools
+                                        wholePageIndexes:(nullable NSIndexSet *)wholePageIndexes
+                                        includedSections:(nullable NSArray<SKAskOutlineEntry *> *)includedSections;
 
 /// The paragraph about the map and the tools.
 + (NSString *)readingPromptParagraph;

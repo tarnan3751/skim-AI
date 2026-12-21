@@ -23,9 +23,27 @@ Same as round 5, plus:
   `any`/`tool` is a 400 with adaptive thinking on Sonnet 5.5 and Opus 5.5:
   agents-and-tools/tool-use/implement-tool-use, "Forcing tool use").
 - The last user message starts with one text block holding the document map
-  (`<document_map>…</document_map>`), then the document blocks (retrieved
-  passages plus pre-fetched pages, document order), then page images (round
-  3), then the question text block, as before.
+  (`<document_map>…</document_map>`), then (round 9, only when the question
+  names an outline section that is sent whole) one text block
+  `Included in full with this question, one document per page titled "Page N (full page)": section s2 "2. Coastline Survey" (pages 4-8); section s5 "Inland Trails" (pages 17-21). These are the complete sections, not excerpts.`
+  (a section with text-less pages adds `; no text on page 6, see view_page`
+  inside its parentheses), then the document blocks (retrieved passages plus
+  pre-fetched pages and sections, document order), then page images (round
+  3), then the question text block, as before. Text blocks do not count in
+  `document_index`, so document i is still documentChunks[i].
+- Document titles (round 9, both reading modes): `Page 12 (excerpt)` for a
+  passage, `Page 12 (full page)` when the block is the page's whole text (a
+  pre-fetched page or section page, or a page retrieval happened to send
+  whole). The label is the printed one, as before. Nothing in the app reads
+  titles back; citations map by `document_index`.
+- Pre-fetch (round 9): pages named outright ("pages 4-8") as before, then
+  outline sections named by their exact title (case, punctuation and a
+  leading "2." / "Chapter 2" ignored; one-word titles only when quoted or
+  next to "section"/"chapter"; titles shared by several entries never),
+  each section whole or not at all, all together within 15,000 tokens
+  (`SKAskMaximumPrefetchTokens`, named pages first). A longer section is left
+  to `read_section`. Pre-fetched text does not count against the 60,000-token
+  reading budget (as before for named pages).
 - The system prompt gains one paragraph about the map and the tools. It is
   fixed for the whole question.
 
@@ -162,6 +180,47 @@ unit"). A `Note` search_result, last, carries limits, left-out pages and
 pages without text; the title says "Page N" for position N, with the printed
 label in parentheses when it differs ("Page 5 (v)").
 
+`search_document` (round 9): the passages, then a summary, then the Note
+when there is one:
+```json
+{"type": "tool_result", "tool_use_id": "toolu_01D",
+ "content": [
+   {"type": "search_result", "source": "skim://page/2", "title": "Page 2 (excerpt)",
+    "content": [{"type": "text", "text": "...A patch of quillwort marks the edge..."}], "citations": {"enabled": true}},
+   ... one per matching page, page order, one passage each before a second from any page ...,
+   {"type": "search_result", "source": "skim://search-summary", "title": "Search summary",
+    "content": [{"type": "text", "text": "Exact matches for \"quillwort\": 9 pages (2, 9, 14, 19, 23, 27, 31, 35, 39), 9 occurrences. This list is complete: it was computed over the full text of every page. The results above have passages from all of these pages."}],
+    "citations": {"enabled": true}},
+   {"type": "search_result", "source": "skim://note", "title": "Note", ...}      (last round only)
+ ]}
+```
+The summary is computed over every page's text (words as written: case,
+diacritics and punctuation ignored, line-end hyphens joined; no stemming).
+Its sentences, joined by single spaces:
+- `Exact matches for "<query>": <n> page(s) (<list>), <m> occurrence(s).`
+  The list shows runs of three or more pages as ranges ("1-40") and at most
+  60 entries, then ` and <k> more page(s)`.
+- No exact match: `No exact matches for "<query>" on any page.` and, for a
+  query of several words, `Pages containing all of the words <w1>, <w2> (anywhere on the page): <n> page(s) (<list>).`
+  or `No page contains all of the words <w1>, <w2>.`
+- After a page list: `This list is complete: it was computed over the full text of every page.`
+  then `The results above have passages from all of these pages.` (one page:
+  `The result above has a passage from that page.`) or
+  `The results above have passages from <k> of these pages; read_pages shows the others.`
+- Without a page list (ranked passages): `The passages above are the closest matches from a ranked search, not a complete list.`
+- Pages without a text layer: `Page 8 has no text layer and could not be searched; view_page shows it.`
+  / `Pages 6, 30 have no text layer and could not be searched; view_page shows them.`
+Page results of `search_document` are titled `Page 2 (excerpt)` (with the
+printed label as `Page 5 (printed v) (excerpt)`); `read_pages` and
+`read_section` keep `Page 2`, since they return whole pages (a page cut by
+the size limit is named in the Note).
+The summary sits after the page results so it shifts none of their
+`search_result_index` values within the result; its citations are dropped
+like the Note's. A query of no words (punctuation only) gets no summary. No
+passages: a plain string result, the summary's first sentence(s) and
+`No passages match "<query>". Try other words, or read pages from the document map.`
+(or, when the reading limit leaves no room, `No passages could be included because the reading limit for this question is nearly used up.`).
+
 A call the app cannot carry out (bad page number, unknown section id, empty
 query): `is_error` with a plain string (handle-tool-calls, "Handling errors
 with is_error"):
@@ -194,7 +253,7 @@ question; past that, `view_page` returns a plain string saying so.
   search-results page, "Citation fields"), `start_block_index`,
   `end_block_index` (exclusive), `source`, `title`, `cited_text`. Indices
   stay valid across rounds because earlier tool results are never changed.
-  A citation of the `Note` result is dropped.
+  A citation of the `Note` or `Search summary` result is dropped.
 
 ## 5. One complete example (two rounds)
 

@@ -40,11 +40,11 @@ SKASK_TEST(request_body_shape_for_default_model) {
 
     NSDictionary *doc = [content objectAtIndex:1];
     SKAskAssertEqualObjects([doc objectForKey:@"type"], @"document");
-    SKAskAssertEqualObjects([doc objectForKey:@"title"], @"Page 12");
+    SKAskAssertEqualObjects([doc objectForKey:@"title"], @"Page 12 (excerpt)"); // passages are excerpts unless sent as whole pages
     SKAskAssertEqualObjects([doc objectForKey:@"citations"], (@{@"enabled": @YES}));
     SKAskAssertEqualObjects([doc objectForKey:@"source"], (@{@"type": @"text", @"media_type": @"text/plain", @"data": @"Beta text on page twelve."}));
-    SKAskAssertEqualObjects([[content objectAtIndex:0] objectForKey:@"title"], @"Page 1");
-    SKAskAssertEqualObjects([[content objectAtIndex:2] objectForKey:@"title"], @"Page iv");
+    SKAskAssertEqualObjects([[content objectAtIndex:0] objectForKey:@"title"], @"Page 1 (excerpt)");
+    SKAskAssertEqualObjects([[content objectAtIndex:2] objectForKey:@"title"], @"Page iv (excerpt)");
 
     NSDictionary *question = [content lastObject];
     SKAskAssertEqualObjects(question, (@{@"type": @"text", @"text": @"What is beta?"}));

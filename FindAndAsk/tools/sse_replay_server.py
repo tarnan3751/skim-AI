@@ -1053,6 +1053,33 @@ def check_result_content(prefix, result, problems, expects, n_images):
     return chars, images, kinds
 
 
+DOCUMENT_TITLE_RE = re.compile(r"^Page .+ \((excerpt|full page)\)$")
+
+
+def search_summary_problems(where, content):
+    """search_document's result (round 9): page results titled "... (excerpt)",
+    then exactly one "Search summary" (skim://search-summary), then at most a
+    Note. A plain-string result (the budget used up) is not checked here."""
+    problems = []
+    sources = [str(b.get("source") or "") if isinstance(b, dict) else "" for b in content]
+    summaries = [i for i, src in enumerate(sources) if src == "skim://search-summary"]
+    if len(summaries) != 1:
+        problems.append("%s: search_document result has %d \"Search summary\" blocks, expected 1" % (where, len(summaries)))
+        return problems
+    k = summaries[0]
+    if content[k].get("title") != "Search summary":
+        problems.append("%s: the search summary is titled %r" % (where, content[k].get("title")))
+    for i, block in enumerate(content):
+        src = sources[i]
+        if i < k and not src.startswith("skim://page/"):
+            problems.append("%s: block %d before the summary is not a page result (%s)" % (where, i, src or "?"))
+        if i < k and not str(block.get("title") or "").endswith("(excerpt)"):
+            problems.append("%s: page result %d is titled %r, expected \"... (excerpt)\"" % (where, i, block.get("title")))
+        if i > k and str(block.get("title") or "") != "Note":
+            problems.append("%s: block %d after the summary is not the Note (%r)" % (where, i, block.get("title")))
+    return problems
+
+
 def validate_tool_loop(body, key, n, scenario):
     """All round-6 checks of one request. Returns (problems, expects, info, state)."""
     problems, expects, info = [], [], []
@@ -1129,6 +1156,25 @@ def validate_tool_loop(body, key, n, scenario):
         if not has_map:
             expects.append("no document map (outline titles %s not found in the request)" % " / ".join(MAP_PROBES))
 
+    # the contract (round 9): passages are titled "Page N (excerpt)" or "Page N
+    # (full page)"; a text block "Included in full with this question ..."
+    # comes only with tools, before the documents
+    if messages and isinstance(messages[q].get("content"), list):
+        seen_document = False
+        for b, block in enumerate(messages[q]["content"]):
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "document":
+                seen_document = True
+                title = block.get("title")
+                if not (isinstance(title, str) and DOCUMENT_TITLE_RE.match(title)):
+                    expects.append("messages[%d].content[%d]: document title %r is not \"Page N (excerpt)\" or \"Page N (full page)\"" % (q, b, title))
+            elif block.get("type") == "text" and (block.get("text") or "").startswith("Included in full with this question"):
+                if passages_only:
+                    expects.append("Passages Only (SKEXPECT-NOTOOLS): an \"Included in full\" block is sent")
+                if seen_document:
+                    expects.append("messages[%d].content[%d]: the \"Included in full\" block comes after a document" % (q, b))
+
     # the contract: earlier questions are plain text
     for i in range(q):
         content = messages[i].get("content") if isinstance(messages[i], dict) else None
@@ -1196,6 +1242,8 @@ def validate_tool_loop(body, key, n, scenario):
                     expects.append("%s.content[%d]: an is_error result whose content is not a plain string (the contract)" % (uwhere, b))
                 if not is_error and use.get("name") in ("read_pages", "read_section", "search_document") and "search_result" not in kinds and "string" not in kinds:
                     expects.append("%s.content[%d]: %s result without search_result blocks (the contract makes fetched text citable with search_result)" % (uwhere, b, use.get("name")))
+                if not is_error and use.get("name") == "search_document" and isinstance(block.get("content"), list):
+                    expects.extend(search_summary_problems("%s.content[%d]" % (uwhere, b), block["content"]))
                 if not is_error and use.get("name") == "view_page" and not imgs:
                     expects.append("%s.content[%d]: view_page result without an image" % (uwhere, b))
             else:
@@ -1308,6 +1356,8 @@ class SearchCiter:
             return self.doc_citer.citation(keyword[4:])
         candidates = []
         for sr in self.results:
+            if not str(sr.get("source") or "").startswith("skim://page/"):
+                continue   # the search summary and the Note are not cited
             for b, text in enumerate(sr["texts"]):
                 if isinstance(text, str) and text.strip():
                     candidates.append((sr, b, text))

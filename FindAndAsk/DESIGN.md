@@ -95,8 +95,13 @@ delegate (the bar) renders text, citation links, state, errors
   such as "explain this page"; questions about the whole document reserve
   part of the budget for its opening pages.
 - Each retrieved passage is sent as a plain-text **document block with
-  citations enabled**, titled "Page N", before the question. Overlapping chunks
-  of one page are merged into one block first. The API returns the exact text
+  citations enabled**, titled "Page N (excerpt)", or "Page N (full page)"
+  when the block holds all of the page's text, before the question.
+  Overlapping chunks of one page are merged into one block first. The titles
+  and the prompt say plainly that an excerpt is part of a page: tested
+  against the real API, Claude read a passage titled "Page 5" as the whole
+  of page 5 and reported that the page lacked something it had not been
+  shown. The API returns the exact text
   it relied on for each part of the answer; `SKAskCitationMapper` finds that
   text in the chunk (exact, then normalisation- and whitespace-insensitive)
   and maps it to a page range.
@@ -131,6 +136,21 @@ mode (`SKAskReadingMode`, More When Needed) Claude can.
   `search_document`, `view_page` (a page as an image). Not MCP: the API's
   MCP connector only reaches servers on the public internet, and the PDF is
   already in the app's memory.
+- **What goes with the question without being asked for.** Pages the
+  reader names by number, and sections the reader names by their outline
+  title (whole-word match of the title; a one-word title only when quoted or
+  next to "section", "chapter" and the like; at most four), are sent in
+  full with the first request, up to 15,000 tokens, with a line after the
+  map that says so. A section too long for that is left to `read_section`.
+  `SKAskAnswer.prefetchedPageIndexes` lists the pages sent whole.
+- **`search_document` answers "where does X appear" completely.** Besides
+  the best passages (one per matching page before a second from any page)
+  its result ends with a "Search summary": every page on which the query
+  occurs as written, computed over the whole text, with the number of
+  occurrences; for several words, the pages that contain all of them when
+  the phrase itself occurs nowhere. Before this, a word on nine pages came
+  back as five passages and Claude either answered incompletely or read
+  the whole document to be sure.
 - **The loop** (`SKAskSession`): a response that ends with tool calls is
   answered with their results and asked again, until Claude answers.
   Limits: 6 tool rounds, about 15,000 tokens per call and 60,000 per
@@ -475,7 +495,9 @@ test Makefile builds from the same lists.
 - There is no way yet to ask about the selected text.
 - What Claude fetched for one question is not carried into the next; it
   fetches again if it needs to.
-- `search_document` is coarse (keyword hits first, at most 12 passages).
+- `search_document` matches words as written (no stemming: "quillworts" is
+  not "quillwort"), and its first call on a very long PDF normalises every
+  page once, which may be a noticeable pause.
 - Claude's pages are drawn and typeset, not computed: a chart plots the
   numbers or the formula Claude wrote, nothing is calculated from the
   document. They are not kept after the window closes.
