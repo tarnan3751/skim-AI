@@ -42,6 +42,7 @@
 // At most this many renderings of a streaming answer per second
 #define RENDER_INTERVAL     (1.0 / 30.0)
 #define MAX_TOOLTIP_LENGTH  300
+#define PAGE_IMAGES_MODE_TAG_BASE 100
 
 #define BODY_FONT_SIZE      13.0
 #define LINE_SPACING        2.0
@@ -156,6 +157,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 @interface SKFindAskController () <SKAskSessionDelegate, NSSearchFieldDelegate, NSTextViewDelegate, NSAlertDelegate>
 - (IBAction)askOrStop:(id)sender;
 - (IBAction)selectModel:(id)sender;
+- (IBAction)selectPageImagesMode:(id)sender;
 - (IBAction)showAPIKeySheet:(id)sender;
 - (IBAction)newConversation:(id)sender;
 - (IBAction)copyAnswer:(id)sender;
@@ -387,6 +389,22 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         [item setRepresentedObject:model];
         [item setIndentationLevel:1];
         [item setToolTip:[self toolTipForModel:model]];
+    }
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItem:[NSMenuItem separatorItem]];
+    // no action, so it is a disabled section title, like "Model"
+    [menu addItemWithTitle:NSLocalizedString(@"Page Images", @"Menu item title") action:NULL target:nil];
+    NSArray<NSArray *> *pageImagesModes = @[
+        @[@(SKAskPageImagesModeAutomatic), NSLocalizedString(@"Automatic", @"Menu item title"), NSLocalizedString(@"Send images of pages when a question is about a figure, table, or equation, about this page, or when a page has very little text", @"Tool tip message")],
+        @[@(SKAskPageImagesModeAlways), NSLocalizedString(@"Always", @"Menu item title"), NSLocalizedString(@"Send images of the most relevant pages with every question (uses more tokens)", @"Tool tip message")],
+        @[@(SKAskPageImagesModeNever), NSLocalizedString(@"Never", @"Menu item title"), NSLocalizedString(@"Send text only", @"Tool tip message")]];
+    for (NSArray *modeInfo in pageImagesModes) {
+        NSNumber *mode = [modeInfo objectAtIndex:0];
+        // tags clear of anything else in this menu; the mode itself is the represented object
+        NSMenuItem *item = [menu addItemWithTitle:[modeInfo objectAtIndex:1] action:@selector(selectPageImagesMode:) target:self tag:PAGE_IMAGES_MODE_TAG_BASE + [mode integerValue]];
+        [item setRepresentedObject:mode];
+        [item setIndentationLevel:1];
+        [item setToolTip:[modeInfo objectAtIndex:2]];
     }
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:NSLocalizedString(@"Set API Key…", @"Menu item title") action:@selector(showAPIKeySheet:) target:self];
@@ -752,6 +770,12 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     return [model isKindOfClass:[NSString class]] ? model : nil;
 }
 
+- (IBAction)selectPageImagesMode:(id)sender {
+    id mode = [sender respondsToSelector:@selector(representedObject)] ? [sender representedObject] : nil;
+    if ([mode isKindOfClass:[NSNumber class]])
+        [SKAskSettings setPageImagesMode:(SKAskPageImagesMode)[mode integerValue]];
+}
+
 - (IBAction)selectModel:(id)sender {
     NSString *model = [self modelForMenuItem:sender];
     if (model)
@@ -812,7 +836,12 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
 - (BOOL)validateMenuItem:(NSMenuItem *)menuItem {
     SEL action = [menuItem action];
-    if (action == @selector(selectModel:)) {
+    if (action == @selector(selectPageImagesMode:)) {
+        id mode = [menuItem representedObject];
+        BOOL isCurrent = [mode isKindOfClass:[NSNumber class]] && [mode integerValue] == (NSInteger)[SKAskSettings pageImagesMode];
+        [menuItem setState:isCurrent ? NSControlStateValueOn : NSControlStateValueOff];
+        return YES;
+    } else if (action == @selector(selectModel:)) {
         NSString *model = [self modelForMenuItem:menuItem];
         [menuItem setState:[model isEqualToString:[SKAskSettings model]] ? NSControlStateValueOn : NSControlStateValueOff];
         return YES;
@@ -1054,7 +1083,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         message = NSLocalizedString(@"Change your Anthropic API key.", @"Message in alert dialog");
     else
         message = NSLocalizedString(@"Enter your Anthropic API key to use Find and Ask.", @"Message in alert dialog");
-    NSString *information = NSLocalizedString(@"Find and Ask sends your question and the most relevant passages of this document to Anthropic. Usage is billed to your Anthropic account. Your key is stored in your Keychain and sent only to Anthropic. To create a key, click the Help button or go to platform.claude.com.", @"Informative text in alert dialog");
+    NSString *information = NSLocalizedString(@"Find and Ask sends your question, the most relevant passages of this document and, when needed, images of its pages to Anthropic. Usage is billed to your Anthropic account. Your key is stored in your Keychain and sent only to Anthropic. To create a key, click the Help button or go to platform.claude.com.", @"Informative text in alert dialog");
     if (hasKey)
         information = [NSString stringWithFormat:@"%@\n\n%@", information, NSLocalizedString(@"A key is already saved. Enter a new key to replace it, or click Remove Key.", @"Informative text in alert dialog")];
 
@@ -1291,6 +1320,28 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     return sources;
 }
 
+// "Pages shown to Claude: p. 3, p. 4", each page a link that goes to the page
+// (a citation without a passage reveals just its page).
+- (NSAttributedString *)imagePagesLineForAnswer:(SKAskAnswer *)answer attributes:(NSDictionary *)attributes forCopying:(BOOL)forCopying {
+    NSArray<NSNumber *> *pageIndexes = [answer imagePageIndexes];
+    NSArray<NSString *> *pageLabels = [answer imagePageLabels];
+    if ([pageIndexes count] == 0)
+        return nil;
+    NSMutableAttributedString *line = [[NSMutableAttributedString alloc] initWithString:NSLocalizedString(@"Pages shown to Claude:", @"Label before the list of pages sent as images") attributes:attributes];
+    NSUInteger i, count = [pageIndexes count];
+    for (i = 0; i < count; i++) {
+        NSUInteger pageIndex = [[pageIndexes objectAtIndex:i] unsignedIntegerValue];
+        NSString *label = i < [pageLabels count] ? [pageLabels objectAtIndex:i] : @"";
+        SKAskCitation *page = [[SKAskCitation alloc] initWithAnswerRange:NSMakeRange(0, 0) pageIndex:pageIndex pageRange:NSMakeRange(0, 0) pageLabel:label citedText:@""];
+        [line appendAttributedString:[[NSAttributedString alloc] initWithString:i == 0 ? @" " : @", " attributes:attributes]];
+        NSMutableDictionary *linkAttributes = [attributes mutableCopy];
+        if (forCopying == NO)
+            [linkAttributes setObject:[self linkForTarget:page] forKey:NSLinkAttributeName];
+        [line appendAttributedString:[[NSAttributedString alloc] initWithString:[self pageReferenceForCitation:page] attributes:linkAttributes]];
+    }
+    return line;
+}
+
 - (NSString *)statusString {
     switch ([session state]) {
         case SKAskSessionStateIndexing:
@@ -1362,6 +1413,11 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if ([answer isComplete] && [[answer citations] count] > 0)
         appendParagraph([self sourcesForCitations:[answer citations] attributes:secondaryAttributes forCopying:NO]);
 
+    // from the first snapshot on, so it is there while the answer streams
+    NSAttributedString *imagePagesLine = [self imagePagesLineForAnswer:answer attributes:secondaryAttributes forCopying:NO];
+    if (imagePagesLine)
+        appendParagraph(imagePagesLine);
+
     if ([[exchange errorMessage] length] > 0) {
         if ([exchange notice]) {
             appendParagraph([[NSAttributedString alloc] initWithString:[exchange errorMessage] attributes:secondaryAttributes]);
@@ -1395,6 +1451,11 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if ([answer isComplete] && [[answer citations] count] > 0) {
         [result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:attributes]];
         [result appendAttributedString:[self sourcesForCitations:[answer citations] attributes:attributes forCopying:YES]];
+    }
+    NSAttributedString *imagePagesLine = [self imagePagesLineForAnswer:answer attributes:attributes forCopying:YES];
+    if (imagePagesLine) {
+        [result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:attributes]];
+        [result appendAttributedString:imagePagesLine];
     }
     return result;
 }

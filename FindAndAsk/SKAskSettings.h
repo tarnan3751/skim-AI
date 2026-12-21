@@ -15,6 +15,14 @@ extern NSString * const SKAskModelKey;              // NSString, API model ident
 extern NSString * const SKAskContextTokenBudgetKey; // NSNumber, tokens of document text sent per question
 extern NSString * const SKAskTestEndpointKey;       // launch argument only, see +messagesEndpointURL
 
+/// Whether rendered page images are sent with a question (see SKAskPageImagePolicy).
+typedef NS_ENUM(NSInteger, SKAskPageImagesMode) {
+    SKAskPageImagesModeAutomatic = 0,
+    SKAskPageImagesModeAlways,
+    SKAskPageImagesModeNever
+};
+extern NSString * const SKAskPageImagesModeKey;   // NSNumber in user defaults, @"SKAskPageImagesMode"
+
 /// Posted on the main thread when the stored API key is added, changed or removed.
 extern NSNotificationName const SKAskAPIKeyDidChangeNotification;
 
@@ -37,6 +45,10 @@ extern NSNotificationName const SKAskAPIKeyDidChangeNotification;
 /// The chosen model; the default when unset or no longer offered.
 + (NSString *)model;
 + (void)setModel:(NSString *)model;
+
+/// Automatic when unset or out of range.
++ (SKAskPageImagesMode)pageImagesMode;
++ (void)setPageImagesMode:(SKAskPageImagesMode)mode;
 
 /// Tokens of document text to send with each question.
 + (NSUInteger)contextTokenBudget;

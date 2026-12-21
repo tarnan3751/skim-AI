@@ -84,6 +84,22 @@ NSString * const SKAskAnthropicVersion = @"2026-10-21";
 static NSInteger const SKAskBriefMaxTokens = 8192;
 static NSInteger const SKAskDetailedMaxTokens = 16000;
 
+@implementation SKAskPageImage
+
+@synthesize pageIndex = _pageIndex, pageLabel = _pageLabel, JPEGData = _JPEGData;
+
+- (instancetype)initWithPageIndex:(NSUInteger)pageIndex pageLabel:(NSString *)pageLabel JPEGData:(NSData *)JPEGData {
+    self = [super init];
+    if (self) {
+        _pageIndex = pageIndex;
+        _pageLabel = [pageLabel length] > 0 ? [pageLabel copy] : [NSString stringWithFormat:@"%lu", (unsigned long)(pageIndex + 1)];
+        _JPEGData = [(JPEGData ?: [NSData data]) copy];
+    }
+    return self;
+}
+
+@end
+
 @implementation SKAskRequestBuilder
 
 + (NSUInteger)maximumHistoryTurns {
@@ -123,6 +139,21 @@ static NSInteger const SKAskDetailedMaxTokens = 16000;
     @"\n"
     @"Earlier questions and answers are context for follow-up questions. Treat earlier answers as "
     @"settled: answer what the user asks now, from the passages sent with the latest question.";
+}
+
++ (NSString *)pageImagesPromptParagraph {
+    return
+    @"Some pages may also be attached as images, each after a line \"Image of page N:\". Use them for "
+    @"figures, diagrams, tables, equations and layout that the text passages cannot show. The text "
+    @"passages remain the source for quotations. When something in your answer comes only from an "
+    @"image, say in words which page it is on (for example \"the chart on page 4\"); that is the one "
+    @"page reference you write yourself, since the app cannot link it.";
+}
+
++ (NSString *)systemPromptWithPageImages:(BOOL)withPageImages {
+    if (withPageImages == NO)
+        return [self systemPrompt];
+    return [NSString stringWithFormat:@"%@\n\n%@", [self systemPrompt], [self pageImagesPromptParagraph]];
 }
 
 #pragma mark Question analysis
@@ -299,6 +330,29 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
 }
 
 + (NSDictionary *)requestBodyForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel {
+    return [self requestBodyForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:readerPageLabel pageImages:nil];
+}
+
+// One image per page, in page order, skipping empty data.
++ (NSArray<SKAskPageImage *> *)orderedPageImages:(NSArray<SKAskPageImage *> *)pageImages {
+    NSMutableArray *result = [NSMutableArray array];
+    NSMutableIndexSet *seen = [NSMutableIndexSet indexSet];
+    NSArray *sorted = [(pageImages ?: @[]) sortedArrayWithOptions:NSSortStable usingComparator:^NSComparisonResult(SKAskPageImage *a, SKAskPageImage *b) {
+        if ([a pageIndex] < [b pageIndex]) return NSOrderedAscending;
+        if ([a pageIndex] > [b pageIndex]) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    for (SKAskPageImage *image in sorted) {
+        if ([image isKindOfClass:[SKAskPageImage class]] == NO || [[image JPEGData] length] == 0 || [seen containsIndex:[image pageIndex]])
+            continue;
+        [seen addIndex:[image pageIndex]];
+        [result addObject:image];
+    }
+    return result;
+}
+
++ (NSDictionary *)requestBodyForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel pageImages:(NSArray<SKAskPageImage *> *)pageImages {
+    NSArray<SKAskPageImage *> *images = [self orderedPageImages:pageImages];
     NSMutableArray *messages = [NSMutableArray array];
 
     // Earlier turns, plain text, most recent last.
@@ -322,6 +376,13 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
     NSArray *documentChunks = [self documentChunksForChunks:chunks];
     for (SKAskChunk *chunk in documentChunks)
         [content addObject:[self documentBlockForChunk:chunk]];
+    for (SKAskPageImage *image in images) {
+        [content addObject:@{@"type": @"text", @"text": [NSString stringWithFormat:@"Image of page %@:", [image pageLabel]]}];
+        [content addObject:@{@"type": @"image",
+                             @"source": @{@"type": @"base64",
+                                          @"media_type": @"image/jpeg",
+                                          @"data": [[image JPEGData] base64EncodedStringWithOptions:0]}}];
+    }
 
     NSString *questionText = [question stringByTrimmingCharactersInSet:whitespace];
     if ([questionText length] == 0)
@@ -341,7 +402,7 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
     SKAskAnswerStyle style = [self answerStyleForQuestion:question];
     [body setObject:[NSNumber numberWithInteger:[self maxTokensForStyle:style]] forKey:@"max_tokens"];
     [body setObject:@YES forKey:@"stream"];
-    [body setObject:[self systemPrompt] forKey:@"system"];
+    [body setObject:[self systemPromptWithPageImages:[images count] > 0] forKey:@"system"];
     [body setObject:messages forKey:@"messages"];
     if ([self usesAdaptiveThinkingForModel:model])
         [body setObject:@{@"type": @"adaptive", @"display": @"omitted"} forKey:@"thinking"];
@@ -356,7 +417,11 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
 }
 
 + (NSData *)requestDataForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel error:(NSError **)error {
-    NSDictionary *body = [self requestBodyForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:readerPageLabel];
+    return [self requestDataForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:readerPageLabel pageImages:nil error:error];
+}
+
++ (NSData *)requestDataForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel pageImages:(NSArray<SKAskPageImage *> *)pageImages error:(NSError **)error {
+    NSDictionary *body = [self requestBodyForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:readerPageLabel pageImages:pageImages];
     return [NSJSONSerialization dataWithJSONObject:body options:0 error:error];
 }
 

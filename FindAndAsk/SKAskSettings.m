@@ -12,6 +12,7 @@
 NSString * const SKAskModelKey = @"SKAskModel";
 NSString * const SKAskContextTokenBudgetKey = @"SKAskContextTokenBudget";
 NSString * const SKAskTestEndpointKey = @"SKAskTestEndpoint";
+NSString * const SKAskPageImagesModeKey = @"SKAskPageImagesMode";
 
 // Sent instead of the user's key while the self-test endpoint is in use.
 static NSString * const SKAskTestAPIKey = @"skask-self-test-key";
@@ -231,6 +232,23 @@ static NSMutableDictionary *SKAskKeychainQuery(void) {
         [[NSUserDefaults standardUserDefaults] setObject:model forKey:SKAskModelKey];
     else
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:SKAskModelKey];
+}
+
+#pragma mark Page images
+
++ (SKAskPageImagesMode)pageImagesMode {
+    id value = [[NSUserDefaults standardUserDefaults] objectForKey:SKAskPageImagesModeKey];
+    NSInteger mode = [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : SKAskPageImagesModeAutomatic;
+    if (mode == SKAskPageImagesModeAlways || mode == SKAskPageImagesModeNever)
+        return (SKAskPageImagesMode)mode;
+    return SKAskPageImagesModeAutomatic;
+}
+
++ (void)setPageImagesMode:(SKAskPageImagesMode)mode {
+    if (mode == SKAskPageImagesModeAlways || mode == SKAskPageImagesModeNever)
+        [[NSUserDefaults standardUserDefaults] setObject:[NSNumber numberWithInteger:mode] forKey:SKAskPageImagesModeKey];
+    else
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:SKAskPageImagesModeKey];
 }
 
 #pragma mark Context

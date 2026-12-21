@@ -28,6 +28,14 @@ extern const double SKAskOpeningBudgetShare;       // 0.3
 
 @interface SKAskRetrievedChunk ()
 - (instancetype)initWithChunk:(SKAskChunk *)chunk score:(double)score rank:(NSUInteger)rank;
+- (instancetype)initWithChunk:(SKAskChunk *)chunk score:(double)score rank:(NSUInteger)rank keywordScore:(double)keywordScore;
+/// The chunk's BM25 score for the query (0 when it has no keyword match or is
+/// outside the top SKAskMaximumKeywordHits). Unlike the fused `score`, which
+/// is rank based and which every chunk of a small document gets from the
+/// semantic top-60 alone, its magnitude means something within one query.
+@property (nonatomic, readonly) double keywordScore;
+/// keywordScore > 0.
+@property (nonatomic, readonly) BOOL keywordMatch;
 @end
 
 @interface SKAskDocumentIndex ()

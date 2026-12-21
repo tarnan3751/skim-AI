@@ -36,10 +36,19 @@ NS_ASSUME_NONNULL_BEGIN
 /// hands out a new snapshot for every update.
 @interface SKAskAnswer : NSObject
 
+/// Same as the full initializer with empty image page arrays.
 - (instancetype)initWithQuestion:(NSString *)question
                             text:(NSString *)text
                        citations:(NSArray<SKAskCitation *> *)citations
-                        complete:(BOOL)complete NS_DESIGNATED_INITIALIZER;
+                        complete:(BOOL)complete;
+/// `imagePageLabels` must have the same count as `imagePageIndexes` (missing
+/// labels become pageIndex + 1, extra ones are dropped).
+- (instancetype)initWithQuestion:(NSString *)question
+                            text:(NSString *)text
+                       citations:(NSArray<SKAskCitation *> *)citations
+                        complete:(BOOL)complete
+                imagePageIndexes:(nullable NSArray<NSNumber *> *)imagePageIndexes
+                 imagePageLabels:(nullable NSArray<NSString *> *)imagePageLabels NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
 @property (nonatomic, readonly, copy) NSString *question;
@@ -50,6 +59,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Sorted by answerRange.location. While streaming, only ever grows.
 @property (nonatomic, readonly, copy) NSArray<SKAskCitation *> *citations;
 @property (nonatomic, readonly, getter=isComplete) BOOL complete;
+/// Zero-based indexes (NSNumber) of the pages whose images were sent with
+/// this question, in page order. Empty when none were sent.
+@property (nonatomic, readonly, copy) NSArray<NSNumber *> *imagePageIndexes;
+/// The display labels of those pages, same order and count.
+@property (nonatomic, readonly, copy) NSArray<NSString *> *imagePageLabels;
 
 @end
 

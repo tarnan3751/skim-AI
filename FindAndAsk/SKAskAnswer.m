@@ -58,12 +58,21 @@
 
 @implementation SKAskAnswer
 
-@synthesize question = _question, text = _text, citations = _citations, complete = _complete;
+@synthesize question = _question, text = _text, citations = _citations, complete = _complete, imagePageIndexes = _imagePageIndexes, imagePageLabels = _imagePageLabels;
 
 - (instancetype)initWithQuestion:(NSString *)question
                             text:(NSString *)text
                        citations:(NSArray<SKAskCitation *> *)citations
                         complete:(BOOL)complete {
+    return [self initWithQuestion:question text:text citations:citations complete:complete imagePageIndexes:nil imagePageLabels:nil];
+}
+
+- (instancetype)initWithQuestion:(NSString *)question
+                            text:(NSString *)text
+                       citations:(NSArray<SKAskCitation *> *)citations
+                        complete:(BOOL)complete
+                imagePageIndexes:(NSArray<NSNumber *> *)imagePageIndexes
+                 imagePageLabels:(NSArray<NSString *> *)imagePageLabels {
     self = [super init];
     if (self) {
         _question = [(question ?: @"") copy];
@@ -79,6 +88,17 @@
         }];
         _citations = [sorted copy];
         _complete = complete;
+        NSMutableArray *indexes = [NSMutableArray array], *labels = [NSMutableArray array];
+        for (NSNumber *pageIndex in imagePageIndexes ?: @[]) {
+            NSUInteger i = [indexes count];
+            id label = i < [imagePageLabels count] ? [imagePageLabels objectAtIndex:i] : nil;
+            if ([label isKindOfClass:[NSString class]] == NO || [(NSString *)label length] == 0)
+                label = [NSString stringWithFormat:@"%lu", (unsigned long)([pageIndex unsignedIntegerValue] + 1)];
+            [indexes addObject:pageIndex];
+            [labels addObject:label];
+        }
+        _imagePageIndexes = [indexes copy];
+        _imagePageLabels = [labels copy];
     }
     return self;
 }

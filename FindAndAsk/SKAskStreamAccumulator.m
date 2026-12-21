@@ -46,7 +46,7 @@ static id SKAskObjectOfClass(id object, Class aClass) {
     BOOL _finished;
 }
 
-@synthesize finished = _finished, stopReason = _stopReason, streamError = _streamError;
+@synthesize finished = _finished, stopReason = _stopReason, streamError = _streamError, imagePageIndexes = _imagePageIndexes, imagePageLabels = _imagePageLabels;
 
 - (instancetype)initWithDocumentChunks:(NSArray<SKAskChunk *> *)documentChunks {
     self = [super init];
@@ -249,7 +249,7 @@ static id SKAskObjectOfClass(id object, Class aClass) {
 
 - (SKAskAnswer *)answerForQuestion:(NSString *)question complete:(BOOL)complete {
     NSString *text = [_mutableText copy];
-    return [[SKAskAnswer alloc] initWithQuestion:question text:text citations:[self citationsForText:text] complete:complete];
+    return [[SKAskAnswer alloc] initWithQuestion:question text:text citations:[self citationsForText:text] complete:complete imagePageIndexes:_imagePageIndexes imagePageLabels:_imagePageLabels];
 }
 
 - (NSError *)completionError {
@@ -288,7 +288,7 @@ static id SKAskObjectOfClass(id object, Class aClass) {
         }
         [safeCitations addObject:citation];
     }
-    return [[SKAskAnswer alloc] initWithQuestion:question text:text citations:safeCitations complete:YES];
+    return [[SKAskAnswer alloc] initWithQuestion:question text:text citations:safeCitations complete:YES imagePageIndexes:_imagePageIndexes imagePageLabels:_imagePageLabels];
 }
 
 @end

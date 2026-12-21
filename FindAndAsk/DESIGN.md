@@ -115,6 +115,36 @@ delegate (the bar) renders text, citation links, state, errors
 - Errors map to `SKAskErrorCode` (`SKAskSession.h`) with a localized
   description and recovery suggestion (`SKAskErrors`).
 
+### Page images
+
+Text extraction cannot convey figures, diagrams, tables, equations set as
+images, or layout. So for some questions the request also carries JPEG
+renderings of whole pages (`SKAskPageRenderer`: crop box, rotation applied,
+white background, long edge 1400 px, about 1,500 to 2,000 visual tokens per
+page). They are sent after the document blocks, each introduced by a text
+block "Image of page N:", and never in earlier turns. Citations still come
+only from the text passages; the model names the page in words when
+something comes only from an image.
+
+`SKAskPageImagePolicy` (pure, tested) decides which pages, at most six, sent
+in page order. In the default **Automatic** mode images are attached only when:
+
+1. the question is about something visual (figure, diagram, graph, table,
+   equation, …): the reader's page and the best-ranked pages, up to four;
+2. the question is about the reader's position ("this page", "this slide"):
+   the reader's page;
+3. a relevant page has very little text (under 500 non-whitespace
+   characters: slides, title pages, full-page figures). "Relevant" means the
+   page of the top-ranked passage, or a page with a strong keyword match (a
+   BM25 score of at least half the query's best). Presence in the ranking is
+   not enough: with semantic search every chunk of a small document ranks.
+
+Otherwise the request is exactly the text-only request. **Always** attaches
+the reader's page and the best-ranked pages for every question; **Never**
+attaches nothing (`SKAskPageImagesMode` in user defaults; the options menu
+has the switch). The answer records which pages were shown, and the bar lists
+them under the answer as links.
+
 ### The bar
 
 ```
@@ -216,7 +246,9 @@ test Makefile builds from the same lists.
 ## Known limits
 
 - Scanned PDFs without a text layer cannot be answered from.
-- Equations, tables and multi-column layouts come through only as well as
-  PDFKit's text extraction handles them.
+- Figures, equations and tables reach the model only when page images are
+  attached (see Page images); retrieval itself is still text-based, so a page
+  that is only a picture is found when the reader is on it, when it is the
+  top match, or when its caption matches the question.
 - There is no way yet to ask about the selected text.
 - The new strings are English only.

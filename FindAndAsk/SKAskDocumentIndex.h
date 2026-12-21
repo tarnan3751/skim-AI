@@ -80,6 +80,11 @@ typedef NS_ENUM(NSInteger, SKAskRetrievalFocus) {
                                           currentPageIndex:(NSUInteger)currentPageIndex
                                                      focus:(SKAskRetrievalFocus)focus;
 
+/// How much text page `pageIndex` has: its number of non-whitespace UTF-16
+/// units (0 out of range or for a page without text). Counted while the
+/// index is built; the page text itself is not kept.
+- (NSUInteger)textLengthOfPageAtIndex:(NSUInteger)pageIndex;
+
 /// The label of page `pageIndex` as given when the index was built ("iv",
 /// "12"); pageIndex + 1 when none was given; nil when out of range.
 - (nullable NSString *)labelForPageIndex:(NSUInteger)pageIndex;

@@ -88,16 +88,25 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
 
 @implementation SKAskRetrievedChunk
 
-@synthesize chunk = _chunk, score = _score, rank = _rank;
+@synthesize chunk = _chunk, score = _score, rank = _rank, keywordScore = _keywordScore;
 
 - (instancetype)initWithChunk:(SKAskChunk *)chunk score:(double)score rank:(NSUInteger)rank {
+    return [self initWithChunk:chunk score:score rank:rank keywordScore:0.0];
+}
+
+- (instancetype)initWithChunk:(SKAskChunk *)chunk score:(double)score rank:(NSUInteger)rank keywordScore:(double)keywordScore {
     self = [super init];
     if (self) {
         _chunk = chunk;
         _score = score;
         _rank = rank;
+        _keywordScore = keywordScore > 0.0 ? keywordScore : 0.0;
     }
     return self;
+}
+
+- (BOOL)keywordMatch {
+    return _keywordScore > 0.0;
 }
 
 - (NSString *)description {
@@ -111,6 +120,7 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
 @implementation SKAskDocumentIndex {
     NSArray<SKAskChunk *> *_chunks;
     NSArray<NSString *> *_pageLabels; // one per page
+    NSUInteger *_pageTextLengths;     // [_pageCount], non-whitespace units
     NSUInteger _pageCount;
     NSUInteger _estimatedTokenCount;
     BOOL _hasText;
@@ -194,6 +204,10 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
     }
 }
 
+- (NSUInteger)textLengthOfPageAtIndex:(NSUInteger)pageIndex {
+    return pageIndex < _pageCount && _pageTextLengths ? _pageTextLengths[pageIndex] : 0;
+}
+
 - (NSString *)labelForPageIndex:(NSUInteger)pageIndex {
     return pageIndex < [_pageLabels count] ? [_pageLabels objectAtIndex:pageIndex] : nil;
 }
@@ -272,6 +286,7 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
     free(_vectors);
     free(_hasVector);
     free(_chunkTokens);
+    free(_pageTextLengths);
 }
 
 // Returns NO when cancelled (or out of memory).
@@ -300,6 +315,27 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
     }
 
     _pageCount = [pageStrings count];
+    _pageTextLengths = calloc(_pageCount + 1, sizeof(NSUInteger));
+    if (_pageTextLengths == NULL)
+        return NO;
+    {
+        NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+        unichar buffer[512];
+        for (i = 0; i < _pageCount; i++) {
+            NSString *page = [pageStrings objectAtIndex:i];
+            NSUInteger length = [page isKindOfClass:[NSString class]] ? [page length] : 0, location = 0, count = 0, k;
+            while (location < length) {
+                NSUInteger piece = MIN(length - location, (NSUInteger)512);
+                [page getCharacters:buffer range:NSMakeRange(location, piece)];
+                for (k = 0; k < piece; k++) {
+                    if ([whitespace characterIsMember:buffer[k]] == NO)
+                        count++;
+                }
+                location += piece;
+            }
+            _pageTextLengths[i] = count;
+        }
+    }
     {
         NSMutableArray *labels = [NSMutableArray arrayWithCapacity:_pageCount];
         for (i = 0; i < _pageCount; i++) {
@@ -422,10 +458,14 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
 }
 
 // Keyword ranking: chunk indexes with a positive BM25 score, best first.
-- (NSArray<NSNumber *> *)keywordRankingForQuery:(NSString *)query {
+// `outScores` (n doubles, may be NULL) receives every chunk's BM25 score, 0
+// for chunks outside the ranking.
+- (NSArray<NSNumber *> *)keywordRankingForQuery:(NSString *)query scores:(double *)outScores {
     NSUInteger n = [_chunks count], i, count = 0;
     NSMutableArray *ranking = [NSMutableArray array];
     double *scores = malloc(n * sizeof(double));
+    if (outScores)
+        memset(outScores, 0, n * sizeof(double));
     SKAskRankedItem *items = malloc(n * sizeof(SKAskRankedItem));
     if (scores && items && [_keywordIndex getScores:scores forQuery:query] > 0) {
         for (i = 0; i < n; i++) {
@@ -436,8 +476,11 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
             }
         }
         qsort(items, count, sizeof(SKAskRankedItem), SKAskCompareRankedItems);
-        for (i = 0; i < count && i < SKAskMaximumKeywordHits; i++)
+        for (i = 0; i < count && i < SKAskMaximumKeywordHits; i++) {
             [ranking addObject:[NSNumber numberWithUnsignedInteger:items[i].index]];
+            if (outScores)
+                outScores[items[i].index] = items[i].score;
+        }
     }
     free(scores);
     free(items);
@@ -548,7 +591,13 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
     if (query == nil)
         query = @"";
 
-    keywordRanking = [self keywordRankingForQuery:query];
+    // BM25 scores kept per chunk for SKAskRetrievedChunk.keywordScore
+    double *keywordScores = calloc(n, sizeof(double));
+    if (keywordScores == NULL)
+        return [NSArray array];
+    keywordRanking = [self keywordRankingForQuery:query scores:keywordScores];
+    NSMutableData *keywordScoreData = [NSMutableData dataWithBytesNoCopy:keywordScores length:n * sizeof(double) freeWhenDone:YES];
+    const double *keywordScoreOf = [keywordScoreData bytes];
     semanticRanking = [self semanticRankingForQuery:query];
     if ([keywordRanking count] > 0) {
         [rankings addObject:keywordRanking];
@@ -612,7 +661,7 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
             for (i = 0; i < n; i++) {
                 if (isSelected[i] == 0)
                     ranks[i] = nextRank++;
-                [result addObject:[[SKAskRetrievedChunk alloc] initWithChunk:[_chunks objectAtIndex:i] score:ownScores[i] rank:ranks[i]]];
+                [result addObject:[[SKAskRetrievedChunk alloc] initWithChunk:[_chunks objectAtIndex:i] score:ownScores[i] rank:ranks[i] keywordScore:keywordScoreOf[i]]];
             }
             free(ranks);
         }
@@ -746,7 +795,7 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
             }
             for (i = 0; i < n; i++) {
                 if (isSelected[i])
-                    [result addObject:[[SKAskRetrievedChunk alloc] initWithChunk:[_chunks objectAtIndex:i] score:scoreOfChunk[i] rank:rankOfChunk[i]]];
+                    [result addObject:[[SKAskRetrievedChunk alloc] initWithChunk:[_chunks objectAtIndex:i] score:scoreOfChunk[i] rank:rankOfChunk[i] keywordScore:keywordScoreOf[i]]];
             }
         }
         free(rankOfChunk);

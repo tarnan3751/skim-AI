@@ -51,6 +51,7 @@
 		B05266FF32F62B7B5F3048E0 /* SKAskErrors.m in Sources */ = {isa = PBXBuildFile; fileRef = B6AFF3CBA39E50E6DE1F537E /* SKAskErrors.m */; };
 		B492F77DD33E4BBAC426D0CB /* SKAskSSEParser.m in Sources */ = {isa = PBXBuildFile; fileRef = 3651B9C20B7D74F69719DB39 /* SKAskSSEParser.m */; };
 		BA1B204B8DDDF922D0E5E6E6 /* SKAskDocumentIndexer.m in Sources */ = {isa = PBXBuildFile; fileRef = 4FEAD74E11C3BA9DE74102B0 /* SKAskDocumentIndexer.m */; };
+		BAE34DBB22E61B5B9C6A05C0 /* SKAskPageImagePolicy.m in Sources */ = {isa = PBXBuildFile; fileRef = 3F56690918C00C9CFBB08457 /* SKAskPageImagePolicy.m */; };
 		CC34CD043F9B31DBBECB465B /* SKAskStreamAccumulator.m in Sources */ = {isa = PBXBuildFile; fileRef = 7C1FD952F9943E55D1C3B6CE /* SKAskStreamAccumulator.m */; };
 		CE017E812B2623A800F5FC1E /* NSPointerFunctions_SKExtensions.m in Sources */ = {isa = PBXBuildFile; fileRef = CE017E802B2623A800F5FC1E /* NSPointerFunctions_SKExtensions.m */; };
 		CE030C6113C07A57007A47E9 /* PDFView_SKExtensions.m in Sources */ = {isa = PBXBuildFile; fileRef = CE030C6013C07A57007A47E9 /* PDFView_SKExtensions.m */; };
@@ -355,6 +356,7 @@
 		CEFE71951129AAA30018CD74 /* ServicesMenu.strings in Resources */ = {isa = PBXBuildFile; fileRef = CEFE71941129AAA30018CD74 /* ServicesMenu.strings */; };
 		CEFF6B9D122B1495008CDE73 /* skimpdf in Copy Files: Shared Support */ = {isa = PBXBuildFile; fileRef = CE1411451229B66B00C9EBA0 /* skimpdf */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		D6A70D6B5E7D6F026122714F /* SKAskAnswerAreaView.m in Sources */ = {isa = PBXBuildFile; fileRef = 7E0892C080B0938179863BF9 /* SKAskAnswerAreaView.m */; };
+		D7C5D3DFF30675EB0575819D /* SKAskPageRenderer.m in Sources */ = {isa = PBXBuildFile; fileRef = 32C1655F47F298485166EEC9 /* SKAskPageRenderer.m */; };
 		F92DB5AD0B36FE1F002A26E9 /* SKSnapshotPDFView.m in Sources */ = {isa = PBXBuildFile; fileRef = F92DB5AB0B36FE1F002A26E9 /* SKSnapshotPDFView.m */; };
 		F968C5A30C036E9D000BD1B2 /* NSBitmapImageRep_SKExtensions.m in Sources */ = {isa = PBXBuildFile; fileRef = F968C5A10C036E9D000BD1B2 /* NSBitmapImageRep_SKExtensions.m */; };
 		F97751630B37461000DF673B /* SKConversionProgressController.m in Sources */ = {isa = PBXBuildFile; fileRef = F97751620B37461000DF673B /* SKConversionProgressController.m */; };
@@ -711,10 +713,12 @@
 		2A37F4C4FDCFA73011CA2CEA /* AppKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppKit.framework; path = /System/Library/Frameworks/AppKit.framework; sourceTree = "<absolute>"; };
 		2A37F4C5FDCFA73011CA2CEA /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = /System/Library/Frameworks/Foundation.framework; sourceTree = "<absolute>"; };
 		2D4DA82D4B7D436532836E20 /* SKAskErrors.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SKAskErrors.h; sourceTree = "<group>"; };
+		32C1655F47F298485166EEC9 /* SKAskPageRenderer.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SKAskPageRenderer.m; sourceTree = "<group>"; };
 		32DBCF750370BD2300C91783 /* Skim_Prefix.pch */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = Skim_Prefix.pch; sourceTree = "<group>"; };
 		3398AA1E5181302F6DFCAFA7 /* SKAskClaudeClient.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SKAskClaudeClient.h; sourceTree = "<group>"; };
 		3651B9C20B7D74F69719DB39 /* SKAskSSEParser.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SKAskSSEParser.m; sourceTree = "<group>"; };
 		3752A7C565EED9C572034302 /* SKAskAnswer.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SKAskAnswer.h; sourceTree = "<group>"; };
+		3F56690918C00C9CFBB08457 /* SKAskPageImagePolicy.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SKAskPageImagePolicy.m; sourceTree = "<group>"; };
 		418550799878829D4087E9AD /* SKFindAskController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SKFindAskController.m; sourceTree = "<group>"; };
 		41D2CC91EB8DDFBBF6B0025C /* SKAskDocumentIndex.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SKAskDocumentIndex.h; sourceTree = "<group>"; };
 		4530D7E60B27AAB9007C59F4 /* SKSnapshotWindowController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SKSnapshotWindowController.h; sourceTree = "<group>"; };
@@ -739,6 +743,7 @@
 		7C1FD952F9943E55D1C3B6CE /* SKAskStreamAccumulator.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SKAskStreamAccumulator.m; sourceTree = "<group>"; };
 		7E0892C080B0938179863BF9 /* SKAskAnswerAreaView.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SKAskAnswerAreaView.m; sourceTree = "<group>"; };
 		84413CEC067C4206DA88EB72 /* SKAskSettings.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SKAskSettings.h; sourceTree = "<group>"; };
+		8BD15EA8EA52AAF3FC9C3EA2 /* SKAskPageImagePolicy.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SKAskPageImagePolicy.h; sourceTree = "<group>"; };
 		8D15AC360486D014006FF6A4 /* Info.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		8D15AC370486D014006FF6A4 /* Skim.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Skim.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		9B6558D7EC2C868F895C43A7 /* SKAskBM25Index.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SKAskBM25Index.h; sourceTree = "<group>"; };
@@ -751,6 +756,7 @@
 		BC929BDC96F4FE74EB4F271A /* SKAskDocumentIndexer.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SKAskDocumentIndexer.h; sourceTree = "<group>"; };
 		BE41098CD0E128C5348D9942 /* SKFindAskController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SKFindAskController.h; sourceTree = "<group>"; };
 		C58680CB08DAC404AD5B3F06 /* SKAskBM25Index.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SKAskBM25Index.m; sourceTree = "<group>"; };
+		CA3E0541ADED0C6FA40CBC43 /* SKAskPageRenderer.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SKAskPageRenderer.h; sourceTree = "<group>"; };
 		CB593AD5CFD95F6DB0871A61 /* SKAskEmbedder.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SKAskEmbedder.m; sourceTree = "<group>"; };
 		CE017E7F2B2623A800F5FC1E /* NSPointerFunctions_SKExtensions.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = NSPointerFunctions_SKExtensions.h; sourceTree = "<group>"; };
 		CE017E802B2623A800F5FC1E /* NSPointerFunctions_SKExtensions.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = NSPointerFunctions_SKExtensions.m; sourceTree = "<group>"; };
@@ -2554,6 +2560,10 @@
 				B6AFF3CBA39E50E6DE1F537E /* SKAskErrors.m */,
 				47075B00EEFE233961AB591F /* SKAskMarkdown.h */,
 				9C9288C63646AEF4CB99AFA0 /* SKAskMarkdown.m */,
+				8BD15EA8EA52AAF3FC9C3EA2 /* SKAskPageImagePolicy.h */,
+				3F56690918C00C9CFBB08457 /* SKAskPageImagePolicy.m */,
+				CA3E0541ADED0C6FA40CBC43 /* SKAskPageRenderer.h */,
+				32C1655F47F298485166EEC9 /* SKAskPageRenderer.m */,
 				623487776C9282F10B7B0F73 /* SKAskRequestBuilder.h */,
 				E35B7B47BB81515470D3AF39 /* SKAskRequestBuilder.m */,
 				22A2AFA9D74A21B27A3C9096 /* SKAskRetryPolicy.h */,
@@ -3378,6 +3388,8 @@
 				D6A70D6B5E7D6F026122714F /* SKAskAnswerAreaView.m in Sources */,
 				8EA2111050BA3C4BE3940A02 /* SKAskRetryPolicy.m in Sources */,
 				FEAF5B803063BB288FDE8CBE /* SKAskSelfTest.m in Sources */,
+				BAE34DBB22E61B5B9C6A05C0 /* SKAskPageImagePolicy.m in Sources */,
+				D7C5D3DFF30675EB0575819D /* SKAskPageRenderer.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

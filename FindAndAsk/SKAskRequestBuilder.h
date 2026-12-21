@@ -12,6 +12,15 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class SKAskChunk, SKAskAnswer;
 
+/// A rendered page sent with a question as an image. Immutable.
+@interface SKAskPageImage : NSObject
+- (instancetype)initWithPageIndex:(NSUInteger)pageIndex pageLabel:(NSString *)pageLabel JPEGData:(NSData *)JPEGData NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
+@property (nonatomic, readonly) NSUInteger pageIndex;
+@property (nonatomic, readonly, copy) NSString *pageLabel;
+@property (nonatomic, readonly, copy) NSData *JPEGData;
+@end
+
 /// How long an answer the question asks for (English heuristics; anything
 /// unrecognised is Brief).
 typedef NS_ENUM(NSInteger, SKAskAnswerStyle) {
@@ -61,6 +70,11 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
 + (NSUInteger)maximumHistoryTurns;
 
 + (NSString *)systemPrompt;
+/// The system prompt plus a paragraph about attached page images, used only
+/// when a request carries images (`withPageImages` NO gives +systemPrompt).
++ (NSString *)systemPromptWithPageImages:(BOOL)withPageImages;
+/// The paragraph added for page images.
++ (NSString *)pageImagesPromptParagraph;
 
 + (SKAskAnswerStyle)answerStyleForQuestion:(NSString *)question;
 + (SKAskQuestionScope)scopeForQuestion:(NSString *)question;
@@ -102,6 +116,29 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
                             previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers
                                       model:(NSString *)model
                             readerPageLabel:(nullable NSString *)readerPageLabel
+                                      error:(NSError **)error;
+
+/// With page images (PAGE-IMAGES.md, "Request shape"). In the last user
+/// message, after the document blocks and before the question, each image
+/// in page order (sorted here, one per page) as two blocks:
+///     {"type": "text", "text": "Image of page <label>:"}
+///     {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "<base64>"}}
+/// and the system prompt gains +pageImagesPromptParagraph. Earlier turns
+/// never carry images. With nil or no images the body is exactly that of
+/// the method above.
++ (NSDictionary<NSString *, id> *)requestBodyForQuestion:(NSString *)question
+                                                  chunks:(NSArray<SKAskChunk *> *)chunks
+                                         previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers
+                                                   model:(NSString *)model
+                                         readerPageLabel:(nullable NSString *)readerPageLabel
+                                              pageImages:(nullable NSArray<SKAskPageImage *> *)pageImages;
+
++ (nullable NSData *)requestDataForQuestion:(NSString *)question
+                                     chunks:(NSArray<SKAskChunk *> *)chunks
+                            previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers
+                                      model:(NSString *)model
+                            readerPageLabel:(nullable NSString *)readerPageLabel
+                                 pageImages:(nullable NSArray<SKAskPageImage *> *)pageImages
                                       error:(NSError **)error;
 
 /// The same, serialized as UTF-8 JSON.

@@ -5,7 +5,13 @@
 #
 #  Writes selftest.pdf, the document the app self-test opens: six pages of
 #  distinct, searchable English prose (one topic per page) with a real text
-#  layer, so retrieval, the replay server's citations and the citation mapper
+#  layer, and a seventh page that is a figure (a bar chart drawn with PDF path
+#  operators, with a one-line caption and axis labels: very little text), for
+#  the page-image scenarios, and an eighth page with /Rotate 90 and a crop box
+#  that does not start at (0,0): a short ferry notice, "TOP" at the displayed
+#  top edge and an arrow to the displayed top left corner, so a wrongly
+#  rotated, mirrored or cropped rendering is obvious. The six text pages come
+#  first and are unchanged, so retrieval, the replay server's citations and the citation mapper
 #  have something to find. Pure Python, standard library only, deterministic
 #  (same bytes on every run). Standard Helvetica with WinAnsiEncoding, ASCII
 #  text only, so PDFKit and other extractors read the text back exactly.
@@ -92,6 +98,74 @@ def content_stream(title, paragraphs):
     return ("\n".join(out) + "\n").encode("ascii")
 
 
+# Page seven: a bar chart of monthly rainfall, mostly vector graphics.
+FIGURE_CAPTION = "Figure 1: Monthly rainfall at Kestrel Bay, in millimetres."
+RAINFALL = [92, 71, 64, 48, 35, 22, 18, 30, 66, 118, 160, 131]   # Jan..Dec, mm
+MONTHS = "JFMAMJJASOND"
+
+
+def figure_stream():
+    left, bottom, width, height = 126, 300, 360, 300   # plot area
+    scale = height / 175.0                             # mm -> points
+    slot = width / 12.0
+    out = ["q", "0.6 w", "0 0 0 RG",
+           # axes
+           "%d %d m %d %d l S" % (left, bottom, left, bottom + height),
+           "%d %d m %d %d l S" % (left, bottom, left + width, bottom)]
+    # grid lines every 50 mm
+    out.append("0.85 0.85 0.85 RG")
+    for mm in (50, 100, 150):
+        y = bottom + mm * scale
+        out.append("%d %.1f m %d %.1f l S" % (left + 1, y, left + width, y))
+    # bars, the wettest month darker
+    for i, mm in enumerate(RAINFALL):
+        x = left + i * slot + slot * 0.2
+        colour = "0.15 0.35 0.65" if mm == max(RAINFALL) else "0.45 0.65 0.85"
+        out.append("%s rg %.1f %d %.1f %.1f re f" % (colour, x, bottom, slot * 0.6, mm * scale))
+    out.append("Q")
+    # text: axis labels and the caption only
+    out += ["BT", "0 0 0 rg", "/F1 9 Tf"]
+    for mm in (0, 50, 100, 150):
+        out.append("1 0 0 1 %d %.1f Tm (%d) Tj" % (left - 22, bottom + mm * scale - 3, mm))
+    for i, letter in enumerate(MONTHS):
+        out.append("1 0 0 1 %.1f %d Tm (%s) Tj" % (left + i * slot + slot * 0.4, bottom - 14, letter))
+    out.append("/F2 11 Tf")
+    out.append("1 0 0 1 %d %d Tm (%s) Tj" % (left, bottom - 44, pdf_escape(FIGURE_CAPTION)))
+    out.append("ET")
+    return ("\n".join(out) + "\n").encode("ascii")
+
+
+# Page eight: shown landscape (/Rotate 90 turns it clockwise for display).
+# Its words appear on no other page and in no other self-test question.
+ROTATED_TITLE = "Quillon Ferry Notice"
+ROTATED_LINE = "The Quillon ferry leaves the north jetty at quarter past every hour."
+ROTATED_CROP = (36, 36, 576, 756)   # x0 y0 x1 y1, inside the 612 x 792 media box
+
+
+def rotated_stream():
+    x0, y0, x1, y1 = ROTATED_CROP
+    # With /Rotate 90 the unrotated left edge (small x) is shown at the top,
+    # small y at the left, and +y points right: text runs along +y with the
+    # matrix [0 1 -1 0], its glyphs' tops toward small x.
+    mid_y = (y0 + y1) / 2.0
+    out = ["q",
+           # red bars outside the crop box: they must never show
+           "1 0 0 rg 0 0 %d %d re f %d 0 %d %d re f" % (x0, 792, x1, 612 - x1, 792),
+           # a border 8 pt inside the crop box
+           "0 0 0 RG 2 w %d %d %d %d re S" % (x0 + 8, y0 + 8, x1 - x0 - 16, y1 - y0 - 16),
+           # an arrow from the middle to the displayed top left corner (x0, y0)
+           "0.1 0.4 0.8 RG 6 w %d %.1f m %d %d l S" % (x0 + 190, mid_y, x0 + 60, y0 + 60),
+           "0.1 0.4 0.8 rg %d %d m %d %d l %d %d l h f" % (x0 + 28, y0 + 28, x0 + 92, y0 + 52, x0 + 52, y0 + 92),
+           "Q",
+           "BT", "0 0 0 rg",
+           "/F2 28 Tf 0 1 -1 0 %d %.1f Tm (TOP) Tj" % (x0 + 50, mid_y - 30),
+           "/F2 16 Tf 0 1 -1 0 %d %d Tm (TOP LEFT) Tj" % (x0 + 118, y0 + 40),
+           "/F2 20 Tf 0 1 -1 0 %d %d Tm (%s) Tj" % (x0 + 230, y0 + 140, pdf_escape(ROTATED_TITLE)),
+           "/F1 14 Tf 0 1 -1 0 %d %d Tm (%s) Tj" % (x0 + 270, y0 + 140, pdf_escape(ROTATED_LINE)),
+           "ET"]
+    return ("\n".join(out) + "\n").encode("ascii")
+
+
 def build_pdf():
     objects = []  # index i holds object number i + 1
 
@@ -111,6 +185,18 @@ def build_pdf():
                     "/Resources << /Font << /F1 %d 0 R /F2 %d 0 R >> >> /Contents %d 0 R >>"
                     % (pages, PAGE_WIDTH, PAGE_HEIGHT, font_regular, font_bold, content)).encode("ascii"))
         page_ids.append(page)
+    stream = figure_stream()
+    content = add(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"endstream")
+    page = add(("<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %d %d] "
+                "/Resources << /Font << /F1 %d 0 R /F2 %d 0 R >> >> /Contents %d 0 R >>"
+                % (pages, PAGE_WIDTH, PAGE_HEIGHT, font_regular, font_bold, content)).encode("ascii"))
+    page_ids.append(page)
+    stream = rotated_stream()
+    content = add(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"endstream")
+    page = add(("<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %d %d] /CropBox [%d %d %d %d] /Rotate 90 "
+                "/Resources << /Font << /F1 %d 0 R /F2 %d 0 R >> >> /Contents %d 0 R >>"
+                % ((pages, PAGE_WIDTH, PAGE_HEIGHT) + ROTATED_CROP + (font_regular, font_bold, content))).encode("ascii"))
+    page_ids.append(page)
     objects[catalog - 1] = ("<< /Type /Catalog /Pages %d 0 R >>" % pages).encode("ascii")
     objects[pages - 1] = ("<< /Type /Pages /Kids [%s] /Count %d >>"
                           % (" ".join("%d 0 R" % p for p in page_ids), len(page_ids))).encode("ascii")
@@ -135,7 +221,7 @@ def main():
     data = build_pdf()
     with open(path, "wb") as f:
         f.write(data)
-    print("wrote %s (%d bytes, %d pages)" % (path, len(data), len(PAGES)))
+    print("wrote %s (%d bytes, %d pages)" % (path, len(data), len(PAGES) + 2))
 
 
 if __name__ == "__main__":

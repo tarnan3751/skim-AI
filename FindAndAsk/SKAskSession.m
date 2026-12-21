@@ -20,6 +20,13 @@
 #import "SKAskRetryPolicy.h"
 #import "SKAskStreamAccumulator.h"
 #import "SKAskClaudeClient.h"
+#import "SKAskPageImagePolicy.h"
+#import "SKAskPageRenderer.h"
+
+// Page images of one request, raw JPEG bytes (about 1.33 times that in the
+// base64 body). Six 1400-pixel pages are normally 1 to 3 MB; this only stops
+// pathological pages from pushing the request towards the API's size limit.
+static const NSUInteger SKAskMaximumPageImageBytes = 12 * 1024 * 1024;
 
 // SKAskErrorDomain is defined in SKAskErrors.m (a pure Foundation file) so
 // that the command-line tests can link it.
@@ -101,6 +108,8 @@ static NSString *SKAskErrorSummary(NSError *error) {
     NSArray<SKAskChunk *> *_documentChunks;
     NSUInteger _retryCount;
     BOOL _deliveredUpdate;           // the delegate has seen part of this answer
+    NSArray<NSNumber *> *_imagePageIndexes; // page images sent with this question (kept for retries)
+    NSArray<NSString *> *_imagePageLabels;
     SKAskClaudeClient *_client;
     SKAskStreamAccumulator *_accumulator;
 
@@ -263,6 +272,8 @@ static NSString *SKAskErrorSummary(NSError *error) {
     _documentChunks = nil;
     _retryCount = 0;
     _deliveredUpdate = NO;
+    _imagePageIndexes = nil;
+    _imagePageLabels = nil;
     [_client cancel];
     _client = nil;
     _accumulator = nil;
@@ -395,26 +406,95 @@ static NSString *SKAskErrorSummary(NSError *error) {
         // Nothing matched ("what is this about?", a question of stopwords):
         // send the opening of the document (title, abstract, contents)
         // rather than no passages at all.
-        if ([chunks count] == 0)
+        NSArray<NSNumber *> *rankedPages = [SKAskPageImagePolicy rankedPageIndexesForRetrievedChunks:retrieved];
+        NSArray<NSNumber *> *keywordPages = [SKAskPageImagePolicy keywordPageIndexesForRetrievedChunks:retrieved];
+        NSUInteger topHitPage = [SKAskPageImagePolicy topHitPageIndexForRetrievedChunks:retrieved];
+        if ([chunks count] == 0) {
             [chunks addObjectsFromArray:[index leadingChunksWithinTokenBudget:budget]];
+            NSMutableArray *leadingPages = [NSMutableArray array];
+            for (SKAskChunk *chunk in chunks) {
+                NSNumber *chunkPage = [NSNumber numberWithUnsignedInteger:[chunk pageIndex]];
+                if ([leadingPages containsObject:chunkPage] == NO)
+                    [leadingPages addObject:chunkPage];
+            }
+            rankedPages = leadingPages;
+            keywordPages = @[];
+            topHitPage = NSNotFound;
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf sendQuestion:question chunks:chunks readerPageLabel:pageLabel focus:focus generation:generation];
+            [weakSelf sendQuestion:question chunks:chunks rankedPages:rankedPages keywordPages:keywordPages topHitPage:topHitPage index:index readerPage:page readerPageLabel:pageLabel focus:focus generation:generation];
         });
     });
 }
 
 #pragma mark Asking
 
-- (void)sendQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks readerPageLabel:(NSString *)pageLabel focus:(SKAskRetrievalFocus)focus generation:(NSUInteger)generation {
+- (void)sendQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks rankedPages:(NSArray<NSNumber *> *)rankedPages keywordPages:(NSArray<NSNumber *> *)keywordPages topHitPage:(NSUInteger)topHitPage index:(SKAskDocumentIndex *)index readerPage:(NSUInteger)readerPage readerPageLabel:(NSString *)pageLabel focus:(SKAskRetrievalFocus)focus generation:(NSUInteger)generation {
     if (generation != _generation)
         return;
 
     // Retrieval returns document order; keep it, the order of the documents
     // is the order of document_index in citations.
     NSArray<SKAskChunk *> *documentChunks = [SKAskRequestBuilder documentChunksForChunks:chunks];
+    SKAskSessionLog(@"retrieved %lu passages (focus %ld, reader page %@, style %ld)",
+                    (unsigned long)[documentChunks count], (long)focus, pageLabel ?: @"-",
+                    (long)[SKAskRequestBuilder answerStyleForQuestion:question]);
+
+    // Page images: decided now, rendered on the main thread one page per
+    // run loop turn (still in the Retrieving state), then sent. Images come
+    // on top of the text budget; the passages are not reduced for them.
+    SKAskPageImageSelection *selection = [SKAskPageImagePolicy selectionForQuestion:question
+                                                                  rankedPageIndexes:rankedPages
+                                                                 keywordPageIndexes:keywordPages
+                                                                    topHitPageIndex:topHitPage
+                                                                   currentPageIndex:readerPage
+                                                                          pageCount:[index pageCount]
+                                                                   textLengthOfPage:^NSUInteger(NSUInteger pageIndex) { return [index textLengthOfPageAtIndex:pageIndex]; }
+                                                                               mode:[SKAskSettings pageImagesMode]];
+    NSMutableArray<SKAskPageImage *> *images = [NSMutableArray array];
+    if ([[selection pageIndexes] count] == 0) {
+        [self sendQuestion:question documentChunks:documentChunks readerPageLabel:pageLabel pageImages:images selection:selection generation:generation];
+        return;
+    }
+    [self renderPageImageAtPosition:0 selection:selection index:index images:images bytes:0 question:question documentChunks:documentChunks readerPageLabel:pageLabel generation:generation];
+}
+
+- (void)renderPageImageAtPosition:(NSUInteger)position selection:(SKAskPageImageSelection *)selection index:(SKAskDocumentIndex *)index images:(NSMutableArray<SKAskPageImage *> *)images bytes:(NSUInteger)bytes question:(NSString *)question documentChunks:(NSArray<SKAskChunk *> *)documentChunks readerPageLabel:(NSString *)pageLabel generation:(NSUInteger)generation {
+    __weak SKAskSession *weakSelf = self;
+    // One page per turn of the main queue, so events are handled in between;
+    // a cancel, a new question or a document change bumps the generation
+    // and the next turn stops.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SKAskSession *strongSelf = weakSelf;
+        if (strongSelf == nil || generation != strongSelf->_generation)
+            return;
+        NSArray<NSNumber *> *pages = [selection pageIndexes];
+        if (position >= [pages count]) {
+            [strongSelf sendQuestion:question documentChunks:documentChunks readerPageLabel:pageLabel pageImages:images selection:selection generation:generation];
+            return;
+        }
+        NSUInteger pageIndex = [[pages objectAtIndex:position] unsignedIntegerValue];
+        NSUInteger total = bytes;
+        PDFDocument *document = strongSelf->_document;
+        // the index was built from this document; a page count mismatch means it changed under us
+        NSData *data = document && [document pageCount] == [index pageCount] ? [SKAskPageRenderer JPEGDataForPageAtIndex:pageIndex ofDocument:document] : nil;
+        if ([data length] > 0 && total + [data length] <= SKAskMaximumPageImageBytes) {
+            [images addObject:[[SKAskPageImage alloc] initWithPageIndex:pageIndex pageLabel:[index labelForPageIndex:pageIndex] ?: @"" JPEGData:data]];
+            total += [data length];
+        } else {
+            // a page that fails to render (or would make the request too big) is skipped
+            SKAskSessionLog(@"page image %lu skipped (%lu bytes)", (unsigned long)pageIndex, (unsigned long)[data length]);
+        }
+        [strongSelf renderPageImageAtPosition:position + 1 selection:selection index:index images:images bytes:total question:question documentChunks:documentChunks readerPageLabel:pageLabel generation:generation];
+    });
+}
+
+- (void)sendQuestion:(NSString *)question documentChunks:(NSArray<SKAskChunk *> *)documentChunks readerPageLabel:(NSString *)pageLabel pageImages:(NSArray<SKAskPageImage *> *)images selection:(SKAskPageImageSelection *)selection generation:(NSUInteger)generation {
+    if (generation != _generation)
+        return;
     NSString *model = [SKAskSettings model];
     NSError *error = nil;
-    NSData *body = [SKAskRequestBuilder requestDataForQuestion:question chunks:documentChunks previousAnswers:_answers model:model readerPageLabel:pageLabel error:&error];
+    NSData *body = [SKAskRequestBuilder requestDataForQuestion:question chunks:documentChunks previousAnswers:_answers model:model readerPageLabel:pageLabel pageImages:images error:&error];
     if (body == nil) {
         [self failWithError:[SKAskErrors errorWithCode:SKAskErrorAPI
                                            description:NSLocalizedString(@"The question could not be sent.", @"Find and Ask error description")
@@ -423,9 +503,20 @@ static NSString *SKAskErrorSummary(NSError *error) {
                  generation:generation];
         return;
     }
-    SKAskSessionLog(@"retrieved %lu passages (focus %ld, reader page %@, style %ld, model %@, %lu bytes)",
-                    (unsigned long)[documentChunks count], (long)focus, pageLabel ?: @"-",
-                    (long)[SKAskRequestBuilder answerStyleForQuestion:question], model, (unsigned long)[body length]);
+    NSMutableArray *indexes = [NSMutableArray array], *labels = [NSMutableArray array];
+    NSUInteger imageBytes = 0;
+    for (SKAskPageImage *image in images) {
+        [indexes addObject:[NSNumber numberWithUnsignedInteger:[image pageIndex]]];
+        [labels addObject:[image pageLabel]];
+        imageBytes += [[image JPEGData] length];
+    }
+    // pages: zero-based indexes; labels: as shown to the user; never the image data
+    SKAskSessionLog(@"page images rule=%@ pages=%@ labels=%@ bytes=%lu", [selection ruleDescription],
+                    [indexes count] > 0 ? [indexes componentsJoinedByString:@","] : @"-",
+                    [labels count] > 0 ? [labels componentsJoinedByString:@","] : @"-", (unsigned long)imageBytes);
+    SKAskSessionLog(@"request body: model %@, %lu bytes", model, (unsigned long)[body length]);
+    _imagePageIndexes = [indexes copy];
+    _imagePageLabels = [labels copy];
     _requestBody = body;
     _documentChunks = documentChunks;
     [self startAttemptForGeneration:generation];
@@ -442,6 +533,8 @@ static NSString *SKAskErrorSummary(NSError *error) {
     }
 
     _accumulator = [[SKAskStreamAccumulator alloc] initWithDocumentChunks:_documentChunks];
+    [_accumulator setImagePageIndexes:_imagePageIndexes];
+    [_accumulator setImagePageLabels:_imagePageLabels];
     _client = [[SKAskClaudeClient alloc] init];
     SKAskClaudeClient *client = _client;
     [self setState:SKAskSessionStateWaiting];

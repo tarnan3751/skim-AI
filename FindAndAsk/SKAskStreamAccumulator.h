@@ -67,6 +67,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// The answer was cut off (stop_reason max_tokens or model_context_window_exceeded).
 @property (nonatomic, readonly, getter=isTruncated) BOOL truncated;
 
+/// Pages whose images were sent with this request; copied onto every
+/// snapshot and the final answer (SKAskAnswer.imagePageIndexes/Labels).
+@property (nonatomic, copy, nullable) NSArray<NSNumber *> *imagePageIndexes;
+@property (nonatomic, copy, nullable) NSArray<NSString *> *imagePageLabels;
+
 /// A snapshot of the answer so far.
 - (SKAskAnswer *)answerForQuestion:(NSString *)question complete:(BOOL)complete;
 

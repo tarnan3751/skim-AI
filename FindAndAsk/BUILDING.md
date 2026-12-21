@@ -121,9 +121,9 @@ to run it.
 
 CI runs an in-app self-test of the Find and Ask bar after building
 (step "Self-test" in the workflow). It drives the real bar of the built app
-through about 40 scenarios (short and long answers, follow-ups, Esc, Done,
+through about 48 scenarios (short and long answers, follow-ups, Esc, Done,
 swapping with the find bar, window resizing, citations, API errors and
-retries, key events and menu commands) against a local replay of the
+retries, key events and menu commands, page images) against a local replay of the
 Messages API, and prints to the job log what the bar did. The step never
 fails the job; its last line is `SKASK SELFTEST VERDICT: ...` (it starts
 with `ALL SCENARIOS PASSED` when every scenario passed).
@@ -155,8 +155,34 @@ build. The pieces:
   the app is launched with `-SKAskSelfTest YES`. It uses only the bar's
   public contract (`showFindAskBar`, view identifiers, `remove:`,
   `cancelOperation:`).
-- `FindAndAsk/Tests/selftest/selftest.pdf`: six pages, one topic per page,
-  made by `make_selftest_pdf.py`.
+- `FindAndAsk/Tests/selftest/selftest.pdf`: six text pages, one topic per
+  page, a seventh page that is a bar chart drawn with PDF path operators
+  (only a caption and axis labels as text), and an eighth page with
+  `/Rotate 90` and a crop box away from the origin (a one-line ferry notice,
+  "TOP" at the displayed top edge, an arrow to the displayed top left
+  corner, red bars outside the crop box that must never show), made
+  deterministically by `make_selftest_pdf.py`.
+
+Page images: the replay server logs, for every request,
+`IMAGES #n images=N [page=<label> bytes=<b> px=<w>x<h> long=<px> jpeg=ok|BAD] ...`
+(it decodes the base64, checks the JPEG magic bytes and reads the size from
+the SOF marker), and checks markers in the question: `SKEXPECT-PIX` (at
+least one image, at most 6, each a valid JPEG with a long edge of
+1300-1500 px, pages in order, none twice), `SKEXPECT-NOPIX` (none),
+`SKEXPECT-PIXPAGE-<label>` (that page among them) and
+`SKEXPECT-ONLYPIXPAGE-<label>` (exactly that page) and
+`SKEXPECT-LANDSCAPE-<label>` (that page's image is wider than high), as
+`REQ-EXPECT PASS|FAIL` lines. It saves every page image it receives as
+`received/<request>-page-<label>.jpg`; the script prints three of them
+(the figure page 7, the rotated page 8 and one text page), downscaled to
+600 px, as snapshots named `sent-<request>-page-<label>.jpg`, so a blank,
+mirrored, rotated or cropped rendering is visible in the log. The markers avoid the word "image" because the app treats it as a
+visual question. The self-test asks the server what it saw (`PIX` lines)
+and checks the footer "Pages shown to Claude" under the answer. Modes
+Always and Never are set by changing the `-SKAskPageImagesMode` launch
+argument in memory (the script starts the app with `-SKAskPageImagesMode 0`),
+so the self-test never stores a mode in the preferences, also when run on
+your own Mac (`MODE` lines).
 
 What it prints, in order: the summary table, every `FAIL` line, Auto Layout
 "Unable to simultaneously satisfy constraints" blocks, the full

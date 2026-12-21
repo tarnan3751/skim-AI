@@ -28,6 +28,8 @@
 #
 
 import argparse
+import base64
+import binascii
 import json
 import os
 import random
@@ -51,6 +53,10 @@ STATS = {"requests": 0, "check_failures": 0, "scenarios": {}}
 QUESTION_COUNTS = {}       # question key -> number of requests seen
 QUESTION_LAST_TIME = {}    # question key -> time of the previous request
 QUESTIONS_SEEN = []        # every question text, in order (for /count)
+QUESTION_IMAGES = {}       # question key -> page labels of the images in its latest request
+QUESTION_IMAGE_PROBLEMS = {}  # question key -> problems with those images (SKEXPECT-PIX... and validity)
+QUESTION_IMAGE_SIZES = {}  # question key -> ["<label>:<width>x<height>", ...] of its latest request
+SAVE_IMAGES_DIR = None     # --save-images: every received page image is written here
 COUNT_LOCK = threading.Lock()
 TAG_RE = re.compile(r"\[q-[A-Za-z0-9_-]+\]")
 
@@ -197,6 +203,23 @@ def check_request(handler, body_bytes):
                         problems.append("messages[%d].content[%d]: empty text block" % (i, j))
                     if role == "user" and block.get("citations"):
                         problems.append("messages[%d].content[%d]: text block with citations in a user message" % (i, j))
+                elif btype == "image":
+                    # page images (contract in PAGE-IMAGES.md): user message only,
+                    # base64 JPEG, introduced by a text block "Image of page <label>:"
+                    if role != "user":
+                        problems.append("messages[%d].content[%d]: image block in a %s message" % (i, j, role))
+                    if i != len(messages) - 1:
+                        problems.append("messages[%d].content[%d]: image block in an earlier turn (earlier turns are plain text)" % (i, j))
+                    src = block.get("source")
+                    if not isinstance(src, dict) or src.get("type") != "base64" or src.get("media_type") != "image/jpeg" or not isinstance(src.get("data"), str):
+                        problems.append("messages[%d].content[%d]: image source is not {type: base64, media_type: image/jpeg, data: str}" % (i, j))
+                    else:
+                        image = inspect_jpeg(src["data"])
+                        if image["error"]:
+                            problems.append("messages[%d].content[%d]: image data: %s" % (i, j, image["error"]))
+                    previous = content[j - 1] if j > 0 else None
+                    if not (isinstance(previous, dict) and previous.get("type") == "text" and IMAGE_INTRO_RE.match(previous.get("text") or "")):
+                        problems.append("messages[%d].content[%d]: image block not preceded by a text block \"Image of page <label>:\"" % (i, j))
                 else:
                     info.append("messages[%d].content[%d]: block type %s" % (i, j, btype))
         else:
@@ -216,7 +239,134 @@ def check_request(handler, body_bytes):
                 docs_after_text = True
         if docs_after_text:
             problems.append("document blocks come after the question text")
+        # order: documents, then (intro text, image) pairs, then the question
+        seen_image = False
+        for k, block in enumerate(last):
+            btype = block.get("type") if isinstance(block, dict) else None
+            if btype == "image":
+                seen_image = True
+            elif btype == "document" and seen_image:
+                problems.append("a document block comes after an image block")
+            elif btype == "text" and k < len(last) - 1 and not IMAGE_INTRO_RE.match(block.get("text") or ""):
+                info.append("text block %d of the last message is neither an image introduction nor the question" % k)
     return problems, info, body
+
+
+IMAGE_INTRO_RE = re.compile(r"^Image of page (.+):\s*$", re.S)
+JPEG_LONG_EDGE_BAND = (1300, 1500)   # the app renders a 1400 px long edge
+MAX_IMAGES = 6
+
+
+def jpeg_size(data):
+    """(width, height) from the first SOF marker of JPEG bytes, or None."""
+    i = 2
+    n = len(data)
+    while i + 4 <= n:
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker == 0xFF:          # fill byte
+            i += 1
+            continue
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        if marker in (0xD9, 0xDA):  # end of image or start of scan before any SOF
+            return None
+        length = (data[i + 2] << 8) | data[i + 3]
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if i + 9 > n:
+                return None
+            height = (data[i + 5] << 8) | data[i + 6]
+            width = (data[i + 7] << 8) | data[i + 8]
+            return width, height
+        i += 2 + length
+    return None
+
+
+def inspect_jpeg(b64):
+    """Decodes base64 JPEG data: {"bytes", "width", "height", "error"}."""
+    result = {"bytes": 0, "width": 0, "height": 0, "error": None, "data": b""}
+    try:
+        data = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        result["error"] = "not valid base64 (%s)" % exc
+        return result
+    result["bytes"] = len(data)
+    result["data"] = data
+    if not data.startswith(b"\xff\xd8\xff"):
+        result["error"] = "does not start with the JPEG magic bytes FF D8 FF (%s)" % binascii.hexlify(data[:4]).decode("ascii")
+        return result
+    size = jpeg_size(data)
+    if size is None:
+        result["error"] = "no SOF marker with the pixel size"
+        return result
+    result["width"], result["height"] = size
+    return result
+
+
+def extract_images(body):
+    """Page images of the last user message: [{"label", "bytes", "width", "height", "error"}]."""
+    images = []
+    if not isinstance(body, dict):
+        return images
+    messages = body.get("messages") or []
+    last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
+    content = last.get("content")
+    if not isinstance(content, list):
+        return images
+    for j, block in enumerate(content):
+        if not (isinstance(block, dict) and block.get("type") == "image"):
+            continue
+        previous = content[j - 1] if j > 0 else None
+        m = IMAGE_INTRO_RE.match(previous.get("text") or "") if isinstance(previous, dict) and previous.get("type") == "text" else None
+        src = block.get("source") if isinstance(block.get("source"), dict) else {}
+        info = inspect_jpeg(src.get("data") or "")
+        info["label"] = m.group(1).strip() if m else "?"
+        images.append(info)
+    return images
+
+
+def label_order_key(label):
+    return (0, int(label), label) if label.isdigit() else (1, 0, label)
+
+
+def image_expectation_problems(marker_text, images):
+    """Problems with the images for the SKEXPECT-PIX... markers in the question (empty: fine)."""
+    problems = []
+    labels = [im["label"] for im in images]
+    if re.search(r"SKEXPECT-NOPIX\b", marker_text):
+        if images:
+            problems.append("expected no page images, got %d (%s)" % (len(images), ", ".join(labels)))
+    if re.search(r"SKEXPECT-PIX\b", marker_text) or re.search(r"SKEXPECT-(ONLY)?PIXPAGE-|SKEXPECT-LANDSCAPE-", marker_text):
+        if not images:
+            problems.append("expected page images, got none")
+        if len(images) > MAX_IMAGES:
+            problems.append("%d images, at most %d allowed" % (len(images), MAX_IMAGES))
+        for im in images:
+            if im["error"]:
+                problems.append("page %s: %s" % (im["label"], im["error"]))
+            else:
+                long_edge = max(im["width"], im["height"])
+                if not (JPEG_LONG_EDGE_BAND[0] <= long_edge <= JPEG_LONG_EDGE_BAND[1]):
+                    problems.append("page %s: long edge %d px is outside %d-%d" % (im["label"], long_edge, JPEG_LONG_EDGE_BAND[0], JPEG_LONG_EDGE_BAND[1]))
+        if labels != sorted(labels, key=label_order_key):
+            problems.append("pages not in page order: %s" % ", ".join(labels))
+        if len(set(labels)) != len(labels):
+            problems.append("a page is sent more than once: %s" % ", ".join(labels))
+    for m in re.finditer(r"SKEXPECT-PIXPAGE-([A-Za-z0-9]+)", marker_text):
+        if m.group(1) not in labels:
+            problems.append("expected an image of page %s, got pages [%s]" % (m.group(1), ", ".join(labels)))
+    for m in re.finditer(r"SKEXPECT-LANDSCAPE-([A-Za-z0-9]+)", marker_text):
+        sized = [im for im in images if im["label"] == m.group(1) and not im["error"]]
+        if not sized:
+            problems.append("expected a landscape image of page %s, but it was not sent" % m.group(1))
+        elif sized[0]["width"] <= sized[0]["height"]:
+            problems.append("page %s is shown landscape, but its image is %dx%d (rotation ignored?)" % (m.group(1), sized[0]["width"], sized[0]["height"]))
+    m = re.search(r"SKEXPECT-ONLYPIXPAGE-([A-Za-z0-9]+)", marker_text)
+    if m and labels != [m.group(1)]:
+        problems.append("expected exactly the image of page %s, got pages [%s]" % (m.group(1), ", ".join(labels)))
+    return problems
 
 
 def extract_documents_and_question(body):
@@ -344,6 +494,42 @@ MARKDOWN_EDGE = [
     ("text", " and an unclosed **bold at the end"),
 ]
 
+def kestrel_answer(images):
+    """The answer for the figure page; like a real reply, it says which page
+    image it read (the app cannot link an image-only claim)."""
+    if images:
+        labels = [im["label"] for im in images]
+        pages = labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
+        lead = ("Looking at the image of page %s, the bar chart shows the monthly rainfall at Kestrel Bay. "
+                % pages if len(images) == 1 else
+                "Looking at the images of pages %s, the bar chart shows the monthly rainfall at Kestrel Bay. " % pages)
+        return [("text", lead + "The bars rise through the autumn and the tallest one is November, at about 160 mm."),
+                ("cite", "Kestrel Bay"),
+                ("text", " The driest months are June and July.")]
+    return [("text", "The text of the figure page only gives the caption: it is a chart of the monthly rainfall at Kestrel Bay."),
+            ("cite", "Kestrel Bay"),
+            ("text", " Without seeing the chart itself I cannot read the values of the bars.")]
+
+
+def page_list(images):
+    labels = [im["label"] for im in images]
+    return labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
+
+
+def ferry_answer(images):
+    lead = ("On the image of page%s %s, the notice is printed sideways on a landscape sheet. " % ("s" if len(images) > 1 else "", page_list(images))
+            if images else "")
+    return [("text", lead + "The Quillon ferry leaves the north jetty at quarter past every hour."),
+            ("cite", "Quillon")]
+
+
+def glance_answer(images):
+    lead = ("The image of page%s %s matches its text: " % ("s" if len(images) > 1 else "", page_list(images))
+            if images else "From the passages alone: ")
+    return [("text", lead + "the page explains why rye bread needs a sour starter, whose acidity keeps the crumb moist and firm."),
+            ("cite", "Rye bread")]
+
+
 REFUSAL_TEXT = [("text", "I can start to answer this, but")]
 MAX_TOKENS_TEXT = [("text", "The glacier page describes firn, abrasion, moraines and hanging valleys. In more detail, the first step is that snow which survives the summer is compressed into firn, and over decades")]
 STALL_TEXT = [("text", "The bakery opens at six, but the work begins at three, when the baker shapes the sourdough loaves that rose")]
@@ -370,6 +556,9 @@ SCENARIOS = {
     "MIDERRRETRY": "1st request: 200, message_start, thinking, then an overloaded error event; later: short answer",
     "HTML": "200 with content-type text/html and a captive-portal page (clear message, no retry expected)",
     "ALWAYS529": "HTTP 529 on every request (the driver cancels during the retry wait)",
+    "KESTREL": "short answer about the rainfall chart on the figure page; mentions the pages whose images were sent",
+    "GLANCE": "short answer about the reader's page; its name shares no word with any page (so it adds nothing to retrieval)",
+    "FERRY": "short answer about the rotated ferry notice (page 8); mentions the pages whose images were sent",
 }
 
 
@@ -449,7 +638,13 @@ class Handler(BaseHTTPRequestHandler):
             needle = (query.get("contains") or [""])[0]
             with COUNT_LOCK:
                 count = sum(1 for q in QUESTIONS_SEEN if needle and needle in q)
-            data = json.dumps({"contains": needle, "count": count}).encode("utf-8")
+                key = next((k for k in QUESTION_IMAGES if needle and needle in k), None)
+                images = QUESTION_IMAGES.get(key) if key is not None else None
+                image_problems = QUESTION_IMAGE_PROBLEMS.get(key) if key is not None else None
+                image_sizes = QUESTION_IMAGE_SIZES.get(key) if key is not None else None
+            # images: page labels of the images in the latest request for the question
+            data = json.dumps({"contains": needle, "count": count, "images": images or [],
+                               "image_problems": image_problems or [], "image_sizes": image_sizes or []}).encode("utf-8")
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(data)))
@@ -484,6 +679,7 @@ class Handler(BaseHTTPRequestHandler):
             QUESTION_LAST_TIME[key] = now
             QUESTIONS_SEEN.append(question or "")
         self.attempt = attempt
+        self.images = []
         nmsg = len(body.get("messages") or []) if isinstance(body, dict) else 0
         doc_titles = ",".join(str(d["title"]) for d in documents)
         log("REQUEST #%d %s %s from %s bytes=%d scenario=%s model=%s messages=%d documents=%d [%s] question=%r"
@@ -496,6 +692,34 @@ class Handler(BaseHTTPRequestHandler):
         doc_chars = sum(len(d["data"]) for d in documents)
         log("REQ-SUMMARY #%d effort=%s max_tokens=%s documents=%d doc_chars=%d last_user_text=%r"
             % (n, effort, max_tokens, len(documents), doc_chars, (question or "")[:120]))
+        images = extract_images(body)
+        self.images = images
+        log("IMAGES #%d images=%d%s" % (n, len(images), "".join(
+            " [page=%s bytes=%d px=%dx%d long=%d jpeg=%s]" % (im["label"], im["bytes"], im["width"], im["height"],
+                                                             max(im["width"], im["height"]), "ok" if not im["error"] else "BAD")
+            for im in images)))
+        image_problems = image_expectation_problems(question or "", images)
+        image_problems += ["page %s: %s" % (im["label"], im["error"]) for im in images if im["error"] and not re.search(r"SKEXPECT-(NO)?PIX", question or "")]
+        if SAVE_IMAGES_DIR:
+            for im in images:
+                if im["data"]:
+                    safe = re.sub(r"[^A-Za-z0-9_-]", "_", im["label"])[:20] or "x"
+                    path = os.path.join(SAVE_IMAGES_DIR, "%03d-page-%s.jpg" % (n, safe))
+                    try:
+                        with open(path, "wb") as f:
+                            f.write(im["data"])
+                    except OSError as exc:
+                        log("WARN could not save %s: %s" % (path, exc))
+        with COUNT_LOCK:
+            QUESTION_IMAGE_SIZES[key] = ["%s:%dx%d" % (im["label"], im["width"], im["height"]) for im in images]
+            QUESTION_IMAGES[key] = [im["label"] for im in images]
+            QUESTION_IMAGE_PROBLEMS[key] = image_problems
+        if re.search(r"SKEXPECT-(NO)?PIX|SKEXPECT-(ONLY)?PIXPAGE-|SKEXPECT-LANDSCAPE-", question or ""):
+            if image_problems:
+                for problem in image_problems:
+                    log("REQ-EXPECT FAIL #%d page images: %s" % (n, problem))
+            else:
+                log("REQ-EXPECT PASS #%d page images as expected: [%s]" % (n, ", ".join(im["label"] for im in images)))
         model = body.get("model") if isinstance(body, dict) else None
         # The expected answer style is marked in the question itself
         # (SKEXPECT-DEEP / SKEXPECT-BRIEF), so this check does not have to
@@ -651,6 +875,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if scenario in ("RETRY529", "RETRY429", "MIDERRRETRY"):
             scenario = "SHORT"
+        if scenario in ("KESTREL", "FERRY", "GLANCE"):
+            answer = {"KESTREL": kestrel_answer, "FERRY": ferry_answer, "GLANCE": glance_answer}[scenario]
+            sent = self.stream_answer(answer(self.images), citer, 1.5)
+            self.finish_stream("end_turn", sent // 4)
+            if self.cited:
+                log("CITED #%d %s" % (n, " ".join(self.cited)))
+            return
         if scenario == "SHORT":
             sent = self.stream_answer(SHORT_ANSWER, citer, 1.2)
             self.finish_stream("end_turn", sent // 4)
@@ -732,7 +963,7 @@ class V6Server(ThreadingHTTPServer):
 
 
 def main():
-    global LOG_FILE, SPEED
+    global LOG_FILE, SPEED, SAVE_IMAGES_DIR
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0] if __doc__ else None)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=0)
@@ -740,6 +971,7 @@ def main():
     ap.add_argument("--log")
     ap.add_argument("--speed", type=float, default=1.0, help="divide all delays by this (default 1.0)")
     ap.add_argument("--no-ipv6", action="store_true")
+    ap.add_argument("--save-images", metavar="DIR", help="write every received page image to DIR as <request>-page-<label>.jpg")
     ap.add_argument("--list", action="store_true", help="list the scenarios and exit")
     args = ap.parse_args()
 
@@ -749,6 +981,9 @@ def main():
         return 0
 
     SPEED = max(args.speed, 0.01)
+    if args.save_images:
+        os.makedirs(args.save_images, exist_ok=True)
+        SAVE_IMAGES_DIR = args.save_images
     if args.log:
         LOG_FILE = open(args.log, "a", encoding="utf-8")
 

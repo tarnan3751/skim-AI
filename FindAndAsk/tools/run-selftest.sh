@@ -68,7 +68,7 @@ APP_STATUS="?"
 # ---------------------------------------------------------------- replay server
 if [ -z "$VERDICT" ]; then
     say "starting the replay server ($(python3 --version 2>&1))"
-    python3 "$SERVER" --port 0 --port-file "$OUT/port" --log "$REPLAY_LOG" > "$OUT/replay-stdout.log" 2>&1 &
+    python3 "$SERVER" --port 0 --port-file "$OUT/port" --log "$REPLAY_LOG" --save-images "$OUT/received" > "$OUT/replay-stdout.log" 2>&1 &
     SERVER_PID=$!
     PORT=""
     for _ in $(seq 1 30); do
@@ -115,12 +115,16 @@ if [ -z "$VERDICT" ]; then
     # warnings among them) also go to stderr, as under Xcode.
     # The -SU* keys keep Sparkle quiet, -SKLastVersionLaunched skips the
     # release notes window, the persistence keys skip window restoration.
+    # -SKAskPageImagesMode 0 runs with page images in Automatic whatever is
+    # stored; scenarios that need Always or Never change this launch argument
+    # in memory, so the self-test never writes the mode to the preferences.
     OS_ACTIVITY_DT_MODE=YES "$BIN" "$OUT/selftest.pdf" \
         -SKAskSelfTest YES \
         -SKAskTestEndpoint "http://127.0.0.1:$PORT/v1/messages" \
         -SKAskSelfTestOutput "$OUT/snapshots" \
         -SKAskSelfTestPDF "$OUT/selftest.pdf" \
         -SKAskSelfTestTimeout "$APP_TIMEOUT" \
+        -SKAskPageImagesMode 0 \
         ${ONLY_ARGS[@]+"${ONLY_ARGS[@]}"} \
         -SUEnableAutomaticChecks NO -SUHasLaunchedBefore YES -SUAutomaticallyUpdate NO -SUSendProfileInfo NO \
         -SKLastVersionLaunched 99999 -SKReopenLastOpenFiles 0 \
@@ -212,6 +216,10 @@ grep -aE '^SKASK-SELFTEST t=[0-9.]+ FAIL ' "$SELFTEST_LINES" || echo "(no FAIL l
 grep -aE 'REQ-(CHECK|EXPECT) FAIL' "$REPLAY_LOG" || echo "(no request-format or effort/max_tokens problems found by the replay server)"
 grep -aE ' probe ' "$SELFTEST_LINES" || true
 
+section "Page images (what the replay server received, and the self-test's checks)"
+grep -aE ' IMAGES #| REQ-EXPECT (PASS|FAIL) #[0-9]+ page images' "$REPLAY_LOG" || echo "(no IMAGES lines)"
+grep -aE '^SKASK-SELFTEST t=[0-9.]+ (PIX|MODE) ' "$SELFTEST_LINES" || echo "(no PIX/MODE lines)"
+
 section "Auto Layout conflicts"
 CONFLICTS=$(grep -ac 'Unable to simultaneously satisfy constraints' "$APP_ERR" 2>/dev/null || true)
 CONFLICTS=${CONFLICTS:-0}
@@ -265,9 +273,32 @@ fi
 [ -s "$OUT/screencapture.log" ] && { echo "----- screencapture -----"; cat "$OUT/screencapture.log"; }
 
 section "Snapshots (base64)"
-# at most about 500 KB of images in all (about 680 KB of base64), in name order
+# Page images as Claude received them (saved by the replay server as
+# received/<request>-page-<label>.jpg): the figure page 7, the rotated page 8
+# and one ordinary text page, downscaled to about 600 px, printed as
+# sent-<request>-page-<label>.jpg. A blank, mirrored, upside-down, wrongly
+# rotated or cropped rendering shows at a glance.
+mkdir -p "$OUT/sent"
+pick_received() { # pattern
+    ls "$OUT"/received/$1 2>/dev/null | head -1
+}
+for SRC in "$(pick_received '*-page-7.jpg')" "$(pick_received '*-page-8.jpg')" \
+           "$(ls "$OUT"/received/*-page-[1-6].jpg 2>/dev/null | head -1)"; do
+    [ -n "$SRC" ] && [ -f "$SRC" ] || continue
+    DST="$OUT/sent/sent-$(basename "$SRC")"
+    if command -v sips > /dev/null 2>&1; then
+        limit 20 sips -Z 600 -s format jpeg -s formatOptions 35 "$SRC" --out "$DST" > /dev/null 2>&1 || rm -f "$DST"
+    elif [ "$(wc -c < "$SRC" | tr -d ' ')" -le 60000 ]; then
+        cp "$SRC" "$DST"
+    fi
+    [ -f "$DST" ] || echo "(could not downscale $(basename "$SRC"))"
+done
+[ -n "$(ls "$OUT"/received/*.jpg 2>/dev/null | head -1)" ] || echo "(the replay server received no page images)"
+
+# at most about 500 KB of images in all (about 680 KB of base64): the real
+# screen capture first, then the page images, then the in-app snapshots
 BUDGET=500000
-for F in "$OUT"/snapshots/*.jpg "$OUT"/snapshots/*.png; do
+for F in "$OUT"/snapshots/99-*.jpg "$OUT"/sent/*.jpg "$OUT"/snapshots/[0-8]*.jpg "$OUT"/snapshots/*.png; do
     [ -f "$F" ] || continue
     SIZE=$(wc -c < "$F" | tr -d ' ')
     if [ "$SIZE" -gt "$BUDGET" ]; then

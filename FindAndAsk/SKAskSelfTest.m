@@ -49,7 +49,7 @@
 #define SKST_DEFAULT_TIMEOUT     540.0
 #define SKST_MAX_ANSWER_FRACTION 0.45
 #define SKST_TOLERANCE           0.5
-#define SKST_MAX_SNAPSHOTS       7
+#define SKST_MAX_SNAPSHOTS       8
 #define SKST_SNAPSHOT_WIDTH      720.0
 #define SKST_MIN_STRIP_WIDTH     260.0
 
@@ -59,6 +59,10 @@ static NSString * const SKSTPDFKey = @"SKAskSelfTestPDF";
 static NSString * const SKSTTimeoutKey = @"SKAskSelfTestTimeout";
 static NSString * const SKSTOnlyKey = @"SKAskSelfTestOnly";
 static NSString * const SKSTEndpointKey = @"SKAskTestEndpoint";
+// page images (PAGE-IMAGES.md): the mode's user-defaults key, 0 Automatic, 1 Always, 2 Never
+static NSString * const SKSTPageImagesModeKey = @"SKAskPageImagesMode";
+// the footer under an answer listing the pages whose images were sent
+static NSString * const SKSTPageFooterText = @"Pages shown to Claude";
 
 // contract identifiers
 static NSString * const SKSTBarID = @"SKAskBar";
@@ -244,11 +248,16 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 // the current answer's text is arriving (not only the question and status lines)
 @property (nonatomic) BOOL answerGrowing;
 @property (nonatomic) NSUInteger minLengthSinceAsk;
+// page images: what the replay server saw for the last question
+@property (nonatomic, copy) NSArray<NSString *> *serverImages;
+@property (nonatomic, copy) NSArray<NSString *> *serverImageProblems;
+@property (nonatomic, copy) NSArray<NSString *> *serverImageSizes;   // "<label>:<w>x<h>"
+@property (nonatomic) BOOL modeChanged;
 @end
 
 @implementation SKAskSelfTest
 
-@synthesize scenarios, scenarioIndex, stepIndex, generation, sampleTimer, waitTimer, finishing, outputDirectory, window, windowController, lastBarSuperview, sampling, sampleNumber, lastViewLines, expectBar, refBarTop, refStripTop, streaming, streamAreaTop, streamAreaHeight, streamPDFTop, streamSplitTop, baselineSplitFrame, baselinePDFFrame, baselineInsetTop, hasBaseline, failRepeats, totalFailLines, totalPassLines, exceptionCount, snapshotCount, modalSince, idleAskTitle, lengthBeforeAsk, askTime, lastTextLength, lastTextChange, sawBusyTitle, settleCount, settleRect, transcriptLengthAtClose, probesPending, originalWindowFrame, secondWindow, windowResizeCount, windowMoveCount, streamWindowFrame, streamSuperviewSize, observingWindow, askCounter, lastAskTag, serverCount, countInFlight, scenarioCounter, keyWasBusy, keyBarWasShown, keyPath, areaHeightAtClose, lastSampleBody, answerWaitTimeouts, tookTimeoutSnapshot, answerGrowing, minLengthSinceAsk;
+@synthesize scenarios, scenarioIndex, stepIndex, generation, sampleTimer, waitTimer, finishing, outputDirectory, window, windowController, lastBarSuperview, sampling, sampleNumber, lastViewLines, expectBar, refBarTop, refStripTop, streaming, streamAreaTop, streamAreaHeight, streamPDFTop, streamSplitTop, baselineSplitFrame, baselinePDFFrame, baselineInsetTop, hasBaseline, failRepeats, totalFailLines, totalPassLines, exceptionCount, snapshotCount, modalSince, idleAskTitle, lengthBeforeAsk, askTime, lastTextLength, lastTextChange, sawBusyTitle, settleCount, settleRect, transcriptLengthAtClose, probesPending, originalWindowFrame, secondWindow, windowResizeCount, windowMoveCount, streamWindowFrame, streamSuperviewSize, observingWindow, askCounter, lastAskTag, serverCount, countInFlight, scenarioCounter, keyWasBusy, keyBarWasShown, keyPath, areaHeightAtClose, lastSampleBody, answerWaitTimeouts, tookTimeoutSnapshot, answerGrowing, minLengthSinceAsk, serverImages, serverImageProblems, serverImageSizes, modeChanged;
 
 #pragma mark Activation
 
@@ -334,6 +343,8 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
         [weakSelf abortRunWithReason:@"overall timeout"];
     });
 
+    SKSTOriginalModeArgument = SKSTArgument(SKSTPageImagesModeKey);
+    SKSTLog(@"ENV page images mode at launch: argument %@, user defaults %@", SKSTOriginalModeArgument ?: @"(none)", [[NSUserDefaults standardUserDefaults] objectForKey:SKSTPageImagesModeKey] ?: @"(unset)");
     [self buildScenarios];
     [self filterScenarios];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -501,6 +512,8 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
     NSString *name = [scenario name];
     if ([self windowResizeCount] > 0 && [name rangeOfString:@"setup"].location == NSNotFound && [name rangeOfString:@"resize"].location == NSNotFound)
         [self fail:@"window-not-resized-by-the-bar" detail:[NSString stringWithFormat:@"%lu NSWindowDidResizeNotification(s) in this scenario; frame now %@", (unsigned long)[self windowResizeCount], NSStringFromRect([[self window] frame])]];
+    if ([self modeChanged])
+        [self restorePageImagesMode];
     [self logAnswerAreaConstraints];
     [self reportFailRepeats];
     [scenario setEnded:CFAbsoluteTimeGetCurrent()];
@@ -1811,6 +1824,12 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
         id json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
         id count = [json isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)json objectForKey:@"count"] : nil;
         [t setServerCount:[count respondsToSelector:@selector(integerValue)] ? [count integerValue] : -2];
+        id images = [json isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)json objectForKey:@"images"] : nil;
+        id problems = [json isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)json objectForKey:@"image_problems"] : nil;
+        [t setServerImages:[images isKindOfClass:[NSArray class]] ? images : nil];
+        [t setServerImageProblems:[problems isKindOfClass:[NSArray class]] ? problems : nil];
+        id sizes = [json isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)json objectForKey:@"image_sizes"] : nil;
+        [t setServerImageSizes:[sizes isKindOfClass:[NSArray class]] ? sizes : nil];
         if (error)
             SKSTLog(@"WARN count query failed: %@", [error localizedDescription]);
     }] resume];
@@ -2327,10 +2346,296 @@ static BOOL SKSTContains(NSString *text, NSString *fragment) {
     [steps addObject:[SKAskSelfTest action:@"refocus first window" run:^(SKAskSelfTest *t) { [[t window] makeKeyAndOrderFront:nil]; }]];
     [self addScenario:@"second-window" timeout:35.0 steps:steps];
 
+    [self buildPageImageScenarios];
+
     // close for good
     steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
     [steps addObjectsFromArray:[SKAskSelfTest closeWith:@"remove: (Done)" action:^(SKAskSelfTest *t) { [[t askController] remove:nil]; } expectClosed:YES]];
     [self addScenario:@"close" timeout:15.0 steps:steps];
+}
+
+#pragma mark Page images
+
+// The value of -SKAskPageImagesMode given at launch (run-selftest.sh passes 0), restored at the end.
+static id SKSTOriginalModeArgument = nil;
+
+// +[SKAskSettings pageImagesMode] looked up at run time, so that this file
+// does not depend on the new API to compile; -1 when it is not there.
+- (NSInteger)reportedPageImagesMode {
+    Class settings = NSClassFromString(@"SKAskSettings");
+    SEL selector = NSSelectorFromString(@"pageImagesMode");
+    if (settings == Nil || [settings respondsToSelector:selector] == NO)
+        return -1;
+    NSInteger (*function)(id, SEL) = (NSInteger (*)(id, SEL))[settings methodForSelector:selector];
+    return function ? function(settings, selector) : -1;
+}
+
+// Changes the mode in the launch-argument domain only. That domain is kept in
+// memory and outranks stored defaults, so nothing is written to the user's
+// preferences (not even on a developer's Mac), and a crash leaves nothing behind.
+- (BOOL)setPageImagesMode:(NSInteger)mode {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *arguments = [[defaults volatileDomainForName:NSArgumentDomain] mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (mode < 0)
+        [arguments removeObjectForKey:SKSTPageImagesModeKey];
+    else
+        [arguments setObject:[NSNumber numberWithInteger:mode] forKey:SKSTPageImagesModeKey];
+    @try {
+        [defaults removeVolatileDomainForName:NSArgumentDomain];
+        [defaults setVolatileDomain:arguments forName:NSArgumentDomain];
+    }
+    @catch (id exception) {
+        SKSTLog(@"WARN %@ changing the argument domain raised %@", [self scn], SKSTOneLine([exception description], 300));
+        return NO;
+    }
+    [self setModeChanged:YES];
+    id stored = [defaults objectForKey:SKSTPageImagesModeKey];
+    NSInteger read = [stored respondsToSelector:@selector(integerValue)] ? [stored integerValue] : -1;
+    NSInteger reported = [self reportedPageImagesMode];
+    SKSTLog(@"MODE %@ page images mode set to %ld in the argument domain (nothing stored); user defaults now read %@; +[SKAskSettings pageImagesMode] reports %ld", [self scn], (long)mode, stored ?: @"(unset)", (long)reported);
+    if (mode < 0)
+        return stored == nil;
+    return read == mode && (reported == mode || reported == -1);
+}
+
+- (void)restorePageImagesMode {
+    id original = SKSTOriginalModeArgument;
+    BOOL ok = [self setPageImagesMode:[original respondsToSelector:@selector(integerValue)] ? [original integerValue] : -1];
+    [self setModeChanged:NO];
+    SKSTLog(@"MODE %@ page images mode restored to the launch value %@: %@", [self scn], original ?: @"(none: Automatic)", ok ? @"ok" : @"NOT CONFIRMED");
+}
+
++ (SKSTStep)setMode:(NSInteger)mode name:(NSString *)name {
+    return [self action:[@"page images mode " stringByAppendingString:name] run:^(SKAskSelfTest *t) {
+        if ([t setPageImagesMode:mode] == NO)
+            [t skipScenario:[NSString stringWithFormat:@"could not set the page images mode to %@ (see the MODE line)", name]];
+    }];
+}
+
+- (void)goToPageIndex:(NSUInteger)index {
+    PDFView *pdf = [self pdfView];
+    PDFDocument *document = [pdf document];
+    PDFPage *page = index < [document pageCount] ? [document pageAtIndex:index] : nil;
+    if (page)
+        [pdf goToPage:page];
+    SKSTLog(@"STEP %@ go to page index %lu (%@): current page now %@ of %lu", [self scn], (unsigned long)index, page ? [page label] : @"no such page", [[pdf currentPage] label] ?: @"?", (unsigned long)[document pageCount]);
+}
+
++ (NSArray<SKSTStep> *)goToPageIndex:(NSUInteger)index {
+    return @[[self action:[NSString stringWithFormat:@"go to page index %lu", (unsigned long)index] run:^(SKAskSelfTest *t) { [t goToPageIndex:index]; }],
+             [self sleep:0.5]];
+}
+
+// expectation: "none", "some", "only:<label>" or "has:<label>"
++ (NSArray<SKSTStep> *)expectPageImages:(NSString *)expectation {
+    return @[
+        [self action:@"ask the replay server which page images the question carried" run:^(SKAskSelfTest *t) {
+            [t setServerCount:-1];
+            [t setServerImages:nil];
+            [t setServerImageProblems:nil];
+            [t setServerImageSizes:nil];
+            [t queryServerCount];
+        }],
+        [self wait:@"request count" timeout:6.0 required:NO until:^BOOL(SKAskSelfTest *t) { return [t countInFlight] == NO && [t serverCount] != -1; }],
+        [self action:@"check page images" run:^(SKAskSelfTest *t) { [t checkPageImages:expectation]; }]];
+}
+
+- (void)checkPageImages:(NSString *)expectation {
+    NSArray *labels = [self serverImages];
+    NSArray *problems = [self serverImageProblems];
+    NSString *list = [NSString stringWithFormat:@"[%@]", [labels componentsJoinedByString:@", "] ?: @""];
+    SKSTLog(@"PIX %@ requests=%ld images=%lu pages=%@ sizes=[%@] problems=%@ expected=%@ (%@)", [self scn], (long)[self serverCount], (unsigned long)[labels count], list, [[self serverImageSizes] componentsJoinedByString:@", "] ?: @"",
+            [problems count] ? [problems componentsJoinedByString:@"; "] : @"none", expectation, [self lastAskTag]);
+    if ([self serverCount] <= 0 || labels == nil) {
+        [self fail:@"page-images-server-answer" detail:[NSString stringWithFormat:@"no answer from the replay server about %@ (count %ld)", [self lastAskTag], (long)[self serverCount]]];
+        return;
+    }
+    // Page 7 is the figure page with very little text. In this small document
+    // every page is retrieved, and with semantic search every passage ranks,
+    // so rule 3 may attach it to any question: say so where it explains a FAIL.
+    NSString *sparseNote = [labels containsObject:@"7"] || [labels containsObject:@"8"] ? @" (7 and 8 are the sparse pages: rule 3 fired although the question is not about them)" : @"";
+    if ([expectation isEqualToString:@"none"]) {
+        [self check:[labels count] == 0 name:@"page-images-none" detail:[list stringByAppendingString:sparseNote]];
+        return;
+    }
+    [self check:[labels count] > 0 name:@"page-images-sent" detail:list];
+    [self check:[problems count] == 0 name:@"page-images-valid" detail:[problems count] ? [problems componentsJoinedByString:@"; "] : list];
+    if ([expectation hasPrefix:@"only:"]) {
+        NSString *label = [expectation substringFromIndex:5];
+        [self check:[labels isEqualToArray:@[label]] name:@"page-images-exactly-current-page" detail:[NSString stringWithFormat:@"%@, expected [%@]%@", list, label, sparseNote]];
+    } else if ([expectation hasPrefix:@"has:"]) {
+        NSString *label = [expectation substringFromIndex:4];
+        [self check:[labels containsObject:label] name:@"page-images-include-sparse-page" detail:[NSString stringWithFormat:@"%@, expected page %@ among them", list, label]];
+    }
+}
+
+// The image of a page shown landscape (/Rotate 90) must be wider than high.
+- (void)checkLandscapeImageOfPage:(NSString *)label {
+    NSString *size = nil;
+    for (NSString *item in [self serverImageSizes]) {
+        if ([item hasPrefix:[label stringByAppendingString:@":"]])
+            size = [item substringFromIndex:[label length] + 1];
+    }
+    NSArray *parts = [size componentsSeparatedByString:@"x"];
+    NSInteger width = [parts count] == 2 ? [[parts objectAtIndex:0] integerValue] : 0, height = [parts count] == 2 ? [[parts objectAtIndex:1] integerValue] : 0;
+    SKSTLog(@"PIX %@ image of page %@: %ld x %ld px", [self scn], label, (long)width, (long)height);
+    [self check:width > height && height > 0 name:@"page-image-landscape" detail:[NSString stringWithFormat:@"page %@ image %@ (the page is shown landscape)", label, size ?: @"not sent"]];
+    [self check:MAX(width, height) >= 1300 && MAX(width, height) <= 1500 name:@"page-image-long-edge" detail:[NSString stringWithFormat:@"%ld x %ld px, long edge expected about 1400", (long)width, (long)height]];
+}
+
+// Ranges of the links in the page footer of the last answer (after its question's tag).
+- (NSArray<NSValue *> *)pageFooterLinkRanges {
+    NSTextStorage *storage = [[self answerTextView] textStorage];
+    NSString *text = [storage string];
+    NSString *tag = [self lastAskTag];
+    NSRange tagRange = [tag length] > 0 ? [text rangeOfString:tag options:NSLiteralSearch | NSBackwardsSearch] : NSMakeRange(NSNotFound, 0);
+    NSUInteger start = tagRange.location == NSNotFound ? 0 : tagRange.location;
+    NSRange footer = [text rangeOfString:SKSTPageFooterText options:NSLiteralSearch | NSCaseInsensitiveSearch range:NSMakeRange(start, [text length] - start)];
+    NSMutableArray *ranges = [NSMutableArray array];
+    if (footer.location == NSNotFound)
+        return ranges;
+    [storage enumerateAttribute:NSLinkAttributeName inRange:NSMakeRange(footer.location, [storage length] - footer.location) options:0 usingBlock:^(id value, NSRange range, BOOL *stop) {
+        if (value)
+            [ranges addObject:[NSValue valueWithRange:range]];
+    }];
+    return ranges;
+}
+
+- (void)checkPageFooter:(BOOL)expected {
+    NSString *segment = [self currentExchangeText];
+    BOOL present = SKSTContains(segment, SKSTPageFooterText);
+    NSArray *links = [self pageFooterLinkRanges];
+    NSRange footer = [segment rangeOfString:SKSTPageFooterText options:NSLiteralSearch | NSCaseInsensitiveSearch];
+    SKSTLog(@"PIX %@ footer present=%d links=%lu text=%@", [self scn], present, (unsigned long)[links count], footer.location == NSNotFound ? @"-" : SKSTOneLine([segment substringFromIndex:footer.location], 160));
+    if (expected) {
+        [self check:present name:@"page-footer-shown" detail:[NSString stringWithFormat:@"\"%@\" in the answer; tail: %@", SKSTPageFooterText, SKSTTail(segment, 160)]];
+        [self check:[links count] > 0 name:@"page-footer-has-page-links" detail:[NSString stringWithFormat:@"%lu links", (unsigned long)[links count]]];
+    } else {
+        [self check:present == NO name:@"page-footer-absent" detail:SKSTTail(segment, 160)];
+    }
+}
+
+static NSString *SKSTDigits(NSString *string) {
+    NSString *digits = [[string componentsSeparatedByCharactersInSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]] componentsJoinedByString:@""];
+    return [digits length] > 0 ? digits : nil;
+}
+
+// Clicks a footer link to a page other than the current one (the last such link).
+- (void)clickPageFooterLink {
+    NSTextView *textView = [self answerTextView];
+    NSTextStorage *storage = [textView textStorage];
+    NSArray *links = [self pageFooterLinkRanges];
+    if ([links count] == 0) {
+        [self skipScenario:@"no page link in the footer of the last answer"];
+        return;
+    }
+    NSString *current = [[[self pdfView] currentPage] label];
+    NSRange chosen = [[links lastObject] rangeValue];
+    for (NSValue *value in [links reverseObjectEnumerator]) {
+        NSRange range = [value rangeValue];
+        if ([SKSTDigits([[storage string] substringWithRange:range]) isEqualToString:current] == NO) {
+            chosen = range;
+            break;
+        }
+    }
+    NSString *linkText = [[storage string] substringWithRange:chosen];
+    id link = [storage attribute:NSLinkAttributeName atIndex:chosen.location effectiveRange:NULL];
+    [self setKeyPath:SKSTDigits(linkText) ?: @""];
+    SKSTLog(@"STEP %@ clicking footer link \"%@\" (%@) at %lu; current page %@", [self scn], SKSTOneLine(linkText, 40), SKSTOneLine([link description], 80), (unsigned long)chosen.location, current ?: @"?");
+    [textView clickedOnLink:link atIndex:chosen.location];
+}
+
+- (void)buildPageImageScenarios {
+    // None of these questions or markers may contain a visual word except
+    // where intended: the client looks for words such as figure, chart,
+    // diagram or image (which is why the markers say PIX).
+    // The SKTEST-<NAME> token is also searched as a word (Kestrel, ferry):
+    // only the questions about pages 7 and 8 use those names.
+    NSString *ordinaryQ = @"SKTEST-SHORT SKEXPECT-NOPIX How many keepers lived at the lighthouse station?";
+    NSString *visualQ = @"SKTEST-KESTREL SKEXPECT-PIX What does the diagram of rainfall at Kestrel Bay show?";
+    NSString *currentQ = @"SKTEST-GLANCE SKEXPECT-ONLYPIXPAGE-3 What does this page say?";
+    NSString *sparseQ = @"SKTEST-KESTREL SKEXPECT-PIXPAGE-7 Which month was the wettest at Kestrel Bay?";
+    NSString *rotatedQ = @"SKTEST-FERRY SKEXPECT-PIXPAGE-8 SKEXPECT-LANDSCAPE-8 When does the Quillon ferry leave the north jetty?";
+    NSString *neverQ = @"SKTEST-KESTREL SKEXPECT-NOPIX What does the chart of rainfall at Kestrel Bay show?";
+    NSString *alwaysQ = @"SKTEST-SHORT SKEXPECT-PIX How many keepers lived at the lighthouse station?";
+    NSMutableArray *steps;
+
+    // ordinary question: no images, no footer
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
+    [steps addObjectsFromArray:[SKAskSelfTest goToPageIndex:0]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:ordinaryQ label:@"ordinary (no page images)" timeout:15.0]];
+    [steps addObjectsFromArray:[SKAskSelfTest expectPageImages:@"none"]];
+    [steps addObject:[SKAskSelfTest action:@"no page footer" run:^(SKAskSelfTest *t) { [t checkPageFooter:NO]; }]];
+    [self addScenario:@"pix-ordinary" timeout:40.0 steps:steps];
+
+    // visual question: images and the footer
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
+    [steps addObjectsFromArray:[SKAskSelfTest goToPageIndex:0]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:visualQ label:@"visual (page images)" timeout:15.0]];
+    [steps addObjectsFromArray:[SKAskSelfTest expectPageImages:@"some"]];
+    [steps addObject:[SKAskSelfTest action:@"page footer" run:^(SKAskSelfTest *t) {
+        [t checkPageFooter:YES];
+        [t logTranscript:@"visual answer"];
+        [t snapshot:@"answer-with-page-footer"];
+    }]];
+    [self addScenario:@"pix-visual" timeout:40.0 steps:steps];
+
+    // a link in that footer goes to its page
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObjectsFromArray:[SKAskSelfTest goToPageIndex:0]];
+    [steps addObject:[SKAskSelfTest action:@"click a page link in the footer" run:^(SKAskSelfTest *t) { [t clickPageFooterLink]; }]];
+    [steps addObject:[SKAskSelfTest sleep:1.2]];
+    [steps addObject:[SKAskSelfTest action:@"page after the click" run:^(SKAskSelfTest *t) {
+        NSString *now = [[[t pdfView] currentPage] label];
+        NSString *expected = [t keyPath];
+        SKSTLog(@"PIX %@ after the footer link: current page %@, link page %@", [t scn], now ?: @"?", [expected length] ? expected : @"(no number in the link text)");
+        if ([expected length] > 0)
+            [t check:[now isEqualToString:expected] name:@"page-footer-link-goes-to-page" detail:[NSString stringWithFormat:@"current page %@, link to page %@", now ?: @"?", expected]];
+        else
+            [t check:[now isEqualToString:@"1"] == NO name:@"page-footer-link-goes-to-page" detail:[NSString stringWithFormat:@"current page %@ (was 1)", now ?: @"?"]];
+        [t check:[t barIsInWindow] name:@"bar-still-shown-after-page-link" detail:@""];
+    }]];
+    [self addScenario:@"pix-footer-link" timeout:20.0 steps:steps];
+
+    // "this page" with the reader on page 3: exactly that page's image
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
+    [steps addObjectsFromArray:[SKAskSelfTest goToPageIndex:2]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:currentQ label:@"this page (page 3)" timeout:15.0]];
+    [steps addObjectsFromArray:[SKAskSelfTest expectPageImages:@"only:3"]];
+    [self addScenario:@"pix-reader-page" timeout:40.0 steps:steps];
+
+    // best passage on the figure page (very little text): its image
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
+    [steps addObjectsFromArray:[SKAskSelfTest goToPageIndex:0]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:sparseQ label:@"sparse figure page" timeout:15.0]];
+    [steps addObjectsFromArray:[SKAskSelfTest expectPageImages:@"has:7"]];
+    [self addScenario:@"pix-sparse-page" timeout:40.0 steps:steps];
+
+    // the rotated page (/Rotate 90, crop box not at the origin): its image, landscape
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
+    [steps addObjectsFromArray:[SKAskSelfTest goToPageIndex:0]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:rotatedQ label:@"rotated sparse page" timeout:15.0]];
+    [steps addObjectsFromArray:[SKAskSelfTest expectPageImages:@"has:8"]];
+    [steps addObject:[SKAskSelfTest action:@"landscape image" run:^(SKAskSelfTest *t) { [t checkLandscapeImageOfPage:@"8"]; }]];
+    [self addScenario:@"pix-rotated-page" timeout:40.0 steps:steps];
+
+    // mode Never with a visual question: no images
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
+    [steps addObjectsFromArray:[SKAskSelfTest goToPageIndex:0]];
+    [steps addObject:[SKAskSelfTest setMode:2 name:@"Never"]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:neverQ label:@"visual, mode Never" timeout:15.0]];
+    [steps addObjectsFromArray:[SKAskSelfTest expectPageImages:@"none"]];
+    [steps addObject:[SKAskSelfTest action:@"restore Automatic" run:^(SKAskSelfTest *t) { [t restorePageImagesMode]; }]];
+    [self addScenario:@"pix-mode-never" timeout:40.0 steps:steps];
+
+    // mode Always with an ordinary question: images
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
+    [steps addObjectsFromArray:[SKAskSelfTest goToPageIndex:0]];
+    [steps addObject:[SKAskSelfTest setMode:1 name:@"Always"]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:alwaysQ label:@"ordinary, mode Always" timeout:15.0]];
+    [steps addObjectsFromArray:[SKAskSelfTest expectPageImages:@"some"]];
+    [steps addObject:[SKAskSelfTest action:@"restore Automatic" run:^(SKAskSelfTest *t) { [t restorePageImagesMode]; }]];
+    [self addScenario:@"pix-mode-always" timeout:40.0 steps:steps];
 }
 
 #pragma mark Scenario helpers
@@ -2449,6 +2754,8 @@ static BOOL SKSTContains(NSString *text, NSString *fragment) {
     [self setFinishing:YES];
     [self cancelWait];
     [self setSampling:NO];
+    if ([self modeChanged])
+        [self restorePageImagesMode];
 
     NSUInteger pass = 0, fail = 0, timeout = 0, skip = 0, notRun = 0;
     SKSTWrite(@"SUMMARY-BEGIN");
