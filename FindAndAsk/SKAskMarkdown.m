@@ -67,10 +67,16 @@ static inline BOOL SKAskIsDigit(unichar c) {
         map[i] = position;
 }
 
-- (void)appendCharacter:(NSUInteger)i {
-    map[i] = [output length];
-    unichar c = chars[i];
-    [output appendString:[NSString stringWithCharacters:&c length:1]];
+// Appends chars[start..<end] as they are, in one go.
+- (void)appendCharactersFrom:(NSUInteger)start to:(NSUInteger)end {
+    if (end <= start)
+        return;
+    NSUInteger position = [output length];
+    NSUInteger i;
+    for (i = start; i < end; i++)
+        map[i] = position + (i - start);
+    NSString *run = [[NSString alloc] initWithCharacters:chars + start length:end - start];
+    [output appendString:run];
 }
 
 - (void)addSpan:(SKAskMarkdownSpanType)type from:(NSUInteger)start level:(NSUInteger)level {
@@ -79,12 +85,31 @@ static inline BOOL SKAskIsDigit(unichar c) {
         [mutableSpans addObject:[[SKAskMarkdownSpan alloc] initWithType:type range:NSMakeRange(start, end - start) level:level]];
 }
 
-// Renders **bold** and `code` in chars[start..<end]. `partialLine` is YES for
-// the last line of a streaming answer.
+static inline BOOL SKAskIsWordCharacter(unichar c) {
+    return [[NSCharacterSet alphanumericCharacterSet] characterIsMember:c];
+}
+
+// Whether the single * or _ at chars[i] can close an italic span opened by `marker`.
+static BOOL SKAskCanCloseItalic(const unichar *chars, NSUInteger i, NSUInteger start, NSUInteger end, unichar marker) {
+    if (chars[i] != marker || i == start || SKAskIsSpace(chars[i - 1]))
+        return NO;
+    if (marker == '*')
+        return (i + 1 >= end || chars[i + 1] != '*') && chars[i - 1] != '*';
+    return i + 1 >= end || SKAskIsWordCharacter(chars[i + 1]) == NO;
+}
+
+// Renders **bold**, *italic*, _italic_, `code` and [links](url) (as their text)
+// in chars[start..<end]. `partialLine` is YES for the last line of a
+// streaming answer.
 - (void)renderInlineFrom:(NSUInteger)start to:(NSUInteger)end partialLine:(BOOL)partialLine {
     NSUInteger i = start;
+    NSUInteger runStart = start; // literal characters not yet appended
     BOOL bold = NO;
     NSUInteger boldStart = 0;
+    unichar italicMarker = 0;
+    NSUInteger italicStart = 0;
+
+#define FLUSH_RUN() do { [self appendCharactersFrom:runStart to:i]; } while (0)
 
     while (i < end) {
         unichar c = chars[i];
@@ -95,34 +120,33 @@ static inline BOOL SKAskIsDigit(unichar c) {
                 j++;
             if (j < end && j > i + 1) {
                 // closed, non-empty code span
+                FLUSH_RUN();
                 map[i] = [output length];
                 NSUInteger codeStart = [output length];
-                NSUInteger k;
-                for (k = i + 1; k < j; k++)
-                    [self appendCharacter:k];
+                [self appendCharactersFrom:i + 1 to:j];
                 [self addSpan:SKAskMarkdownSpanTypeCode from:codeStart level:0];
                 map[j] = [output length];
-                i = j + 1;
+                i = runStart = j + 1;
                 continue;
             } else if (j >= end && partialLine) {
                 // still streaming: code to the end of the line, marker hidden
+                FLUSH_RUN();
                 map[i] = [output length];
                 NSUInteger codeStart = [output length];
-                NSUInteger k;
-                for (k = i + 1; k < end; k++)
-                    [self appendCharacter:k];
+                [self appendCharactersFrom:i + 1 to:end];
                 [self addSpan:SKAskMarkdownSpanTypeCode from:codeStart level:0];
-                i = end;
+                i = runStart = end;
                 continue;
             }
             // otherwise literal
         } else if (c == '*' && i + 1 < end && chars[i + 1] == '*') {
             if (bold) {
                 // closing marker
+                FLUSH_RUN();
                 [self mapFrom:i to:i + 2];
                 [self addSpan:SKAskMarkdownSpanTypeBold from:boldStart level:0];
                 bold = NO;
-                i += 2;
+                i = runStart = i + 2;
                 continue;
             } else if (i + 2 < end && SKAskIsSpace(chars[i + 2]) == NO) {
                 // opening marker: needs a closing ** after some text, with no space before it
@@ -136,32 +160,122 @@ static inline BOOL SKAskIsDigit(unichar c) {
                     j++;
                 }
                 if (closed || partialLine) {
+                    FLUSH_RUN();
                     [self mapFrom:i to:i + 2];
                     boldStart = [output length];
                     bold = YES;
-                    i += 2;
+                    i = runStart = i + 2;
                     continue;
                 }
             } else if (i + 2 == end && partialLine) {
                 // "**" at the very end of a streaming answer: probably an opening marker
+                FLUSH_RUN();
                 [self mapFrom:i to:i + 2];
-                i += 2;
+                i = runStart = i + 2;
                 continue;
             }
             // otherwise literal
         } else if (c == '*' && i + 1 == end && partialLine) {
-            // a lone trailing * may be half of a ** that is still arriving
+            // a lone trailing * may be half of a ** (or closes an italic) that is still arriving
+            FLUSH_RUN();
             [self mapFrom:i to:i + 1];
-            i++;
+            i = runStart = i + 1;
             continue;
+        } else if (c == '*' || c == '_') {
+            if (italicMarker == c && SKAskCanCloseItalic(chars, i, start, end, c)) {
+                FLUSH_RUN();
+                [self mapFrom:i to:i + 1];
+                [self addSpan:SKAskMarkdownSpanTypeItalic from:italicStart level:0];
+                italicMarker = 0;
+                i = runStart = i + 1;
+                continue;
+            } else if (italicMarker == 0 && i + 1 < end && SKAskIsSpace(chars[i + 1]) == NO && chars[i + 1] != c &&
+                       (c == '*' || i == start || SKAskIsWordCharacter(chars[i - 1]) == NO)) {
+                // opening marker: needs a closing marker later on the line
+                NSUInteger j = i + 2;
+                BOOL closed = NO;
+                while (j < end) {
+                    if (SKAskCanCloseItalic(chars, j, start, end, c)) {
+                        closed = YES;
+                        break;
+                    }
+                    j++;
+                }
+                if (closed || partialLine) {
+                    FLUSH_RUN();
+                    [self mapFrom:i to:i + 1];
+                    italicStart = [output length];
+                    italicMarker = c;
+                    i = runStart = i + 1;
+                    continue;
+                }
+            }
+            // otherwise literal
+        } else if (c == '[') {
+            // [text](url): only the text is shown
+            NSUInteger k = i + 1;
+            while (k < end && chars[k] != ']' && chars[k] != '[')
+                k++;
+            if (k < end && chars[k] == ']' && k > i + 1 && k + 1 < end && chars[k + 1] == '(') {
+                NSUInteger m = k + 2;
+                while (m < end && chars[m] != ')' && SKAskIsSpace(chars[m]) == NO)
+                    m++;
+                BOOL closed = m < end && chars[m] == ')';
+                if (closed || (partialLine && m == end)) {
+                    FLUSH_RUN();
+                    map[i] = [output length];
+                    [self renderInlineFrom:i + 1 to:k partialLine:NO];
+                    NSUInteger linkEnd = closed ? m + 1 : end;
+                    [self mapFrom:k to:linkEnd];
+                    i = runStart = linkEnd;
+                    continue;
+                }
+            }
+            // otherwise literal
         }
 
-        [self appendCharacter:i];
         i++;
     }
+    FLUSH_RUN();
+#undef FLUSH_RUN
 
+    if (italicMarker)
+        [self addSpan:SKAskMarkdownSpanTypeItalic from:italicStart level:0];
     if (bold)
         [self addSpan:SKAskMarkdownSpanTypeBold from:boldStart level:0];
+}
+
+// YES if chars[p..<end], the rest of the last line of a streaming answer, is
+// so far only the beginning of a block marker ("-", "##", "12.", "``"), which
+// would otherwise show as literal text until the rest of the marker arrives.
+static BOOL SKAskIsPartialBlockMarker(const unichar *chars, NSUInteger p, NSUInteger end, BOOL inFence) {
+    NSUInteger length = end - p;
+    if (length == 0)
+        return NO;
+    NSUInteger i;
+    if (length <= 2) {
+        for (i = p; i < end && chars[i] == '`'; i++) {}
+        if (i == end)
+            return YES;
+    }
+    if (inFence)
+        return NO;
+    unichar c = chars[p];
+    if (length == 1 && (c == '-' || c == '*' || c == '+'))
+        return YES;
+    if (c == '#') {
+        for (i = p; i < end && chars[i] == '#'; i++) {}
+        return i == end && length <= 6;
+    }
+    if (SKAskIsDigit(c)) {
+        for (i = p; i < end && SKAskIsDigit(chars[i]); i++) {}
+        if (i - p > 3)
+            return NO;
+        if (i < end && (chars[i] == '.' || chars[i] == ')'))
+            i++;
+        return i == end;
+    }
+    return NO;
 }
 
 // Renders one line, chars[start..<end], without its line break.
@@ -180,11 +294,14 @@ static inline BOOL SKAskIsDigit(unichar c) {
         return YES;
     }
 
+    if (partialLine && SKAskIsPartialBlockMarker(chars, p, end, inFence)) {
+        [self mapFrom:start to:end];
+        return NO;
+    }
+
     if (inFence) {
         NSUInteger codeStart = [output length];
-        NSUInteger i;
-        for (i = start; i < end; i++)
-            [self appendCharacter:i];
+        [self appendCharactersFrom:start to:end];
         [self addSpan:SKAskMarkdownSpanTypeCode from:codeStart level:0];
         return NO;
     }

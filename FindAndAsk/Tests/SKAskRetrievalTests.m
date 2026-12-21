@@ -236,3 +236,82 @@ SKASK_TEST(retrieval_performance_smoke) {
     SKAskAssertTrue(queryTime < 0.2);
     SKAskAssertTrue(buildTime < 30.0);
 }
+
+static BOOL SKAskResultHasPage(NSArray<SKAskRetrievedChunk *> *result, NSUInteger page) {
+    for (SKAskRetrievedChunk *retrieved in result) {
+        if ([[retrieved chunk] pageIndex] == page)
+            return YES;
+    }
+    return NO;
+}
+
+SKASK_TEST(retrieval_current_page_focus_takes_the_page_and_its_neighbours) {
+    NSDictionary *insertions = @{@150: @"The quokka protocol guarantees eventual consistency."};
+    SKAskDocumentIndex *index = SKAskKeywordIndex(SKAskRetrievalDocument(200, insertions));
+    // a question made of stopwords only: nothing matches by relevance
+    NSArray *plain = [index retrieveChunksForQuery:@"explain this page" tokenBudget:6000];
+    SKAskAssertEqualInt([plain count], 0);
+    NSArray *result = [index retrieveChunksForQuery:@"explain this page" tokenBudget:6000 currentPageIndex:40 focus:SKAskRetrievalFocusCurrentPage];
+    SKAskAssertTrue([result count] > 0);
+    SKAskAssertTrue(SKAskResultHasPage(result, 40));
+    SKAskAssertTrue(SKAskResultHasPage(result, 41));
+    SKAskAssertTrue(SKAskIsDocumentOrder(result));
+    SKAskAssertTrue(SKAskTokensOfResult(result) <= 6000);
+    // every chunk of page 40 is in (it is well under half the budget)
+    for (SKAskChunk *chunk in [index chunks]) {
+        if ([chunk pageIndex] == 40) {
+            BOOL found = NO;
+            for (SKAskRetrievedChunk *retrieved in result)
+                found = found || [retrieved chunk] == chunk;
+            SKAskAssertTrue(found);
+        }
+    }
+    // a strong match elsewhere still fits in the rest of the budget
+    NSArray *withHit = [index retrieveChunksForQuery:@"what does this page say about the quokka protocol" tokenBudget:6000 currentPageIndex:40 focus:SKAskRetrievalFocusCurrentPage];
+    SKAskAssertTrue(SKAskResultHasPage(withHit, 40));
+    SKAskAssertTrue(SKAskResultContainsText(withHit, @"quokka"));
+    // the reserved part stays within 70% of the budget
+    NSUInteger near = 0;
+    for (SKAskRetrievedChunk *retrieved in result)
+        near += [SKAskDocumentIndex estimatedTokenCountForString:[[retrieved chunk] text]];
+    SKAskAssertTrue(near <= (NSUInteger)(0.7 * 6000));
+    // no current page: General
+    SKAskAssertEqualInt([[index retrieveChunksForQuery:@"explain this page" tokenBudget:6000 currentPageIndex:NSNotFound focus:SKAskRetrievalFocusCurrentPage] count], 0);
+    SKAskAssertEqualInt([[index retrieveChunksForQuery:@"explain this page" tokenBudget:6000 currentPageIndex:5000 focus:SKAskRetrievalFocusCurrentPage] count], 0);
+}
+
+SKASK_TEST(retrieval_reader_page_is_only_a_hint_for_general_questions) {
+    // many weak matches, one strong one; the reader is on a weak one far away
+    NSMutableDictionary *insertions = [NSMutableDictionary dictionary];
+    NSUInteger page;
+    for (page = 30; page < 190; page += 5)
+        [insertions setObject:@"A lemur was mentioned once." forKey:[NSNumber numberWithUnsignedInteger:page]];
+    [insertions setObject:@"The lemur lemur lemur sleeps all day. Lemur habits are well studied." forKey:@20];
+    SKAskDocumentIndex *index = SKAskKeywordIndex(SKAskRetrievalDocument(200, insertions));
+    NSArray *result = [index retrieveChunksForQuery:@"lemur" tokenBudget:1500 currentPageIndex:150 focus:SKAskRetrievalFocusGeneral];
+    SKAskAssertTrue(SKAskResultContainsText(result, @"sleeps all day"));
+    SKAskAssertEqualInt([[SKAskResultWithRank(result, 0) chunk] pageIndex], 20);
+    SKAskAssertTrue(SKAskResultHasPage(result, 150));
+    NSArray *without = [index retrieveChunksForQuery:@"lemur" tokenBudget:1500 currentPageIndex:NSNotFound focus:SKAskRetrievalFocusGeneral];
+    SKAskAssertFalse(SKAskResultHasPage(without, 150));
+}
+
+SKASK_TEST(retrieval_whole_document_focus_reserves_the_opening) {
+    NSMutableDictionary *insertions = [NSMutableDictionary dictionaryWithObject:@"Our main finding concerns the quokka protocol." forKey:@120];
+    NSMutableArray *pages = [SKAskRetrievalDocument(200, insertions) mutableCopy];
+    [pages replaceObjectAtIndex:0 withObject:@"A Study of Marsupial Consensus. Abstract: we present a protocol."];
+    SKAskDocumentIndex *index = SKAskKeywordIndex(pages);
+    NSArray *result = [index retrieveChunksForQuery:@"main finding quokka" tokenBudget:6000 currentPageIndex:NSNotFound focus:SKAskRetrievalFocusWholeDocument];
+    SKAskAssertTrue(SKAskResultContainsText(result, @"Marsupial Consensus"));
+    SKAskAssertTrue(SKAskResultContainsText(result, @"quokka"));
+    SKAskAssertTrue(SKAskTokensOfResult(result) <= 6000);
+    SKAskAssertTrue(SKAskIsDocumentOrder(result));
+    NSUInteger opening = 0;
+    for (SKAskRetrievedChunk *retrieved in result) {
+        if ([[retrieved chunk] pageIndex] < 5)
+            opening += [SKAskDocumentIndex estimatedTokenCountForString:[[retrieved chunk] text]];
+    }
+    SKAskAssertTrue(opening <= (NSUInteger)(0.3 * 6000));
+    SKAskAssertEqualObjects([index labelForPageIndex:0], @"1");
+    SKAskAssertNil([index labelForPageIndex:200]);
+}

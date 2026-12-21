@@ -94,6 +94,9 @@ SKASK_TEST(index_page_labels) {
     SKAskAssertEqualObjects([[chunks objectAtIndex:0] pageLabel], @"iv");
     SKAskAssertEqualObjects([[chunks objectAtIndex:1] pageLabel], @"1");
     SKAskAssertEqualObjects([[chunks objectAtIndex:2] pageLabel], @"3");
+    SKAskAssertEqualObjects([index labelForPageIndex:0], @"iv");
+    SKAskAssertEqualObjects([index labelForPageIndex:2], @"3");
+    SKAskAssertNil([index labelForPageIndex:3]);
 }
 
 SKASK_TEST(index_semantic_search_with_fake_embedder) {

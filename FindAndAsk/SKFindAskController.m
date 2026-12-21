@@ -13,6 +13,7 @@
 #import "SKAskSettings.h"
 #import "SKAskErrors.h"
 #import "SKAskMarkdown.h"
+#import "SKAskAnswerAreaView.h"
 #import "SKTopBarView.h"
 #import "SKSearchFieldCell.h"
 #import "NSMenu_SKExtensions.h"
@@ -25,21 +26,78 @@
 #define MIN_FIELD_WIDTH     32.0
 #define BUTTON_FONT_SIZE    12.0
 #define MIN_BUTTON_WIDTH    44.0
+#define SPINNER_SIZE        16.0
+#define MIN_OPTIONS_WIDTH   32.0
+// below this width of the field the options button, then the spinner, give up their space
+#define COMFORTABLE_FIELD_WIDTH 120.0
 
 #define SHADOW_HEIGHT       4.0
+// The answer panel is at most this fraction of the content view's height...
 #define MAX_ANSWER_FRACTION 0.45
-#define ANSWER_INSET_WIDTH  4.0
-#define ANSWER_INSET_HEIGHT 6.0
-#define HEIGHT_ANIMATION_DURATION 0.15
-#define HEIGHT_ANIMATION_THRESHOLD 40.0
+// ...and never reaches past its bottom. Both limits, and the wanted height,
+// are below NSLayoutPriorityWindowSizeStayPut (500): nothing about the answer
+// panel may ever resize the window or the views of the window around it.
+#define ANSWER_HEIGHT_PRIORITY 490.0
+#define ANSWER_FITS_PRIORITY   495.0
+// At most this many renderings of a streaming answer per second
+#define RENDER_INTERVAL     (1.0 / 30.0)
 #define MAX_TOOLTIP_LENGTH  300
 
-static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:";
+#define BODY_FONT_SIZE      13.0
+#define LINE_SPACING        2.0
+#define PARAGRAPH_SPACING   6.0
+#define QUESTION_SPACING    16.0
+
+// API keys look like "sk-ant-api03-..."; anything shorter than this is a typo
+#define API_KEY_PREFIX      @"sk-ant-"
+#define MIN_API_KEY_LENGTH  20
+
+// Links in the transcript: this prefix and an index into linkTargets (a
+// citation to reveal, or a question to ask again).
+static NSString * const SKAskLinkPrefix = @"skim-find-and-ask:";
+
+// Where to create a key; the same domain the error messages name
+static NSString * const SKAskAPIKeysURLString = @"https://platform.claude.com/settings/keys";
+
+// Identifiers the self-test finds the views by (FindAndAsk/SKAskSelfTest.m)
+static NSString * const SKAskBarIdentifier = @"SKAskBar";
+static NSString * const SKAskStripIdentifier = @"SKAskStrip";
+static NSString * const SKAskQuestionFieldIdentifier = @"SKAskQuestionField";
+static NSString * const SKAskSpinnerIdentifier = @"SKAskSpinner";
+static NSString * const SKAskAskButtonIdentifier = @"SKAskAskButton";
+static NSString * const SKAskOptionsButtonIdentifier = @"SKAskOptionsButton";
+static NSString * const SKAskDoneButtonIdentifier = @"SKAskDoneButton";
+static NSString * const SKAskAnswerAreaIdentifier = @"SKAskAnswerArea";
+static NSString * const SKAskAnswerTextViewIdentifier = @"SKAskAnswerTextView";
+
+// Length of the longest common prefix of two attributed strings, characters
+// and attributes both, never splitting a composed character sequence.
+static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttributedString *newString) {
+    NSString *oldText = [oldString string];
+    NSString *newText = [newString string];
+    NSUInteger length = [[oldText commonPrefixWithString:newText options:NSLiteralSearch] length];
+    length = MIN(length, MIN([oldText length], [newText length]));
+    if (length > 0 && length < [newText length])
+        length = [newText rangeOfComposedCharacterSequenceAtIndex:length].location;
+    if (length > 0 && length < [oldText length])
+        length = MIN(length, [oldText rangeOfComposedCharacterSequenceAtIndex:length].location);
+    NSUInteger i = 0;
+    while (i < length) {
+        NSRange oldRange, newRange;
+        NSDictionary *oldAttributes = [oldString attributesAtIndex:i effectiveRange:&oldRange];
+        NSDictionary *newAttributes = [newString attributesAtIndex:i effectiveRange:&newRange];
+        if ([oldAttributes isEqualToDictionary:newAttributes] == NO)
+            return i;
+        i = MIN(NSMaxRange(oldRange), NSMaxRange(newRange));
+    }
+    return length;
+}
 
 #pragma mark Private classes
 
 // The controller's view. Clicks on its own empty area (the shadow band below
-// the bar) go through to the PDF.
+// the answer panel) go through to the PDF. Esc pressed on a focused control of
+// the bar that does not handle it itself (a button) goes to the controller.
 @interface SKAskContainerView : NSView
 @end
 
@@ -50,44 +108,12 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     return view == self ? nil : view;
 }
 
-@end
-
-// A soft shadow along the bottom edge of the answer area.
-@interface SKAskShadowView : NSView
-@end
-
-@implementation SKAskShadowView
-
-- (NSView *)hitTest:(NSPoint)point {
-    return nil;
-}
-
-- (void)drawRect:(NSRect)dirtyRect {
-    NSColor *shadowColor = [NSColor shadowColor];
-    NSGradient *gradient = [[NSGradient alloc] initWithStartingColor:[shadowColor colorWithAlphaComponent:0.12] endingColor:[shadowColor colorWithAlphaComponent:0.0]];
-    // 270 degrees: from the top (next to the bar) down
-    [gradient drawInRect:[self bounds] angle:270.0];
-}
-
-@end
-
-// The answer text. Like SKFieldEditor, it does not take the Find menu actions
-// away from the window controller.
-@interface SKAskAnswerTextView : NSTextView
-@end
-
-@implementation SKAskAnswerTextView
-
-- (BOOL)respondsToSelector:(SEL)aSelector {
-    if (aSelector == @selector(performFindPanelAction:) ||
-        aSelector == @selector(centerSelectionInVisibleArea:))
-        return NO;
-    return [super respondsToSelector:aSelector];
-}
-
-// NSTextView turns Esc into completion; pass it up to the controller instead
-- (void)cancelOperation:(id)sender {
-    [[self nextResponder] tryToPerform:@selector(cancelOperation:) with:sender];
+- (void)keyDown:(NSEvent *)event {
+    NSEventModifierFlags flags = [event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask;
+    if ([[event charactersIgnoringModifiers] isEqualToString:@"\033"] && (flags & ~NSEventModifierFlagFunction) == 0)
+        [self tryToPerform:@selector(cancelOperation:) with:self];
+    else
+        [super keyDown:event];
 }
 
 @end
@@ -109,71 +135,143 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
 @property (nonatomic, copy) NSString *question;
 @property (nonatomic, strong, nullable) SKAskAnswer *answer;
 @property (nonatomic, copy, nullable) NSString *errorMessage;
+@property (nonatomic, copy, nullable) NSString *errorSuggestion;
+// shown as a quiet note (secondary text, no warning sign), not as an error
+@property (nonatomic) BOOL notice;
+// the error may go away when asked again: offer Ask Again
+@property (nonatomic) BOOL retryable;
 @property (nonatomic) BOOL stopped;
-// a failed attempt (API key problem) that the retry replaces
+// a failed attempt (API key problem) or a note that the next question replaces
 @property (nonatomic) BOOL replaceable;
+// where it is in the transcript, once frozen
+@property (nonatomic) NSRange transcriptRange;
 @end
 
 @implementation SKAskBarExchange
-@synthesize question, answer, errorMessage, stopped, replaceable;
+@synthesize question, answer, errorMessage, errorSuggestion, notice, retryable, stopped, replaceable, transcriptRange;
 @end
 
 #pragma mark -
 
-@interface SKFindAskController () <SKAskSessionDelegate, NSSearchFieldDelegate, NSTextViewDelegate>
+@interface SKFindAskController () <SKAskSessionDelegate, NSSearchFieldDelegate, NSTextViewDelegate, NSAlertDelegate>
 - (IBAction)askOrStop:(id)sender;
 - (IBAction)selectModel:(id)sender;
 - (IBAction)showAPIKeySheet:(id)sender;
 - (IBAction)newConversation:(id)sender;
-- (void)scheduledHeightUpdate;
+- (IBAction)copyAnswer:(id)sender;
+- (IBAction)askAgain:(id)sender;
+- (IBAction)questionFieldAction:(id)sender;
+- (void)scheduledRender;
+- (void)scheduledAnswerAreaUpdate;
+- (void)scheduledStripUpdate;
 - (void)answerTextViewFrameDidChange:(NSNotification *)notification;
+- (void)answerClipViewFrameDidChange:(NSNotification *)notification;
+- (void)answerClipViewBoundsDidChange:(NSNotification *)notification;
+- (void)stripFrameDidChange:(NSNotification *)notification;
 @end
+
+// The view tree (all Auto Layout except the text view, the scroll view's document view):
+//
+//   SKAskContainerView "SKAskBar"            top pinned by the window controller
+//   |- SKTopBarView "SKAskStrip"              36 high, like the find bar; its top is topConstraint
+//   |    |- field "SKAskQuestionField", spinner "SKAskSpinner", Ask/Stop "SKAskAskButton",
+//   |       options pull-down "SKAskOptionsButton", Done "SKAskDoneButton"
+//   |- SKAskAnswerAreaView "SKAskAnswerArea"  below the strip; height = one constraint
+//   |    |- background, scroll view > SKAskAnswerTextView "SKAskAnswerTextView", separator
+//   |- SKAskShadowView                        4 high, below the answer panel
+//
+// Only the strip takes space from the PDF; the answer panel and the shadow
+// overlay it. The panel's top is the strip's bottom, so it can only grow down.
+//
+// An answer keeps streaming while the bar is hidden (Done, or swapped for the
+// find bar); only Stop, Esc while answering, a new question, New
+// Conversation, another document and closing the window stop it.
 
 @implementation SKFindAskController {
     SKAskSession *session;
 
-    SKTopBarView *barView;
-    NSView *strip;
+    SKTopBarView *strip;
     NSSearchField *field;
+    NSProgressIndicator *spinner;
     NSButton *askButton;
+    NSPopUpButton *optionsButton;
     NSButton *doneButton;
-    NSScrollView *answerScrollView;
-    SKAskAnswerTextView *answerTextView;
-    NSTextStorage *answerTextStorage;
+    SKAskAnswerAreaView *answerArea;
     SKAskShadowView *shadowView;
-    NSLayoutConstraint *barTopConstraint;
+    NSLayoutConstraint *stripTopConstraint;
     NSLayoutConstraint *answerHeightConstraint;
+    NSLayoutConstraint *spinnerGapConstraint;
+    NSLayoutConstraint *spinnerWidthConstraint;
+    NSLayoutConstraint *optionsGapConstraint;
+    NSLayoutConstraint *optionsWidthConstraint;
     NSArray<NSLayoutConstraint *> *superviewConstraints;
+    CGFloat askWidth;
+    CGFloat optionsWidth;
+    CGFloat doneWidth;
 
     // The transcript: text before frozenLength belongs to finished exchanges
-    // and is never touched again; the current exchange is re-rendered after it.
+    // (frozenExchanges) and is never touched again; the current exchange is
+    // rendered after it. renderedExchange is what was last put there, so
+    // only the changed tail of the text storage is replaced.
     SKAskBarExchange *currentExchange;
+    NSMutableArray<SKAskBarExchange *> *frozenExchanges;
     NSUInteger frozenLength;
-    NSMutableArray<SKAskCitation *> *linkedCitations;
+    NSAttributedString *renderedExchange;
+    NSMutableArray *linkTargets;
     NSUInteger frozenLinkCount;
 
+    // questions of this conversation, for Up and Down in the field
+    NSMutableArray<NSString *> *questionHistory;
+    NSUInteger historyIndex;
+    NSString *historyDraft;
+
+    // the API key sheet while it is open
+    NSSecureTextField *apiKeyField;
+    NSButton *apiKeySaveButton;
+
     NSString *pendingQuestion;
+    NSString *retryStatus;
     double indexingProgress;
+    NSTimeInterval lastRenderTime;
+    CGFloat lastMeasuredWidth;
+    NSSize lastClipSize;
     BOOL awaitingAnswer;
-    BOOL heightUpdateScheduled;
+    BOOL renderScheduled;
+    BOOL answerAreaUpdateScheduled;
+    BOOL stripUpdateScheduled;
+    // keep the end of the transcript in view; cleared when the user scrolls up
+    BOOL followsAnswer;
+    BOOL isScrollingAnswer;
     BOOL isRemovingBar;
+    BOOL keySheetIsOpen;
 }
 
 @synthesize delegate;
-@dynamic PDFDocument, topConstraint, height, stripView, questionField;
+@dynamic PDFDocument, topConstraint, height, stripView, answerView, questionField;
 
 - (instancetype)initWithPDFDocument:(PDFDocument *)document {
     self = [super initWithNibName:nil bundle:nil];
     if (self) {
         session = [[SKAskSession alloc] initWithPDFDocument:document];
         [session setDelegate:self];
-        linkedCitations = [[NSMutableArray alloc] init];
+        frozenExchanges = [[NSMutableArray alloc] init];
+        linkTargets = [[NSMutableArray alloc] init];
+        questionHistory = [[NSMutableArray alloc] init];
+        historyIndex = NSNotFound;
         frozenLength = 0;
         frozenLinkCount = 0;
         indexingProgress = 0.0;
+        lastRenderTime = 0.0;
+        lastMeasuredWidth = -1.0;
+        lastClipSize = NSZeroSize;
         awaitingAnswer = NO;
-        heightUpdateScheduled = NO;
+        renderScheduled = NO;
+        answerAreaUpdateScheduled = NO;
+        stripUpdateScheduled = NO;
+        followsAnswer = YES;
+        isScrollingAnswer = NO;
         isRemovingBar = NO;
+        keySheetIsOpen = NO;
     }
     return self;
 }
@@ -183,15 +281,25 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [session setDelegate:nil];
     [session cancel];
-    [answerTextView setDelegate:nil];
+    [[answerArea textView] setDelegate:nil];
     [field setDelegate:nil];
+    [apiKeyField setDelegate:nil];
+}
+
+- (void)cancelScheduledUpdates {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledRender) object:nil];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledAnswerAreaUpdate) object:nil];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledStripUpdate) object:nil];
+    renderScheduled = NO;
+    answerAreaUpdateScheduled = NO;
+    stripUpdateScheduled = NO;
 }
 
 - (void)invalidate {
-    [NSObject cancelPreviousPerformRequestsWithTarget:self];
-    heightUpdateScheduled = NO;
+    [self cancelScheduledUpdates];
     awaitingAnswer = NO;
     pendingQuestion = nil;
+    [spinner stopAnimation:nil];
     // also stops indexing, which would otherwise keep reading the closed document
     [session setDelegate:nil];
     [session setPDFDocument:nil];
@@ -214,21 +322,74 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     return button;
 }
 
-- (NSMenu *)searchMenu {
+// The width that fits every title the button shows, so it never changes width.
+- (CGFloat)widthOfButton:(NSButton *)button forTitles:(NSArray<NSString *> *)titles {
+    NSString *title = [button title];
+    CGFloat width = MIN_BUTTON_WIDTH;
+    for (NSString *aTitle in titles) {
+        [button setTitle:aTitle];
+        width = MAX(width, ceil([button intrinsicContentSize].width));
+    }
+    [button setTitle:title];
+    return width;
+}
+
+- (NSString *)toolTipForModel:(NSString *)model {
+    if ([model rangeOfString:@"haiku"].location != NSNotFound)
+        return NSLocalizedString(@"Fastest and least expensive", @"Tool tip message");
+    if ([model rangeOfString:@"sonnet"].location != NSNotFound)
+        return NSLocalizedString(@"Balanced (default)", @"Tool tip message");
+    if ([model rangeOfString:@"opus"].location != NSNotFound)
+        return NSLocalizedString(@"Most capable; costs the most", @"Tool tip message");
+    return nil;
+}
+
+// Models from fastest to most capable
+- (NSArray<NSString *> *)orderedModels {
+    NSArray<NSString *> *models = [SKAskSettings availableModels];
+    NSArray<NSString *> *order = @[@"haiku", @"sonnet", @"opus"];
+    return [models sortedArrayUsingComparator:^NSComparisonResult(NSString *model1, NSString *model2){
+        NSUInteger i1 = NSNotFound, i2 = NSNotFound, i;
+        for (i = 0; i < [order count]; i++) {
+            if (i1 == NSNotFound && [model1 rangeOfString:[order objectAtIndex:i]].location != NSNotFound)
+                i1 = i;
+            if (i2 == NSNotFound && [model2 rangeOfString:[order objectAtIndex:i]].location != NSNotFound)
+                i2 = i;
+        }
+        if (i1 < i2)
+            return NSOrderedAscending;
+        if (i1 > i2)
+            return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+}
+
+// The options menu: the visible pull-down and the field's magnifier menu.
+- (NSMenu *)optionsMenuWithTitleItem:(BOOL)withTitleItem {
     NSMenu *menu = [NSMenu menu];
+    if (withTitleItem) {
+        // a pull-down button shows its first item and never offers it
+        NSMenuItem *titleItem = [menu addItemWithTitle:@"" action:NULL target:nil];
+        NSImage *image = nil;
+        if (@available(macOS 11.0, *))
+            image = [NSImage imageWithSystemSymbolName:@"ellipsis.circle" accessibilityDescription:NSLocalizedString(@"Find and Ask options", @"Accessibility description")];
+        if (image == nil)
+            image = [NSImage imageNamed:NSImageNameActionTemplate];
+        [titleItem setImage:image];
+    }
+    [menu addItemWithTitle:NSLocalizedString(@"Copy Answer", @"Menu item title") action:@selector(copyAnswer:) target:self];
+    [menu addItemWithTitle:NSLocalizedString(@"New Conversation", @"Menu item title") action:@selector(newConversation:) target:self];
+    [menu addItem:[NSMenuItem separatorItem]];
     // no action, so it is a disabled section title
     [menu addItemWithTitle:NSLocalizedString(@"Model", @"Menu item title") action:NULL target:nil];
-    NSArray<NSString *> *models = [SKAskSettings availableModels];
-    NSUInteger i, iMax = [models count];
-    for (i = 0; i < iMax; i++) {
-        NSString *model = [models objectAtIndex:i];
-        NSMenuItem *item = [menu addItemWithTitle:[SKAskSettings displayNameForModel:model] action:@selector(selectModel:) target:self tag:(NSInteger)i];
+    for (NSString *model in [self orderedModels]) {
+        NSMenuItem *item = [menu addItemWithTitle:[SKAskSettings displayNameForModel:model] action:@selector(selectModel:) target:self];
         [item setRepresentedObject:model];
         [item setIndentationLevel:1];
+        [item setToolTip:[self toolTipForModel:model]];
     }
     [menu addItem:[NSMenuItem separatorItem]];
-    [menu addItemWithTitle:NSLocalizedString(@"Set API Key\u2026", @"Menu item title") action:@selector(showAPIKeySheet:) target:self];
-    [menu addItemWithTitle:NSLocalizedString(@"New Conversation", @"Menu item title") action:@selector(newConversation:) target:self];
+    [menu addItemWithTitle:NSLocalizedString(@"Set API Key…", @"Menu item title") action:@selector(showAPIKeySheet:) target:self];
     return menu;
 }
 
@@ -236,25 +397,21 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     NSRect frame = NSMakeRect(0.0, 0.0, 400.0, STRIP_HEIGHT + SHADOW_HEIGHT);
     SKAskContainerView *view = [[SKAskContainerView alloc] initWithFrame:frame];
     [view setTranslatesAutoresizingMaskIntoConstraints:NO];
+    [view setIdentifier:SKAskBarIdentifier];
 
-    // the bar: one surface (material and bottom separator of SKTopBarView) for the strip and the answer area
-    barView = [[SKTopBarView alloc] initWithFrame:NSMakeRect(0.0, SHADOW_HEIGHT, NSWidth(frame), STRIP_HEIGHT)];
-    [barView setTranslatesAutoresizingMaskIntoConstraints:NO];
-    [barView setAccessibilityLabel:NSLocalizedString(@"Find and Ask bar", @"Accessibility description")];
-    [view addSubview:barView];
-
-    shadowView = [[SKAskShadowView alloc] initWithFrame:NSMakeRect(0.0, 0.0, NSWidth(frame), SHADOW_HEIGHT)];
-    [shadowView setTranslatesAutoresizingMaskIntoConstraints:NO];
-    [shadowView setHidden:YES];
-    [view addSubview:shadowView];
-
-    // the strip, laid out like FindBar.xib
-    strip = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, NSWidth(frame), STRIP_HEIGHT)];
+    // The strip: an SKTopBarView of fixed height, exactly like FindBar.xib. Its
+    // subviews go into its private, frame-managed content view, which is only
+    // safe because its height never changes. Its own bottom separator
+    // separates it from the answer panel.
+    strip = [[SKTopBarView alloc] initWithFrame:NSMakeRect(0.0, SHADOW_HEIGHT, NSWidth(frame), STRIP_HEIGHT)];
     [strip setTranslatesAutoresizingMaskIntoConstraints:NO];
-    [barView addSubview:strip];
+    [strip setIdentifier:SKAskStripIdentifier];
+    [strip setAccessibilityLabel:NSLocalizedString(@"find and ask bar", @"Accessibility description")];
+    [strip setPostsFrameChangedNotifications:YES];
 
     field = [[SKAskSearchField alloc] initWithFrame:NSMakeRect(BAR_MARGIN, 7.0, 200.0, 22.0)];
     [field setTranslatesAutoresizingMaskIntoConstraints:NO];
+    [field setIdentifier:SKAskQuestionFieldIdentifier];
     NSSearchFieldCell *cell = (NSSearchFieldCell *)[field cell];
     [cell setScrollable:YES];
     [cell setWraps:NO];
@@ -264,104 +421,177 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     [cell setSendsActionOnEndEditing:NO];
     [field setFont:[NSFont messageFontOfSize:0.0]];
     [field setPlaceholderString:NSLocalizedString(@"Ask about this document", @"placeholder")];
-    [field setSearchMenuTemplate:[self searchMenu]];
+    [field setSearchMenuTemplate:[self optionsMenuWithTitleItem:NO]];
     [field setDelegate:self];
-    [field setAccessibilityLabel:NSLocalizedString(@"Question", @"Accessibility description")];
+    // sent when the field is cleared with its cancel button (Return is handled in -control:textView:doCommandBySelector:)
+    [field setTarget:self];
+    [field setAction:@selector(questionFieldAction:)];
+    [field setAccessibilityLabel:NSLocalizedString(@"question", @"Accessibility description")];
     [field setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
     [field setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
     [field setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationVertical];
     [strip addSubview:field];
 
-    askButton = [self barButtonWithTitle:NSLocalizedString(@"Ask", @"Button title") action:@selector(askOrStop:)];
-    [askButton setToolTip:NSLocalizedString(@"Ask about this document", @"Tool tip message")];
+    spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0.0, 0.0, SPINNER_SIZE, SPINNER_SIZE)];
+    [spinner setTranslatesAutoresizingMaskIntoConstraints:NO];
+    [spinner setIdentifier:SKAskSpinnerIdentifier];
+    [spinner setStyle:NSProgressIndicatorStyleSpinning];
+    [spinner setControlSize:NSControlSizeSmall];
+    [spinner setIndeterminate:YES];
+    [spinner setDisplayedWhenStopped:NO];
+    [strip addSubview:spinner];
+
+    NSString *askTitle = NSLocalizedString(@"Ask", @"Button title");
+    NSString *stopTitle = NSLocalizedString(@"Stop", @"Button title");
+    askButton = [self barButtonWithTitle:askTitle action:@selector(askOrStop:)];
+    [askButton setIdentifier:SKAskAskButtonIdentifier];
     [strip addSubview:askButton];
+    askWidth = [self widthOfButton:askButton forTitles:@[askTitle, stopTitle]];
+
+    optionsButton = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0.0, 0.0, MIN_OPTIONS_WIDTH, 19.0) pullsDown:YES];
+    [optionsButton setTranslatesAutoresizingMaskIntoConstraints:NO];
+    [optionsButton setIdentifier:SKAskOptionsButtonIdentifier];
+    [optionsButton setBezelStyle:NSBezelStyleRoundRect];
+    [optionsButton setFont:[NSFont systemFontOfSize:BUTTON_FONT_SIZE]];
+    [[optionsButton cell] setArrowPosition:NSPopUpNoArrow];
+    [optionsButton setImagePosition:NSImageOnly];
+    [optionsButton setMenu:[self optionsMenuWithTitleItem:YES]];
+    [optionsButton setToolTip:NSLocalizedString(@"Find and Ask options", @"Tool tip message")];
+    [optionsButton setAccessibilityLabel:NSLocalizedString(@"Find and Ask options", @"Accessibility description")];
+    [optionsButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [optionsButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationVertical];
+    // its width is set by optionsWidthConstraint (0 when there is no room for it)
+    [optionsButton setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [strip addSubview:optionsButton];
+    optionsWidth = MAX(MIN_OPTIONS_WIDTH, ceil([optionsButton intrinsicContentSize].width));
 
     doneButton = [self barButtonWithTitle:NSLocalizedString(@"Done", @"Button title") action:@selector(remove:)];
-    [doneButton setKeyEquivalent:@"\033"];
+    [doneButton setIdentifier:SKAskDoneButtonIdentifier];
+    // No Esc key equivalent (unlike the find bar's Done): Esc is handled where
+    // the focus is (-cancelOperation:), so it never closes the bar from the PDF
+    // and does exactly one thing: stop an answer, or else close the bar.
     [strip addSubview:doneButton];
+    doneWidth = [self widthOfButton:doneButton forTitles:@[[doneButton title]]];
 
-    // the answer area
-    answerScrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(0.0, 0.0, NSWidth(frame), 0.0)];
-    [answerScrollView setTranslatesAutoresizingMaskIntoConstraints:NO];
-    [answerScrollView setBorderType:NSNoBorder];
-    [answerScrollView setDrawsBackground:NO];
-    [answerScrollView setHasVerticalScroller:YES];
-    [answerScrollView setHasHorizontalScroller:NO];
-    [answerScrollView setAutohidesScrollers:YES];
+    [view addSubview:strip];
 
-    NSSize contentSize = [answerScrollView contentSize];
-    answerTextStorage = [[NSTextStorage alloc] init];
-    NSLayoutManager *layoutManager = [[NSLayoutManager alloc] init];
-    [answerTextStorage addLayoutManager:layoutManager];
-    NSTextContainer *textContainer = [[NSTextContainer alloc] initWithSize:NSMakeSize(contentSize.width, FLT_MAX)];
-    [textContainer setWidthTracksTextView:YES];
-    [layoutManager addTextContainer:textContainer];
-    answerTextView = [[SKAskAnswerTextView alloc] initWithFrame:NSMakeRect(0.0, 0.0, contentSize.width, 0.0) textContainer:textContainer];
-    [answerTextView setMinSize:NSMakeSize(0.0, 0.0)];
-    [answerTextView setMaxSize:NSMakeSize(FLT_MAX, FLT_MAX)];
-    [answerTextView setVerticallyResizable:YES];
-    [answerTextView setHorizontallyResizable:NO];
-    [answerTextView setAutoresizingMask:NSViewWidthSizable];
-    [answerTextView setTextContainerInset:NSMakeSize(ANSWER_INSET_WIDTH, ANSWER_INSET_HEIGHT)];
-    [answerTextView setEditable:NO];
-    [answerTextView setSelectable:YES];
-    [answerTextView setRichText:YES];
-    [answerTextView setDrawsBackground:NO];
-    [answerTextView setAllowsUndo:NO];
-    [answerTextView setLinkTextAttributes:@{NSForegroundColorAttributeName: [NSColor linkColor], NSCursorAttributeName: [NSCursor pointingHandCursor]}];
-    [answerTextView setDelegate:self];
-    [answerTextView setAccessibilityLabel:NSLocalizedString(@"Answer", @"Accessibility description")];
-    [answerTextView setPostsFrameChangedNotifications:YES];
-    [answerScrollView setDocumentView:answerTextView];
-    [barView addSubview:answerScrollView];
+    // the answer panel
+    answerArea = [[SKAskAnswerAreaView alloc] initWithFrame:NSMakeRect(0.0, SHADOW_HEIGHT, NSWidth(frame), 0.0)];
+    [answerArea setTranslatesAutoresizingMaskIntoConstraints:NO];
+    [answerArea setIdentifier:SKAskAnswerAreaIdentifier];
+    [answerArea setHidden:YES];
+    SKAskAnswerTextView *textView = [answerArea textView];
+    [textView setIdentifier:SKAskAnswerTextViewIdentifier];
+    [textView setLinkTextAttributes:@{NSForegroundColorAttributeName: [NSColor linkColor], NSCursorAttributeName: [NSCursor pointingHandCursor]}];
+    [textView setDelegate:self];
+    [textView setAccessibilityLabel:NSLocalizedString(@"answer", @"Accessibility description")];
+    [view addSubview:answerArea];
 
-    barTopConstraint = [[barView topAnchor] constraintEqualToAnchor:[view topAnchor]];
-    answerHeightConstraint = [[answerScrollView heightAnchor] constraintEqualToConstant:0.0];
-    [answerHeightConstraint setPriority:NSLayoutPriorityDefaultHigh];
-    // like the find field's leading constraint: gives way before the buttons are pushed out
+    shadowView = [[SKAskShadowView alloc] initWithFrame:NSMakeRect(0.0, 0.0, NSWidth(frame), SHADOW_HEIGHT)];
+    [shadowView setTranslatesAutoresizingMaskIntoConstraints:NO];
+    [shadowView setHidden:YES];
+    [view addSubview:shadowView];
+
+    stripTopConstraint = [[strip topAnchor] constraintEqualToAnchor:[view topAnchor]];
+    answerHeightConstraint = [[answerArea heightAnchor] constraintEqualToConstant:0.0];
+    [answerHeightConstraint setPriority:ANSWER_HEIGHT_PRIORITY];
+    // Like the find field's leading constraint: in a narrow pane the field
+    // slides out to the left before the strip could push on the pane. Nothing
+    // in the strip ties its left edge to its right edge at a required
+    // priority, so the strip never asks for a minimum width.
     NSLayoutConstraint *fieldLeadingConstraint = [[field leadingAnchor] constraintEqualToAnchor:[strip leadingAnchor] constant:BAR_MARGIN];
     [fieldLeadingConstraint setPriority:251.0];
+    spinnerGapConstraint = [[spinner leadingAnchor] constraintEqualToAnchor:[field trailingAnchor] constant:BAR_MARGIN];
+    spinnerWidthConstraint = [[spinner widthAnchor] constraintEqualToConstant:SPINNER_SIZE];
+    optionsGapConstraint = [[optionsButton leadingAnchor] constraintEqualToAnchor:[askButton trailingAnchor] constant:BAR_MARGIN];
+    optionsWidthConstraint = [[optionsButton widthAnchor] constraintEqualToConstant:optionsWidth];
 
     [NSLayoutConstraint activateConstraints:@[
-        barTopConstraint,
-        [[barView leadingAnchor] constraintEqualToAnchor:[view leadingAnchor]],
-        [[view trailingAnchor] constraintEqualToAnchor:[barView trailingAnchor]],
-        [[shadowView topAnchor] constraintEqualToAnchor:[barView bottomAnchor]],
-        [[shadowView leadingAnchor] constraintEqualToAnchor:[view leadingAnchor]],
-        [[view trailingAnchor] constraintEqualToAnchor:[shadowView trailingAnchor]],
+        // vertical chain: strip, answer panel, shadow; the view is as tall as they are
+        stripTopConstraint,
+        [[strip heightAnchor] constraintEqualToConstant:STRIP_HEIGHT],
+        [[answerArea topAnchor] constraintEqualToAnchor:[strip bottomAnchor]],
+        answerHeightConstraint,
+        [[answerArea heightAnchor] constraintGreaterThanOrEqualToConstant:0.0],
+        [[shadowView topAnchor] constraintEqualToAnchor:[answerArea bottomAnchor]],
         [[shadowView heightAnchor] constraintEqualToConstant:SHADOW_HEIGHT],
         [[view bottomAnchor] constraintEqualToAnchor:[shadowView bottomAnchor]],
-        [[strip topAnchor] constraintEqualToAnchor:[barView topAnchor]],
-        [[strip leadingAnchor] constraintEqualToAnchor:[barView leadingAnchor]],
-        [[barView trailingAnchor] constraintEqualToAnchor:[strip trailingAnchor]],
-        [[strip heightAnchor] constraintEqualToConstant:STRIP_HEIGHT],
-        [[answerScrollView topAnchor] constraintEqualToAnchor:[strip bottomAnchor]],
-        [[answerScrollView leadingAnchor] constraintEqualToAnchor:[barView leadingAnchor]],
-        [[barView trailingAnchor] constraintEqualToAnchor:[answerScrollView trailingAnchor]],
-        [[barView bottomAnchor] constraintEqualToAnchor:[answerScrollView bottomAnchor]],
-        answerHeightConstraint,
+        // full width
+        [[strip leadingAnchor] constraintEqualToAnchor:[view leadingAnchor]],
+        [[view trailingAnchor] constraintEqualToAnchor:[strip trailingAnchor]],
+        [[answerArea leadingAnchor] constraintEqualToAnchor:[view leadingAnchor]],
+        [[view trailingAnchor] constraintEqualToAnchor:[answerArea trailingAnchor]],
+        [[shadowView leadingAnchor] constraintEqualToAnchor:[view leadingAnchor]],
+        [[view trailingAnchor] constraintEqualToAnchor:[shadowView trailingAnchor]],
+        // the strip: [field][spinner][Ask][options][Done], as FindBar.xib
         fieldLeadingConstraint,
         [[field centerYAnchor] constraintEqualToAnchor:[strip centerYAnchor]],
         [[field widthAnchor] constraintGreaterThanOrEqualToConstant:MIN_FIELD_WIDTH],
-        [[askButton leadingAnchor] constraintEqualToAnchor:[field trailingAnchor] constant:BAR_MARGIN],
+        spinnerGapConstraint,
+        spinnerWidthConstraint,
+        [[spinner heightAnchor] constraintEqualToConstant:SPINNER_SIZE],
+        [[spinner centerYAnchor] constraintEqualToAnchor:[strip centerYAnchor]],
+        [[askButton leadingAnchor] constraintEqualToAnchor:[spinner trailingAnchor] constant:BAR_MARGIN],
         [[askButton centerYAnchor] constraintEqualToAnchor:[strip centerYAnchor]],
-        [[askButton widthAnchor] constraintGreaterThanOrEqualToConstant:MIN_BUTTON_WIDTH],
-        [[doneButton leadingAnchor] constraintEqualToAnchor:[askButton trailingAnchor] constant:BAR_MARGIN],
+        [[askButton widthAnchor] constraintGreaterThanOrEqualToConstant:askWidth],
+        optionsGapConstraint,
+        optionsWidthConstraint,
+        [[optionsButton centerYAnchor] constraintEqualToAnchor:[strip centerYAnchor]],
+        [[doneButton leadingAnchor] constraintEqualToAnchor:[optionsButton trailingAnchor] constant:BAR_MARGIN],
         [[doneButton centerYAnchor] constraintEqualToAnchor:[strip centerYAnchor]],
+        [[doneButton widthAnchor] constraintGreaterThanOrEqualToConstant:doneWidth],
         [[strip trailingAnchor] constraintEqualToAnchor:[doneButton trailingAnchor] constant:BAR_MARGIN]]];
 
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(answerTextViewFrameDidChange:) name:NSViewFrameDidChangeNotification object:answerTextView];
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    NSClipView *clipView = [[answerArea scrollView] contentView];
+    [nc addObserver:self selector:@selector(answerTextViewFrameDidChange:) name:NSViewFrameDidChangeNotification object:textView];
+    [nc addObserver:self selector:@selector(answerClipViewFrameDidChange:) name:NSViewFrameDidChangeNotification object:clipView];
+    [nc addObserver:self selector:@selector(answerClipViewBoundsDidChange:) name:NSViewBoundsDidChangeNotification object:clipView];
+    [nc addObserver:self selector:@selector(stripFrameDidChange:) name:NSViewFrameDidChangeNotification object:strip];
 
     [self setView:view];
 
     [self updateControls];
 }
 
+// In a narrow pane the options button gives up its place first (its items
+// are also in the field's magnifier menu), then the spinner (the status also
+// shows in the answer panel); the field shrinks to its minimum; and only then
+// does the field slide out to the left.
+- (void)updateStripCompaction {
+    if (strip == nil)
+        return;
+    CGFloat width = NSWidth([strip frame]);
+    CGFloat buttons = BAR_MARGIN + askWidth + BAR_MARGIN + doneWidth + BAR_MARGIN;
+    CGFloat withSpinner = BAR_MARGIN + COMFORTABLE_FIELD_WIDTH + BAR_MARGIN + SPINNER_SIZE + buttons;
+    BOOL showsSpinner = width >= withSpinner;
+    BOOL showsOptions = width >= withSpinner + BAR_MARGIN + optionsWidth;
+    [spinnerGapConstraint setConstant:showsSpinner ? BAR_MARGIN : 0.0];
+    [spinnerWidthConstraint setConstant:showsSpinner ? SPINNER_SIZE : 0.0];
+    [spinner setHidden:showsSpinner == NO];
+    [optionsGapConstraint setConstant:showsOptions ? BAR_MARGIN : 0.0];
+    [optionsWidthConstraint setConstant:showsOptions ? optionsWidth : 0.0];
+    [optionsButton setHidden:showsOptions == NO];
+}
+
+- (void)stripFrameDidChange:(NSNotification *)notification {
+    if (stripUpdateScheduled)
+        return;
+    stripUpdateScheduled = YES;
+    // not from inside the layout pass that changed the frame
+    [self performSelector:@selector(scheduledStripUpdate) withObject:nil afterDelay:0.0 inModes:@[NSRunLoopCommonModes]];
+}
+
+- (void)scheduledStripUpdate {
+    stripUpdateScheduled = NO;
+    [self updateStripCompaction];
+}
+
 #pragma mark Accessors
 
 - (NSLayoutConstraint *)topConstraint {
     (void)[self view];
-    return barTopConstraint;
+    return stripTopConstraint;
 }
 
 - (CGFloat)height {
@@ -371,6 +601,12 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
 - (NSView *)stripView {
     (void)[self view];
     return strip;
+}
+
+- (NSView *)answerView {
+    if ([self isViewLoaded] == NO || [answerArea isHidden] || [answerHeightConstraint constant] < 0.5)
+        return nil;
+    return answerArea;
 }
 
 - (NSSearchField *)questionField {
@@ -386,8 +622,43 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     if (document == [session PDFDocument])
         return;
     awaitingAnswer = NO;
+    retryStatus = nil;
+    [self cancelScheduledUpdates];
     [session setPDFDocument:document];
     [self clearTranscript];
+    if ([self isViewLoaded] && [[self view] window])
+        [self prepareSession];
+    [self updateControls];
+}
+
+- (void)setReloadedPDFDocument:(PDFDocument *)document {
+    if (document == [session PDFDocument])
+        return;
+    if ([session PDFDocument] == nil || document == nil) {
+        [self setPDFDocument:document];
+        return;
+    }
+    // the same file, read again: keep the transcript, read the new text
+    if (awaitingAnswer) {
+        awaitingAnswer = NO;
+        retryStatus = nil;
+        [currentExchange setStopped:YES];
+        [self renderNow];
+        [self freezeCurrentExchange];
+    } else {
+        [self dropReplaceableExchange];
+    }
+    // keeps the conversation, so follow-up questions still have their context
+    [session replacePDFDocumentKeepingConversation:document];
+    if ([self isViewLoaded] && [[self view] window])
+        [self prepareSession];
+    [self updateControls];
+}
+
+- (void)documentDidUnlock {
+    [session invalidateIndex];
+    // the note asking to unlock the document has done its job
+    [self dropReplaceableExchange];
     if ([self isViewLoaded] && [[self view] window])
         [self prepareSession];
     [self updateControls];
@@ -403,41 +674,61 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
         [NSLayoutConstraint deactivateConstraints:superviewConstraints];
     superviewConstraints = nil;
     if (superview) {
-        // the answer area grows up to a fraction of the content area, and never past its bottom
-        NSLayoutConstraint *bottomConstraint = [[superview bottomAnchor] constraintGreaterThanOrEqualToAnchor:[barView bottomAnchor]];
-        [bottomConstraint setPriority:NSLayoutPriorityDefaultHigh + 1.0];
+        // The panel's maximum height. Neither can ever ask for more height than
+        // the content view has: the first is satisfied by any height of the
+        // panel down to 0, the second gives way (below the window's size) when
+        // the window is too short for even the strip.
+        NSLayoutConstraint *fitsConstraint = [[superview bottomAnchor] constraintGreaterThanOrEqualToAnchor:[shadowView bottomAnchor]];
+        [fitsConstraint setPriority:ANSWER_FITS_PRIORITY];
         superviewConstraints = @[
-            [[answerScrollView heightAnchor] constraintLessThanOrEqualToAnchor:[superview heightAnchor] multiplier:MAX_ANSWER_FRACTION],
-            bottomConstraint];
+            [[answerArea heightAnchor] constraintLessThanOrEqualToAnchor:[superview heightAnchor] multiplier:MAX_ANSWER_FRACTION],
+            fitsConstraint];
         [NSLayoutConstraint activateConstraints:superviewConstraints];
     }
 
     isRemovingBar = NO;
+    lastMeasuredWidth = -1.0;
+
+    // faded out when the bar last slid away
+    if ([answerArea alphaValue] < 1.0 || [shadowView alphaValue] < 1.0) {
+        if ([NSView shouldShowSlideAnimation]) {
+            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context){
+                    [context setDuration:0.5 * [context duration]];
+                    [[self->answerArea animator] setAlphaValue:1.0];
+                    [[self->shadowView animator] setAlphaValue:1.0];
+                }
+                completionHandler:^{}];
+        } else {
+            [answerArea setAlphaValue:1.0];
+            [shadowView setAlphaValue:1.0];
+        }
+    }
+
     [self prepareSession];
+    [self updateStripCompaction];
     [self updateControls];
-    [self updateAnswerAreaHeightAnimating:YES];
+    // text that streamed in while the bar was hidden
+    if (renderScheduled)
+        [self renderNow];
+    else
+        [self updateAnswerArea];
 }
 
 - (void)willRemoveFindAskBarAnimating:(BOOL)animate {
-    // from here on only the collapse below changes the answer area's height
+    // From here on the panel keeps its height: it slides away with the strip.
+    // An answer in flight keeps streaming into the transcript.
     isRemovingBar = YES;
-    [self stopAnswer];
-    pendingQuestion = nil;
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledHeightUpdate) object:nil];
-    heightUpdateScheduled = NO;
-    [shadowView setHidden:YES];
-    if (animate)
-        [[answerHeightConstraint animator] setConstant:0.0];
-    else
-        [answerHeightConstraint setConstant:0.0];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledAnswerAreaUpdate) object:nil];
+    answerAreaUpdateScheduled = NO;
+    historyIndex = NSNotFound;
+    if (animate) {
+        [[answerArea animator] setAlphaValue:0.0];
+        [[shadowView animator] setAlphaValue:0.0];
+    }
 }
 
+// Done: always closes the bar. An answer in flight keeps streaming.
 - (IBAction)remove:(id)sender {
-    // Esc (Done's key equivalent) stops an answer in flight; a click closes the bar
-    if (sender == doneButton && awaitingAnswer && [[NSApp currentEvent] type] == NSEventTypeKeyDown) {
-        [self stopAnswer];
-        return;
-    }
     if ([[self view] window] == nil)
         return;
     [delegate removeFindAskController];
@@ -452,11 +743,11 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
         [self askQuestion:[field stringValue]];
 }
 
+- (IBAction)questionFieldAction:(id)sender {
+    [self updateControls];
+}
+
 - (NSString *)modelForMenuItem:(NSMenuItem *)menuItem {
-    NSArray<NSString *> *models = [SKAskSettings availableModels];
-    NSInteger tag = [menuItem tag];
-    if (tag >= 0 && (NSUInteger)tag < [models count])
-        return [models objectAtIndex:(NSUInteger)tag];
     id model = [menuItem representedObject];
     return [model isKindOfClass:[NSString class]] ? model : nil;
 }
@@ -465,21 +756,58 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     NSString *model = [self modelForMenuItem:sender];
     if (model)
         [SKAskSettings setModel:model];
+    [self updateControls];
 }
 
 - (IBAction)showAPIKeySheet:(id)sender {
     pendingQuestion = nil;
-    [self beginAPIKeySheetForError:nil];
+    if ([self beginAPIKeySheetForError:nil] == NO)
+        NSBeep();
 }
 
 - (IBAction)newConversation:(id)sender {
     awaitingAnswer = NO;
+    retryStatus = nil;
     [session resetConversation];
+    [questionHistory removeAllObjects];
+    historyIndex = NSNotFound;
     [self clearTranscript];
     [self updateControls];
     NSWindow *window = [[self view] window];
     if (window && [window attachedSheet] == nil)
         [window makeFirstResponder:field];
+}
+
+// The exchange a menu item is about: its represented object, or the latest one with an answer.
+- (SKAskBarExchange *)exchangeForSender:(id)sender {
+    id exchange = [sender respondsToSelector:@selector(representedObject)] ? [sender representedObject] : nil;
+    if ([exchange isKindOfClass:[SKAskBarExchange class]])
+        return exchange;
+    if ([[[currentExchange answer] text] length] > 0)
+        return currentExchange;
+    for (SKAskBarExchange *anExchange in [frozenExchanges reverseObjectEnumerator]) {
+        if ([[[anExchange answer] text] length] > 0)
+            return anExchange;
+    }
+    return nil;
+}
+
+- (IBAction)copyAnswer:(id)sender {
+    SKAskBarExchange *exchange = [self exchangeForSender:sender];
+    NSAttributedString *string = [self attributedStringForCopyingExchange:exchange];
+    if ([string length] == 0) {
+        NSBeep();
+        return;
+    }
+    NSPasteboard *pboard = [NSPasteboard generalPasteboard];
+    [pboard clearContents];
+    [pboard writeObjects:@[string]];
+}
+
+- (IBAction)askAgain:(id)sender {
+    SKAskBarExchange *exchange = [self exchangeForSender:sender];
+    if ([[exchange question] length] > 0)
+        [self askQuestion:[exchange question]];
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem *)menuItem {
@@ -489,7 +817,11 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
         [menuItem setState:[model isEqualToString:[SKAskSettings model]] ? NSControlStateValueOn : NSControlStateValueOff];
         return YES;
     } else if (action == @selector(newConversation:)) {
-        return awaitingAnswer || [answerTextStorage length] > 0 || [[session answers] count] > 0;
+        return awaitingAnswer || [[answerArea textStorage] length] > 0 || [[session answers] count] > 0;
+    } else if (action == @selector(copyAnswer:)) {
+        return [[[[self exchangeForSender:menuItem] answer] text] length] > 0;
+    } else if (action == @selector(askAgain:)) {
+        return [[[self exchangeForSender:menuItem] question] length] > 0;
     }
     return YES;
 }
@@ -504,39 +836,55 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
         return;
 
     if ([[session PDFDocument] isLocked]) {
-        [self showMessage:NSLocalizedString(@"Unlock the document to ask about it.", @"Error message")];
+        [self showNotice:NSLocalizedString(@"Unlock the document to ask questions about it.", @"Error message") suggestion:nil];
         return;
     }
 
     if ([SKAskSettings hasAPIKey] == NO) {
         pendingQuestion = question;
-        [self beginAPIKeySheetForError:nil];
+        if ([self beginAPIKeySheetForError:nil] == NO) {
+            // another sheet is open: say what is missing where the answer would go
+            pendingQuestion = nil;
+            NSError *error = [SKAskErrors missingAPIKeyError];
+            [self showError:[error localizedDescription] suggestion:[error localizedRecoverySuggestion] question:question];
+        }
         return;
     }
 
     if (currentExchange) {
         if ([currentExchange replaceable]) {
-            // drop the failed attempt
+            // drop the failed attempt or note
             currentExchange = nil;
-            [self renderCurrentExchangeScrollingToBottom:NO];
+            [self renderNow];
         } else {
             // the session cancels the question in flight when asked a new one
             if (awaitingAnswer)
                 [currentExchange setStopped:YES];
             awaitingAnswer = NO;
-            [self renderCurrentExchangeScrollingToBottom:NO];
+            [self renderNow];
             [self freezeCurrentExchange];
         }
     }
+
+    if ([[questionHistory lastObject] isEqualToString:question] == NO)
+        [questionHistory addObject:question];
+    historyIndex = NSNotFound;
+    historyDraft = nil;
 
     SKAskBarExchange *exchange = [[SKAskBarExchange alloc] init];
     [exchange setQuestion:question];
     currentExchange = exchange;
     awaitingAnswer = YES;
+    retryStatus = nil;
     indexingProgress = 0.0;
+    followsAnswer = YES;
     [self updateControls];
-    [self renderCurrentExchangeScrollingToBottom:YES];
+    [self renderNow];
 
+    NSUInteger pageIndex = NSNotFound;
+    if ([delegate respondsToSelector:@selector(currentPageIndexForFindAskController:)])
+        pageIndex = [delegate currentPageIndexForFindAskController:self];
+    [session setCurrentPageIndex:pageIndex];
     [session ask:question];
 }
 
@@ -544,10 +892,12 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     if (awaitingAnswer == NO)
         return;
     awaitingAnswer = NO;
+    retryStatus = nil;
     [session cancel];
     if (currentExchange) {
+        // the partial answer stays, marked as stopped, with Ask Again
         [currentExchange setStopped:YES];
-        [self renderCurrentExchangeScrollingToBottom:NO];
+        [self renderNow];
         [self freezeCurrentExchange];
     }
     [self updateControls];
@@ -560,7 +910,10 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
         [self remove:nil];
 }
 
-// Esc from a view of the bar other than the field (the answer text, a focused button)
+// Esc wherever the focus is in the bar: the field (through
+// -control:textView:doCommandBySelector:), the answer text
+// (SKAskAnswerTextView), a focused button (SKAskContainerView -keyDown:).
+// Stops an answer in flight; otherwise closes the bar.
 - (void)cancelOperation:(id)sender {
     [self cancelOrClose];
 }
@@ -572,37 +925,76 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
 }
 
 - (void)freezeCurrentExchange {
-    frozenLength = [answerTextStorage length];
-    frozenLinkCount = [linkedCitations count];
+    NSUInteger length = [[answerArea textStorage] length];
+    if (currentExchange) {
+        [currentExchange setTranscriptRange:NSMakeRange(MIN(frozenLength, length), length - MIN(frozenLength, length))];
+        [frozenExchanges addObject:currentExchange];
+    }
+    frozenLength = length;
+    frozenLinkCount = [linkTargets count];
+    renderedExchange = nil;
     currentExchange = nil;
+}
+
+// Removes a failed attempt or a note that is still the current exchange.
+- (void)dropReplaceableExchange {
+    if (currentExchange && [currentExchange replaceable] && awaitingAnswer == NO) {
+        currentExchange = nil;
+        [self renderNow];
+    }
 }
 
 - (void)clearTranscript {
     currentExchange = nil;
+    renderedExchange = nil;
     pendingQuestion = nil;
     frozenLength = 0;
     frozenLinkCount = 0;
-    [linkedCitations removeAllObjects];
-    if ([answerTextStorage length] > 0)
-        [answerTextStorage setAttributedString:[[NSAttributedString alloc] init]];
-    if ([self isViewLoaded])
-        [self updateAnswerAreaHeightAnimating:YES];
+    followsAnswer = YES;
+    [frozenExchanges removeAllObjects];
+    [linkTargets removeAllObjects];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledRender) object:nil];
+    renderScheduled = NO;
+    if ([self isViewLoaded] == NO)
+        return;
+    NSTextStorage *textStorage = [answerArea textStorage];
+    if ([textStorage length] > 0)
+        [textStorage setAttributedString:[[NSAttributedString alloc] init]];
+    [self updateAnswerArea];
 }
 
-// Shows a message (like a Keychain failure) where answers go.
-- (void)showMessage:(NSString *)message {
+// Puts a replaceable exchange where answers go (the next question replaces it).
+- (void)showReplaceableExchange:(SKAskBarExchange *)exchange {
     if (awaitingAnswer) {
         NSBeep();
         return;
     }
     if (currentExchange && [currentExchange replaceable] == NO)
         [self freezeCurrentExchange];
+    [exchange setReplaceable:YES];
+    currentExchange = exchange;
+    renderedExchange = nil;
+    followsAnswer = YES;
+    [self renderNow];
+}
+
+// A quiet note, like "Unlock the document…" or a scanned document.
+- (void)showNotice:(NSString *)message suggestion:(NSString *)suggestion {
     SKAskBarExchange *exchange = [[SKAskBarExchange alloc] init];
     [exchange setQuestion:@""];
     [exchange setErrorMessage:message];
-    [exchange setReplaceable:YES];
-    currentExchange = exchange;
-    [self renderCurrentExchangeScrollingToBottom:YES];
+    [exchange setErrorSuggestion:suggestion];
+    [exchange setNotice:YES];
+    [self showReplaceableExchange:exchange];
+}
+
+// An error not from the session, like a Keychain failure.
+- (void)showError:(NSString *)message suggestion:(NSString *)suggestion question:(NSString *)question {
+    SKAskBarExchange *exchange = [[SKAskBarExchange alloc] init];
+    [exchange setQuestion:question ?: @""];
+    [exchange setErrorMessage:message];
+    [exchange setErrorSuggestion:suggestion];
+    [self showReplaceableExchange:exchange];
 }
 
 - (void)updateControls {
@@ -615,68 +1007,121 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     } else {
         NSString *question = [[field stringValue] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         [askButton setTitle:NSLocalizedString(@"Ask", @"Button title")];
-        [askButton setToolTip:NSLocalizedString(@"Ask about this document", @"Tool tip message")];
+        [askButton setToolTip:[NSString stringWithFormat:NSLocalizedString(@"Ask %@ about this document", @"Tool tip message, the argument is the model name"), [SKAskSettings displayNameForModel:[SKAskSettings model]]]];
         [askButton setEnabled:[question length] > 0];
     }
+
+    BOOL busy = awaitingAnswer || [session isIndexing];
+    if (busy)
+        [spinner startAnimation:nil];
+    else
+        [spinner stopAnimation:nil];
+    NSString *status = busy ? [self statusString] : nil;
+    [spinner setToolTip:status];
+    [spinner setAccessibilityLabel:status];
 }
 
+// After an answer: back to the field for a follow-up, unless the focus is
+// somewhere the user put it (the PDF, the answer text to copy from, ...).
 - (void)focusQuestionFieldIfAppropriate {
     NSWindow *window = [[self view] window];
     if (window == nil || [window attachedSheet] || [field currentEditor])
         return;
-    // don't take the focus away from the PDF or another view the user went to
     id responder = [window firstResponder];
-    if (responder == nil || responder == window || [window firstResponderIsDescendantOf:[self view]])
+    if (responder == nil || responder == window || responder == askButton || responder == doneButton)
         [window makeFirstResponder:field];
 }
 
 #pragma mark API key
 
-- (void)beginAPIKeySheetForError:(NSError *)error {
+- (BOOL)isPlausibleAPIKey:(NSString *)key {
+    key = [key stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return [key hasPrefix:API_KEY_PREFIX] && [key length] >= MIN_API_KEY_LENGTH;
+}
+
+// Returns NO when the sheet cannot be shown (no window, or another sheet is open).
+- (BOOL)beginAPIKeySheetForError:(NSError *)error {
     NSWindow *window = [[self view] window];
-    if (window == nil || [window attachedSheet]) {
-        NSBeep();
-        return;
-    }
+    if (window == nil || [window attachedSheet] || keySheetIsOpen)
+        return NO;
 
     BOOL invalidKey = [[error domain] isEqualToString:SKAskErrorDomain] && [error code] == SKAskErrorInvalidAPIKey;
+    BOOL hasKey = [SKAskSettings hasAPIKey];
+    NSString *message = nil;
+    if (invalidKey)
+        message = NSLocalizedString(@"Anthropic did not accept your API key.", @"Message in alert dialog");
+    else if (hasKey)
+        message = NSLocalizedString(@"Change your Anthropic API key.", @"Message in alert dialog");
+    else
+        message = NSLocalizedString(@"Enter your Anthropic API key to use Find and Ask.", @"Message in alert dialog");
+    NSString *information = NSLocalizedString(@"Find and Ask sends your question and the most relevant passages of this document to Anthropic. Usage is billed to your Anthropic account. Your key is stored in your Keychain and sent only to Anthropic. To create a key, click the Help button or go to platform.claude.com.", @"Informative text in alert dialog");
+    if (hasKey)
+        information = [NSString stringWithFormat:@"%@\n\n%@", information, NSLocalizedString(@"A key is already saved. Enter a new key to replace it, or click Remove Key.", @"Informative text in alert dialog")];
+
     NSAlert *alert = [[NSAlert alloc] init];
-    [alert setMessageText:invalidKey ? NSLocalizedString(@"Your Anthropic API key was not accepted", @"Message in alert dialog") : NSLocalizedString(@"Anthropic API Key", @"Message in alert dialog")];
-    [alert setInformativeText:NSLocalizedString(@"Find and Ask sends your question and the most relevant passages of this document to Anthropic to answer it. Your API key is stored in your macOS Keychain and is sent only to Anthropic. You can create a key at console.anthropic.com.", @"Informative text in alert dialog")];
-    [alert addButtonWithTitle:NSLocalizedString(@"Save", @"Button title")];
+    [alert setMessageText:message];
+    [alert setInformativeText:information];
+    NSButton *saveButton = [alert addButtonWithTitle:NSLocalizedString(@"Save", @"Button title")];
     [alert addButtonWithTitle:NSLocalizedString(@"Cancel", @"Button title")];
-    if ([SKAskSettings hasAPIKey])
+    if (hasKey)
         [alert addButtonWithTitle:NSLocalizedString(@"Remove Key", @"Button title")];
+    [alert setShowsHelp:YES];
+    [alert setDelegate:self];
 
     NSSecureTextField *keyField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0.0, 0.0, 300.0, 22.0)];
-    [keyField setPlaceholderString:NSLocalizedString(@"API key", @"placeholder")];
+    [keyField setPlaceholderString:NSLocalizedString(@"sk-ant-…", @"placeholder")];
     [keyField setAccessibilityLabel:NSLocalizedString(@"API key", @"Accessibility description")];
+    [keyField setDelegate:self];
     [alert setAccessoryView:keyField];
     [alert layout];
     [[alert window] setInitialFirstResponder:keyField];
+    // enabled once the field holds something that looks like a key
+    [saveButton setEnabled:NO];
+
+    apiKeyField = keyField;
+    apiKeySaveButton = saveButton;
+    keySheetIsOpen = YES;
 
     __weak SKFindAskController *weakSelf = self;
     [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse returnCode){
         [weakSelf apiKeySheetDidEndWithReturnCode:returnCode key:[keyField stringValue]];
     }];
+    return YES;
+}
+
+// Help button of the key sheet
+- (BOOL)alertShowHelp:(NSAlert *)alert {
+    NSURL *url = [NSURL URLWithString:SKAskAPIKeysURLString];
+    if (url)
+        [[NSWorkspace sharedWorkspace] openURL:url];
+    return YES;
 }
 
 - (void)apiKeySheetDidEndWithReturnCode:(NSModalResponse)returnCode key:(NSString *)key {
     NSString *question = pendingQuestion;
     pendingQuestion = nil;
+    [apiKeyField setDelegate:nil];
+    apiKeyField = nil;
+    apiKeySaveButton = nil;
+    keySheetIsOpen = NO;
+
     if (returnCode == NSAlertFirstButtonReturn) {
         key = [key stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if ([key length] == 0)
+        if ([self isPlausibleAPIKey:key] == NO) {
+            // Save is only enabled for a plausible key; nothing to do
+        } else if ([SKAskSettings setAPIKey:key] == NO) {
+            [self showError:NSLocalizedString(@"The API key could not be saved in your Keychain.", @"Error message") suggestion:nil question:nil];
             return;
-        if ([SKAskSettings setAPIKey:key] == NO) {
-            [self showMessage:NSLocalizedString(@"The API key could not be saved in the Keychain.", @"Error message")];
+        } else if ([question length] > 0) {
+            [self askQuestion:question];
             return;
         }
-        if ([question length] > 0)
-            [self askQuestion:question];
     } else if (returnCode == NSAlertThirdButtonReturn) {
         [SKAskSettings setAPIKey:nil];
     }
+    // a key error shown without its suggestion while the sheet was open
+    if (currentExchange && [currentExchange replaceable])
+        [self renderNow];
 }
 
 #pragma mark Rendering
@@ -686,38 +1131,46 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     if ([label length] == 0)
         label = [NSString stringWithFormat:@"%lu", (unsigned long)([citation pageIndex] + 1)];
     NSString *reference = [NSString stringWithFormat:NSLocalizedString(@"p. %@", @"Citation page reference, e.g. p. 12"), label];
-    return [reference stringByReplacingOccurrencesOfString:@" " withString:@"\u00A0"];
+    return [reference stringByReplacingOccurrencesOfString:@" " withString:@" "];
 }
 
-- (NSString *)linkForCitation:(SKAskCitation *)citation {
-    [linkedCitations addObject:citation];
-    return [NSString stringWithFormat:@"%@%lu", SKAskCitationLinkPrefix, (unsigned long)([linkedCitations count] - 1)];
+// A link to a citation (revealed when clicked) or a question (asked again).
+- (NSString *)linkForTarget:(id)target {
+    [linkTargets addObject:target];
+    return [NSString stringWithFormat:@"%@%lu", SKAskLinkPrefix, (unsigned long)([linkTargets count] - 1)];
 }
 
 - (NSString *)toolTipForCitation:(SKAskCitation *)citation {
     NSString *text = [[citation citedText] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if ([text length] > MAX_TOOLTIP_LENGTH)
-        text = [[text substringToIndex:[text rangeOfComposedCharacterSequenceAtIndex:MAX_TOOLTIP_LENGTH].location] stringByAppendingString:@"\u2026"];
+        text = [[text substringToIndex:[text rangeOfComposedCharacterSequenceAtIndex:MAX_TOOLTIP_LENGTH].location] stringByAppendingString:@"…"];
     return text;
 }
 
-- (NSAttributedString *)citationMarkForCitation:(SKAskCitation *)citation {
+// A raised "p. 12" link, or for copying a plain " (p. 12)".
+- (NSAttributedString *)citationMarkForCitation:(SKAskCitation *)citation attributes:(NSDictionary *)attributes forCopying:(BOOL)forCopying {
+    if (forCopying)
+        return [[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@" (%@)", [self pageReferenceForCitation:citation]] attributes:attributes];
     NSFont *font = [NSFont systemFontOfSize:[NSFont systemFontSizeForControlSize:NSControlSizeMini]];
-    NSMutableAttributedString *mark = [[NSMutableAttributedString alloc] initWithString:@"\u202F" attributes:@{NSFontAttributeName: font}];
-    NSMutableDictionary *attributes = [NSMutableDictionary dictionary];
-    [attributes setObject:font forKey:NSFontAttributeName];
-    [attributes setObject:@4.0 forKey:NSBaselineOffsetAttributeName];
-    [attributes setObject:[self linkForCitation:citation] forKey:NSLinkAttributeName];
+    NSMutableDictionary *spaceAttributes = [NSMutableDictionary dictionaryWithObject:font forKey:NSFontAttributeName];
+    NSParagraphStyle *paragraphStyle = [attributes objectForKey:NSParagraphStyleAttributeName];
+    if (paragraphStyle)
+        [spaceAttributes setObject:paragraphStyle forKey:NSParagraphStyleAttributeName];
+    NSMutableAttributedString *mark = [[NSMutableAttributedString alloc] initWithString:@" " attributes:spaceAttributes];
+    NSMutableDictionary *linkAttributes = [spaceAttributes mutableCopy];
+    [linkAttributes setObject:@4.0 forKey:NSBaselineOffsetAttributeName];
+    [linkAttributes setObject:[self linkForTarget:citation] forKey:NSLinkAttributeName];
     NSString *toolTip = [self toolTipForCitation:citation];
     if ([toolTip length] > 0)
-        [attributes setObject:toolTip forKey:NSToolTipAttributeName];
-    [mark appendAttributedString:[[NSAttributedString alloc] initWithString:[self pageReferenceForCitation:citation] attributes:attributes]];
+        [linkAttributes setObject:toolTip forKey:NSToolTipAttributeName];
+    [mark appendAttributedString:[[NSAttributedString alloc] initWithString:[self pageReferenceForCitation:citation] attributes:linkAttributes]];
     return mark;
 }
 
 - (NSParagraphStyle *)paragraphStyleWithSpacingBefore:(CGFloat)spacingBefore {
     NSMutableParagraphStyle *style = [[NSParagraphStyle defaultParagraphStyle] mutableCopy];
-    [style setParagraphSpacing:3.0];
+    [style setLineSpacing:LINE_SPACING];
+    [style setParagraphSpacing:PARAGRAPH_SPACING];
     [style setParagraphSpacingBefore:spacingBefore];
     [style setLineBreakMode:NSLineBreakByWordWrapping];
     return style;
@@ -727,9 +1180,11 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     CGFloat markerIndent = 4.0 + 16.0 * level;
     CGFloat textIndent = markerIndent + 18.0;
     NSMutableParagraphStyle *style = [[self paragraphStyleWithSpacingBefore:0.0] mutableCopy];
+    [style setParagraphSpacing:0.5 * PARAGRAPH_SPACING];
     [style setFirstLineHeadIndent:markerIndent];
     [style setHeadIndent:textIndent];
-    [style setTabStops:@[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:textIndent options:@{}]]];
+    // natural, so right-to-left lists indent from the right
+    [style setTabStops:@[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentNatural location:textIndent options:@{}]]];
     [style setDefaultTabInterval:16.0];
     return style;
 }
@@ -743,7 +1198,7 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     return font ?: [NSFont systemFontOfSize:size];
 }
 
-- (NSAttributedString *)attributedStringForAnswer:(SKAskAnswer *)answer attributes:(NSDictionary *)attributes {
+- (NSAttributedString *)attributedStringForAnswer:(SKAskAnswer *)answer attributes:(NSDictionary *)attributes forCopying:(BOOL)forCopying {
     NSString *text = [answer text] ?: @"";
     SKAskMarkdownRendering *rendering = [SKAskMarkdownRendering renderingWithMarkdown:text partial:[answer isComplete] == NO];
     NSMutableAttributedString *body = [[NSMutableAttributedString alloc] initWithString:[rendering string] attributes:attributes];
@@ -759,9 +1214,13 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
             case SKAskMarkdownSpanTypeHeading:
                 [body applyFontTraits:NSBoldFontMask range:range];
                 break;
+            case SKAskMarkdownSpanTypeItalic:
+                [body applyFontTraits:NSItalicFontMask range:range];
+                break;
             case SKAskMarkdownSpanTypeCode:
                 [body addAttribute:NSFontAttributeName value:codeFont range:range];
-                [body addAttribute:NSBackgroundColorAttributeName value:[NSColor quaternaryLabelColor] range:range];
+                if (forCopying == NO)
+                    [body addAttribute:NSBackgroundColorAttributeName value:[NSColor quaternaryLabelColor] range:range];
                 break;
             case SKAskMarkdownSpanTypeListItem:
                 [body addAttribute:NSParagraphStyleAttributeName value:[self listParagraphStyleForLevel:[span level]] range:range];
@@ -769,7 +1228,7 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
         }
     }
 
-    // citation references, after the passages they support; insert from the end so earlier indexes stay valid
+    // citation references, after the passages they support
     NSArray<SKAskCitation *> *citations = [answer citations];
     if ([citations count] > 0) {
         NSMutableArray<NSValue *> *answerRanges = [NSMutableArray array];
@@ -781,18 +1240,35 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
             [pageRanges addObject:[NSValue valueWithRange:[citation pageRange]]];
         }
         NSArray<SKAskCitationMark *> *marks = [SKAskCitationMark marksForText:text answerRanges:answerRanges pageIndexes:pageIndexes pageRanges:pageRanges];
-        for (SKAskCitationMark *mark in [marks reverseObjectEnumerator]) {
+        // Make the marks in reading order, so a mark keeps its link while more
+        // citations stream in after it (and the text before them is not
+        // rendered again); insert them from the end so earlier indexes stay valid.
+        NSMutableArray<NSAttributedString *> *markStrings = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *markLocations = [NSMutableArray array];
+        NSUInteger bodyLength = [body length];
+        for (SKAskCitationMark *mark in marks) {
             if ([mark citationIndex] >= [citations count])
                 continue;
-            NSUInteger location = MIN([rendering renderedIndexForSourceIndex:[mark sourceIndex]], [body length]);
-            [body insertAttributedString:[self citationMarkForCitation:[citations objectAtIndex:[mark citationIndex]]] atIndex:location];
+            NSUInteger location = MIN([rendering renderedIndexForSourceIndex:[mark sourceIndex]], bodyLength);
+            // the mark belongs to the paragraph it ends, so it takes that paragraph's style (a list item's indent)
+            NSMutableDictionary *markAttributes = [attributes mutableCopy];
+            if (bodyLength > 0) {
+                id paragraphStyle = [body attribute:NSParagraphStyleAttributeName atIndex:location < bodyLength ? location : location - 1 effectiveRange:NULL];
+                if (paragraphStyle)
+                    [markAttributes setObject:paragraphStyle forKey:NSParagraphStyleAttributeName];
+            }
+            [markStrings addObject:[self citationMarkForCitation:[citations objectAtIndex:[mark citationIndex]] attributes:markAttributes forCopying:forCopying]];
+            [markLocations addObject:[NSNumber numberWithUnsignedInteger:location]];
         }
+        NSUInteger i = [markStrings count];
+        while (i-- > 0)
+            [body insertAttributedString:[markStrings objectAtIndex:i] atIndex:[[markLocations objectAtIndex:i] unsignedIntegerValue]];
     }
 
     return body;
 }
 
-- (NSAttributedString *)sourcesForCitations:(NSArray<SKAskCitation *> *)citations attributes:(NSDictionary *)attributes {
+- (NSAttributedString *)sourcesForCitations:(NSArray<SKAskCitation *> *)citations attributes:(NSDictionary *)attributes forCopying:(BOOL)forCopying {
     NSMutableDictionary<NSNumber *, SKAskCitation *> *citationForPage = [NSMutableDictionary dictionary];
     for (SKAskCitation *citation in citations) {
         NSNumber *page = [NSNumber numberWithUnsignedInteger:[citation pageIndex]];
@@ -807,7 +1283,8 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
         SKAskCitation *citation = [citationForPage objectForKey:page];
         [sources appendAttributedString:[[NSAttributedString alloc] initWithString:first ? @" " : @", " attributes:attributes]];
         NSMutableDictionary *linkAttributes = [attributes mutableCopy];
-        [linkAttributes setObject:[self linkForCitation:citation] forKey:NSLinkAttributeName];
+        if (forCopying == NO)
+            [linkAttributes setObject:[self linkForTarget:citation] forKey:NSLinkAttributeName];
         [sources appendAttributedString:[[NSAttributedString alloc] initWithString:[self pageReferenceForCitation:citation] attributes:linkAttributes]];
         first = NO;
     }
@@ -818,29 +1295,34 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     switch ([session state]) {
         case SKAskSessionStateIndexing:
             if (indexingProgress > 0.0)
-                return [NSString stringWithFormat:NSLocalizedString(@"Reading document\u2026 %ld%%", @"Status message, percentage done"), (long)round(100.0 * MIN(indexingProgress, 1.0))];
-            return NSLocalizedString(@"Reading document\u2026", @"Status message");
+                return [NSString stringWithFormat:NSLocalizedString(@"Reading the document… %ld%%", @"Status message, percentage done"), (long)round(100.0 * MIN(indexingProgress, 1.0))];
+            return NSLocalizedString(@"Reading the document…", @"Status message");
         case SKAskSessionStateRetrieving:
-            return NSLocalizedString(@"Finding relevant passages\u2026", @"Status message");
+            return NSLocalizedString(@"Finding relevant passages…", @"Status message");
         case SKAskSessionStateWaiting:
-            return NSLocalizedString(@"Thinking\u2026", @"Status message");
+            return retryStatus ?: NSLocalizedString(@"Thinking…", @"Status message");
         case SKAskSessionStateStreaming:
-            return [[[currentExchange answer] text] length] > 0 ? nil : NSLocalizedString(@"Thinking\u2026", @"Status message");
+            return [[[currentExchange answer] text] length] > 0 ? nil : NSLocalizedString(@"Thinking…", @"Status message");
         case SKAskSessionStateIdle:
         default:
-            return [currentExchange answer] ? nil : NSLocalizedString(@"Thinking\u2026", @"Status message");
+            if (awaitingAnswer == NO && [session isIndexing])
+                return NSLocalizedString(@"Reading the document…", @"Status message");
+            return [currentExchange answer] ? nil : NSLocalizedString(@"Thinking…", @"Status message");
     }
+}
+
+- (NSFont *)questionFont {
+    return [NSFont systemFontOfSize:BODY_FONT_SIZE weight:NSFontWeightSemibold] ?: [NSFont boldSystemFontOfSize:BODY_FONT_SIZE];
 }
 
 - (NSAttributedString *)attributedStringForExchange:(SKAskBarExchange *)exchange isFirst:(BOOL)isFirst {
     NSMutableAttributedString *result = [[NSMutableAttributedString alloc] init];
-    NSFont *font = [NSFont systemFontOfSize:[NSFont systemFontSize]];
+    NSFont *font = [NSFont systemFontOfSize:BODY_FONT_SIZE];
     NSFont *smallFont = [NSFont systemFontOfSize:[NSFont smallSystemFontSize]];
     NSParagraphStyle *style = [self paragraphStyleWithSpacingBefore:0.0];
     NSDictionary *bodyAttributes = @{NSFontAttributeName: font, NSForegroundColorAttributeName: [NSColor labelColor], NSParagraphStyleAttributeName: style};
-    NSDictionary *questionAttributes = @{NSFontAttributeName: font, NSForegroundColorAttributeName: [NSColor secondaryLabelColor], NSParagraphStyleAttributeName: [self paragraphStyleWithSpacingBefore:isFirst ? 0.0 : 12.0]};
+    NSDictionary *questionAttributes = @{NSFontAttributeName: [self questionFont], NSForegroundColorAttributeName: [NSColor labelColor], NSParagraphStyleAttributeName: [self paragraphStyleWithSpacingBefore:isFirst ? 0.0 : QUESTION_SPACING]};
     NSDictionary *secondaryAttributes = @{NSFontAttributeName: smallFont, NSForegroundColorAttributeName: [NSColor secondaryLabelColor], NSParagraphStyleAttributeName: style};
-    NSDictionary *errorAttributes = @{NSFontAttributeName: font, NSForegroundColorAttributeName: [NSColor systemRedColor], NSParagraphStyleAttributeName: style};
     NSAttributedString *newline = [[NSAttributedString alloc] initWithString:@"\n" attributes:bodyAttributes];
     SKAskAnswer *answer = [exchange answer];
 
@@ -851,6 +1333,18 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
             [result appendAttributedString:newline];
         [result appendAttributedString:paragraph];
         needsNewline = YES;
+    };
+    // a secondary line, with an Ask Again link after it when the question can be asked again
+    NSAttributedString *(^secondaryLine)(NSString *, BOOL) = ^NSAttributedString *(NSString *text, BOOL askAgain){
+        NSMutableAttributedString *line = [[NSMutableAttributedString alloc] initWithString:text ?: @"" attributes:secondaryAttributes];
+        if (askAgain && [[exchange question] length] > 0 && (exchange != self->currentExchange || self->awaitingAnswer == NO)) {
+            if ([line length] > 0)
+                [line appendAttributedString:[[NSAttributedString alloc] initWithString:@" " attributes:secondaryAttributes]];
+            NSMutableDictionary *linkAttributes = [secondaryAttributes mutableCopy];
+            [linkAttributes setObject:[self linkForTarget:[exchange question]] forKey:NSLinkAttributeName];
+            [line appendAttributedString:[[NSAttributedString alloc] initWithString:NSLocalizedString(@"Ask Again", @"Link title") attributes:linkAttributes]];
+        }
+        return line;
     };
 
     if ([[exchange question] length] > 0)
@@ -863,107 +1357,237 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     }
 
     if ([[answer text] length] > 0)
-        appendParagraph([self attributedStringForAnswer:answer attributes:bodyAttributes]);
+        appendParagraph([self attributedStringForAnswer:answer attributes:bodyAttributes forCopying:NO]);
 
     if ([answer isComplete] && [[answer citations] count] > 0)
-        appendParagraph([self sourcesForCitations:[answer citations] attributes:secondaryAttributes]);
+        appendParagraph([self sourcesForCitations:[answer citations] attributes:secondaryAttributes forCopying:NO]);
 
-    if ([[exchange errorMessage] length] > 0)
-        appendParagraph([[NSAttributedString alloc] initWithString:[exchange errorMessage] attributes:errorAttributes]);
-    else if ([exchange stopped])
-        appendParagraph([[NSAttributedString alloc] initWithString:NSLocalizedString(@"Stopped", @"Status message") attributes:secondaryAttributes]);
+    if ([[exchange errorMessage] length] > 0) {
+        if ([exchange notice]) {
+            appendParagraph([[NSAttributedString alloc] initWithString:[exchange errorMessage] attributes:secondaryAttributes]);
+        } else {
+            // U+26A0 with the text presentation selector: a plain warning sign
+            NSString *message = [@"⚠︎ " stringByAppendingString:[exchange errorMessage]];
+            appendParagraph([[NSAttributedString alloc] initWithString:message attributes:bodyAttributes]);
+        }
+        // the key sheet says what to do while it is open
+        BOOL showsSuggestion = [[exchange errorSuggestion] length] > 0 && (keySheetIsOpen == NO || exchange != currentExchange);
+        // a replaceable error stays current, so Ask Again would only repeat the Ask button
+        BOOL askAgain = [exchange retryable] && [exchange replaceable] == NO;
+        if (showsSuggestion || askAgain)
+            appendParagraph(secondaryLine(showsSuggestion ? [exchange errorSuggestion] : @"", askAgain));
+    } else if ([exchange stopped]) {
+        appendParagraph(secondaryLine(NSLocalizedString(@"Stopped.", @"Status message"), YES));
+    }
 
     return result;
 }
 
-- (BOOL)isAnswerScrolledToBottom {
-    NSRect visibleRect = [[answerScrollView contentView] documentVisibleRect];
-    return NSMaxY(visibleRect) >= NSHeight([answerTextView frame]) - 2.0;
+// Copy Answer: the answer with plain " (p. 12)" references and a Sources
+// line, without links (RTF and plain text on the pasteboard).
+- (NSAttributedString *)attributedStringForCopyingExchange:(SKAskBarExchange *)exchange {
+    SKAskAnswer *answer = [exchange answer];
+    if ([[answer text] length] == 0)
+        return nil;
+    NSFont *font = [NSFont systemFontOfSize:BODY_FONT_SIZE];
+    NSDictionary *attributes = @{NSFontAttributeName: font, NSParagraphStyleAttributeName: [self paragraphStyleWithSpacingBefore:0.0]};
+    NSMutableAttributedString *result = [[self attributedStringForAnswer:answer attributes:attributes forCopying:YES] mutableCopy];
+    if ([answer isComplete] && [[answer citations] count] > 0) {
+        [result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:attributes]];
+        [result appendAttributedString:[self sourcesForCitations:[answer citations] attributes:attributes forCopying:YES]];
+    }
+    return result;
 }
 
-- (void)scrollAnswerToBottom {
-    [answerTextView scrollRangeToVisible:NSMakeRange([answerTextStorage length], 0)];
+#pragma mark Updating the transcript
+
+// Streamed updates are coalesced to RENDER_INTERVAL; state changes that the
+// user caused (ask, stop, finish, fail) render right away with -renderNow.
+- (void)setNeedsRender {
+    if (renderScheduled || [self isViewLoaded] == NO)
+        return;
+    renderScheduled = YES;
+    NSTimeInterval delay = MAX(0.0, lastRenderTime + RENDER_INTERVAL - [NSDate timeIntervalSinceReferenceDate]);
+    // common modes, so it also runs while the user scrolls or resizes the window
+    [self performSelector:@selector(scheduledRender) withObject:nil afterDelay:delay inModes:@[NSRunLoopCommonModes]];
 }
 
-- (void)renderCurrentExchangeScrollingToBottom:(BOOL)forceScroll {
+- (void)scheduledRender {
+    renderScheduled = NO;
+    // don't change the text under a selection being dragged out in it
+    NSWindow *window = [[self view] window];
+    if (([NSEvent pressedMouseButtons] & 1) != 0 && window && [window firstResponder] == [answerArea textView]) {
+        lastRenderTime = [NSDate timeIntervalSinceReferenceDate];
+        [self setNeedsRender];
+        return;
+    }
+    [self renderCurrentExchange];
+}
+
+- (void)renderNow {
+    if (renderScheduled) {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledRender) object:nil];
+        renderScheduled = NO;
+    }
+    [self renderCurrentExchange];
+}
+
+// Replaces the text of the current exchange (everything after frozenLength),
+// only from the first character or attribute that changed, so a selection in
+// the text before it survives and only new text is laid out again. Runs
+// while the bar is hidden too; only the panel's height waits for the window.
+- (void)renderCurrentExchange {
+    if ([self isViewLoaded] == NO)
+        return;
+    lastRenderTime = [NSDate timeIntervalSinceReferenceDate];
+
+    NSUInteger linkCount = [linkTargets count];
+    if (frozenLinkCount > linkCount)
+        frozenLinkCount = linkCount;
+    [linkTargets removeObjectsInRange:NSMakeRange(frozenLinkCount, linkCount - frozenLinkCount)];
+
+    NSAttributedString *attrString = currentExchange ? [self attributedStringForExchange:currentExchange isFirst:frozenLength == 0] : [[NSAttributedString alloc] init];
+    NSTextStorage *textStorage = [answerArea textStorage];
+    NSUInteger length = [textStorage length];
+    if (frozenLength > length) {
+        frozenLength = length;
+        renderedExchange = nil;
+    }
+    NSUInteger oldLength = length - frozenLength;
+    NSUInteger prefixLength = 0;
+    if (renderedExchange && [renderedExchange length] == oldLength)
+        prefixLength = SKAskCommonPrefixLength(renderedExchange, attrString);
+
+    NSRange replaceRange = NSMakeRange(frozenLength + prefixLength, oldLength - prefixLength);
+    NSAttributedString *replacement = [attrString attributedSubstringFromRange:NSMakeRange(prefixLength, [attrString length] - prefixLength)];
+    if (replaceRange.length > 0 || [replacement length] > 0) {
+        [textStorage beginEditing];
+        [textStorage replaceCharactersInRange:replaceRange withAttributedString:replacement];
+        [textStorage endEditing];
+    }
+    renderedExchange = [attrString copy];
+
+    [self updateAnswerArea];
+}
+
+#pragma mark Answer panel height and scrolling
+
+// The one place that sets the panel's height: the constant of one constraint,
+// set directly (never animated), to the height of all of the text. The
+// constraints added in -didAddFindAskBar cap it.
+- (void)updateAnswerArea {
     if ([self isViewLoaded] == NO)
         return;
 
-    BOOL wasAtBottom = forceScroll || [self isAnswerScrolledToBottom];
+    // while the bar is hidden or slides away it keeps its height; it is
+    // measured again when it comes back
+    if (isRemovingBar || [[self view] window] == nil)
+        return;
 
-    NSUInteger linkCount = [linkedCitations count];
-    if (frozenLinkCount > linkCount)
-        frozenLinkCount = linkCount;
-    [linkedCitations removeObjectsInRange:NSMakeRange(frozenLinkCount, linkCount - frozenLinkCount)];
+    BOOL hasText = [[answerArea textStorage] length] > 0;
+    [answerArea setHidden:hasText == NO];
+    [shadowView setHidden:hasText == NO];
 
-    NSAttributedString *attrString = currentExchange ? [self attributedStringForExchange:currentExchange isFirst:frozenLength == 0] : [[NSAttributedString alloc] init];
-    NSUInteger length = [answerTextStorage length];
-    if (frozenLength > length)
-        frozenLength = length;
+    SKAskAnswerTextView *textView = [answerArea textView];
+    // never laid out yet: measuring now would wrap at the wrong width
+    if (hasText && NSWidth([[answerArea scrollView] frame]) < 1.0)
+        [[self view] layoutSubtreeIfNeeded];
 
-    [answerTextStorage beginEditing];
-    [answerTextStorage replaceCharactersInRange:NSMakeRange(frozenLength, length - frozenLength) withAttributedString:attrString];
-    [answerTextStorage endEditing];
+    CGFloat height = hasText ? [answerArea layOutTextAndReturnFittingHeight] : 0.0;
+    lastMeasuredWidth = NSWidth([textView frame]);
+    if (fabs(height - [answerHeightConstraint constant]) >= 0.5) {
+        [answerHeightConstraint setConstant:height];
+        // Scrolling to the end needs the panel's new height; without this the
+        // scroll would use the old height and be corrected only after a frame
+        // was drawn. Only the bar's frames change: nothing else depends on it.
+        if (followsAnswer)
+            [[[self view] superview] layoutSubtreeIfNeeded];
+    }
 
-    [self updateAnswerAreaHeightAnimating:YES];
-
-    if (wasAtBottom)
+    if (followsAnswer)
         [self scrollAnswerToBottom];
 }
 
-#pragma mark Answer area height
-
-- (CGFloat)desiredAnswerHeight {
-    if ([answerTextStorage length] == 0)
-        return 0.0;
-    NSLayoutManager *layoutManager = [answerTextView layoutManager];
-    NSTextContainer *textContainer = [answerTextView textContainer];
-    [layoutManager ensureLayoutForTextContainer:textContainer];
-    return ceil(NSHeight([layoutManager usedRectForTextContainer:textContainer]) + 2.0 * [answerTextView textContainerInset].height);
+- (void)scrollAnswerToBottom {
+    isScrollingAnswer = YES;
+    [answerArea scrollToBottom];
+    isScrollingAnswer = NO;
+    lastClipSize = [[[answerArea scrollView] contentView] bounds].size;
 }
 
-- (void)updateAnswerAreaHeightAnimating:(BOOL)animate {
-    if ([self isViewLoaded] == NO)
+- (void)setNeedsAnswerAreaUpdate {
+    if (answerAreaUpdateScheduled)
         return;
-
-    CGFloat newHeight = [self desiredAnswerHeight];
-    CGFloat oldHeight = [answerHeightConstraint constant];
-    if (fabs(newHeight - oldHeight) < 0.5)
-        return;
-
-    // the bar stays collapsed while it is not in a window or is being removed
-    if ([[self view] window] == nil || isRemovingBar)
-        return;
-
-    [shadowView setHidden:newHeight < 0.5];
-
-    // animate opening, closing and big jumps; small steps while text streams in follow it directly
-    animate = animate && [NSView shouldShowSlideAnimation] &&
-        (oldHeight < 0.5 || newHeight < 0.5 || fabs(newHeight - oldHeight) > HEIGHT_ANIMATION_THRESHOLD);
-
-    if (animate) {
-        NSLayoutConstraint *constraint = answerHeightConstraint;
-        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context){
-                [context setDuration:HEIGHT_ANIMATION_DURATION];
-                [[constraint animator] setConstant:newHeight];
-            }
-            completionHandler:^{}];
-    } else {
-        [answerHeightConstraint setConstant:newHeight];
-    }
+    answerAreaUpdateScheduled = YES;
+    // not from inside the layout pass that changed the frames
+    [self performSelector:@selector(scheduledAnswerAreaUpdate) withObject:nil afterDelay:0.0 inModes:@[NSRunLoopCommonModes]];
 }
 
-- (void)scheduledHeightUpdate {
-    heightUpdateScheduled = NO;
-    [self updateAnswerAreaHeightAnimating:NO];
+- (void)scheduledAnswerAreaUpdate {
+    answerAreaUpdateScheduled = NO;
+    [self updateAnswerArea];
 }
 
-// The text view changes size when its width changes (window resized) or its text is laid out.
+// The panel got narrower or wider with the window, which changes how the
+// text wraps: measure again. (Growth from new text is handled where the text
+// is added, in -updateAnswerArea.)
 - (void)answerTextViewFrameDidChange:(NSNotification *)notification {
-    if (heightUpdateScheduled == NO && [[self view] window]) {
-        heightUpdateScheduled = YES;
-        [self performSelector:@selector(scheduledHeightUpdate) withObject:nil afterDelay:0.0];
+    if (fabs(NSWidth([[answerArea textView] frame]) - lastMeasuredWidth) >= 0.5)
+        [self setNeedsAnswerAreaUpdate];
+}
+
+// The visible part changed size: the panel grew or reached its maximum height.
+- (void)answerClipViewFrameDidChange:(NSNotification *)notification {
+    if (followsAnswer)
+        [self setNeedsAnswerAreaUpdate];
+}
+
+// Scrolling by the user (the visible size stayed the same) decides whether
+// the transcript keeps following the answer: scrolled up, it stays put;
+// scrolled back to the end, it follows again.
+- (void)answerClipViewBoundsDidChange:(NSNotification *)notification {
+    NSSize clipSize = [[[answerArea scrollView] contentView] bounds].size;
+    BOOL sizeChanged = NSEqualSizes(clipSize, lastClipSize) == NO;
+    lastClipSize = clipSize;
+    if (isScrollingAnswer || sizeChanged)
+        return;
+    followsAnswer = [answerArea isScrolledToBottom];
+}
+
+#pragma mark Question history
+
+// Up and Down in the field step through the questions of this conversation;
+// moving down past the newest brings back what was being typed.
+- (BOOL)recallQuestionGoingBack:(BOOL)back {
+    NSUInteger count = [questionHistory count];
+    if (count == 0)
+        return NO;
+    if (back) {
+        if (historyIndex == NSNotFound) {
+            historyDraft = [field stringValue];
+            historyIndex = count - 1;
+        } else if (historyIndex > 0) {
+            historyIndex--;
+        } else {
+            NSBeep();
+            return YES;
+        }
+    } else {
+        if (historyIndex == NSNotFound)
+            return NO;
+        if (historyIndex + 1 < count)
+            historyIndex++;
+        else
+            historyIndex = NSNotFound;
     }
+    NSString *string = historyIndex == NSNotFound ? (historyDraft ?: @"") : [questionHistory objectAtIndex:MIN(historyIndex, count - 1)];
+    if (historyIndex == NSNotFound)
+        historyDraft = nil;
+    [field setStringValue:string];
+    NSText *editor = [field currentEditor];
+    [editor setSelectedRange:NSMakeRange([string length], 0)];
+    [self updateControls];
+    return YES;
 }
 
 #pragma mark NSSearchFieldDelegate
@@ -977,31 +1601,87 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     } else if (command == @selector(cancelOperation:)) {
         [self cancelOrClose];
         return YES;
+    } else if (command == @selector(scrollPageUp:) || command == @selector(pageUp:)) {
+        [answerArea scrollAnswerPageUp:YES];
+        return YES;
+    } else if (command == @selector(scrollPageDown:) || command == @selector(pageDown:)) {
+        [answerArea scrollAnswerPageUp:NO];
+        return YES;
+    } else if (command == @selector(moveUp:)) {
+        return [self recallQuestionGoingBack:YES];
+    } else if (command == @selector(moveDown:)) {
+        return [self recallQuestionGoingBack:NO];
     }
     return NO;
 }
 
 - (void)controlTextDidChange:(NSNotification *)notification {
-    if ([notification object] == field)
+    id object = [notification object];
+    if (object == field) {
+        // typing makes the text a new draft
+        historyIndex = NSNotFound;
+        historyDraft = nil;
         [self updateControls];
+    } else if (object == apiKeyField) {
+        [apiKeySaveButton setEnabled:[self isPlausibleAPIKey:[apiKeyField stringValue]]];
+    }
 }
 
 #pragma mark NSTextViewDelegate
 
 - (BOOL)textView:(NSTextView *)textView clickedOnLink:(id)link atIndex:(NSUInteger)charIndex {
-    if (textView != answerTextView)
+    if (textView != [answerArea textView])
         return NO;
     NSString *string = nil;
     if ([link isKindOfClass:[NSURL class]])
         string = [link absoluteString];
     else if ([link isKindOfClass:[NSString class]])
         string = link;
-    if ([string hasPrefix:SKAskCitationLinkPrefix] == NO)
+    if ([string hasPrefix:SKAskLinkPrefix] == NO)
         return NO;
-    NSInteger i = [[string substringFromIndex:[SKAskCitationLinkPrefix length]] integerValue];
-    if (i >= 0 && (NSUInteger)i < [linkedCitations count])
-        [delegate findAskController:self revealCitation:[linkedCitations objectAtIndex:(NSUInteger)i]];
+    NSInteger i = [[string substringFromIndex:[SKAskLinkPrefix length]] integerValue];
+    if (i < 0 || (NSUInteger)i >= [linkTargets count])
+        return YES;
+    id target = [linkTargets objectAtIndex:(NSUInteger)i];
+    if ([target isKindOfClass:[NSString class]])
+        [self askQuestion:target];
+    else
+        [delegate findAskController:self revealCitation:target];
     return YES;
+}
+
+// The exchange the character at charIndex belongs to.
+- (SKAskBarExchange *)exchangeAtIndex:(NSUInteger)charIndex {
+    if (currentExchange && charIndex >= frozenLength)
+        return currentExchange;
+    for (SKAskBarExchange *exchange in frozenExchanges) {
+        NSRange range = [exchange transcriptRange];
+        if (charIndex >= range.location && charIndex <= NSMaxRange(range))
+            return exchange;
+    }
+    return nil;
+}
+
+- (NSMenu *)textView:(NSTextView *)view menu:(NSMenu *)menu forEvent:(NSEvent *)event atIndex:(NSUInteger)charIndex {
+    if (view != [answerArea textView] || menu == nil)
+        return menu;
+    SKAskBarExchange *exchange = [self exchangeAtIndex:charIndex];
+    if (exchange == nil)
+        return menu;
+    NSInteger index = 0;
+    if ([[[exchange answer] text] length] > 0) {
+        NSMenuItem *item = [menu insertItemWithTitle:NSLocalizedString(@"Copy Answer", @"Menu item title") action:@selector(copyAnswer:) keyEquivalent:@"" atIndex:index++];
+        [item setTarget:self];
+        [item setRepresentedObject:exchange];
+    }
+    if ([[exchange question] length] > 0 && (exchange != currentExchange || awaitingAnswer == NO)) {
+        NSMenuItem *item = [menu insertItemWithTitle:NSLocalizedString(@"Ask Again", @"Menu item title") action:@selector(askAgain:) keyEquivalent:@"" atIndex:index++];
+        [item setTarget:self];
+        [item setRepresentedObject:exchange];
+    }
+    if (index > 0)
+        [menu insertItem:[NSMenuItem separatorItem] atIndex:index];
+    return menu;
 }
 
 #pragma mark SKAskSessionDelegate
@@ -1009,24 +1689,47 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
 - (void)askSessionDidChangeState:(SKAskSession *)aSession {
     if (aSession != session)
         return;
+    if ([session state] != SKAskSessionStateWaiting)
+        retryStatus = nil;
     [self updateControls];
     if (awaitingAnswer && currentExchange)
-        [self renderCurrentExchangeScrollingToBottom:NO];
+        [self setNeedsRender];
 }
 
 - (void)askSession:(SKAskSession *)aSession didUpdateIndexingProgress:(double)fraction {
     if (aSession != session)
         return;
     indexingProgress = fraction;
+    [self updateControls];
     if (awaitingAnswer && currentExchange)
-        [self renderCurrentExchangeScrollingToBottom:NO];
+        [self setNeedsRender];
+}
+
+- (void)askSession:(SKAskSession *)aSession didFinishIndexingWithError:(NSError *)error {
+    if (aSession != session)
+        return;
+    [self updateControls];
+    // a quiet note before any question: this document cannot be answered from
+    // (a question waiting for the index gets its own error)
+    if (error && awaitingAnswer == NO && (currentExchange == nil || [currentExchange replaceable]))
+        [self showNotice:[error localizedDescription] suggestion:[error localizedRecoverySuggestion]];
+}
+
+- (void)askSession:(SKAskSession *)aSession willRetryAfterError:(NSError *)error delay:(NSTimeInterval)delay {
+    if (aSession != session || awaitingAnswer == NO)
+        return;
+    retryStatus = NSLocalizedString(@"Claude is busy. Trying again…", @"Status message");
+    [self updateControls];
+    [self setNeedsRender];
 }
 
 - (void)askSession:(SKAskSession *)aSession didUpdateAnswer:(SKAskAnswer *)answer {
     if (aSession != session || awaitingAnswer == NO || currentExchange == nil)
         return;
+    if ([[answer text] length] > 0)
+        retryStatus = nil;
     [currentExchange setAnswer:answer];
-    [self renderCurrentExchangeScrollingToBottom:NO];
+    [self setNeedsRender];
 }
 
 - (void)askSession:(SKAskSession *)aSession didFinishAnswer:(SKAskAnswer *)answer {
@@ -1034,8 +1737,9 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
         return;
     NSString *question = [currentExchange question];
     awaitingAnswer = NO;
+    retryStatus = nil;
     [currentExchange setAnswer:answer];
-    [self renderCurrentExchangeScrollingToBottom:NO];
+    [self renderNow];
     [self freezeCurrentExchange];
 
     // ready for a follow-up question
@@ -1045,7 +1749,33 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
     [self updateControls];
     [self focusQuestionFieldIfAppropriate];
 
-    NSAccessibilityPostNotificationWithUserInfo(answerTextView, NSAccessibilityAnnouncementRequestedNotification, @{NSAccessibilityAnnouncementKey: NSLocalizedString(@"Answer ready", @"Accessibility announcement"), NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
+    NSAccessibilityPostNotificationWithUserInfo([answerArea textView], NSAccessibilityAnnouncementRequestedNotification, @{NSAccessibilityAnnouncementKey: NSLocalizedString(@"Answer ready", @"Accessibility announcement"), NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
+}
+
+// Whether asking the same question again may work (network trouble, a busy
+// or failing server), as opposed to a problem with the key, the document,
+// the question or the account.
+- (BOOL)isRetryableError:(NSError *)error {
+    if ([[error domain] isEqualToString:SKAskErrorDomain] == NO)
+        return YES;
+    NSNumber *shouldRetry = [[error userInfo] objectForKey:SKAskShouldRetryErrorKey];
+    if (shouldRetry && [shouldRetry boolValue] == NO)
+        return NO;
+    switch ((SKAskErrorCode)[error code]) {
+        case SKAskErrorNetwork:
+        case SKAskErrorRateLimited:
+        case SKAskErrorOverloaded:
+            return YES;
+        case SKAskErrorAPI: {
+            if ([[[error userInfo] objectForKey:SKAskAPIErrorTypeErrorKey] isEqual:@"refusal"])
+                return NO;
+            NSInteger status = [[[error userInfo] objectForKey:SKAskHTTPStatusErrorKey] integerValue];
+            // no status: the stream broke off or came back empty
+            return status == 0 || status == 408 || status == 429 || status >= 500;
+        }
+        default:
+            return NO;
+    }
 }
 
 - (void)askSession:(SKAskSession *)aSession didFailWithError:(NSError *)error {
@@ -1053,24 +1783,27 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
         return;
     BOOL wasAwaiting = awaitingAnswer;
     awaitingAnswer = NO;
+    retryStatus = nil;
 
     if (currentExchange == nil || wasAwaiting == NO) {
-        // not about a question shown here, e.g. preparing the index
+        // not about a question shown here
         if (currentExchange && [currentExchange replaceable] == NO)
             [self freezeCurrentExchange];
         SKAskBarExchange *exchange = [[SKAskBarExchange alloc] init];
         [exchange setQuestion:@""];
         currentExchange = exchange;
+        renderedExchange = nil;
     }
 
     NSString *message = [error localizedDescription];
     if ([message length] == 0)
         message = NSLocalizedString(@"The question could not be answered.", @"Error message");
-    // the suggestion carries what to do next (set a key, wait and retry, run OCR, ...)
     NSString *suggestion = [error localizedRecoverySuggestion];
-    if ([suggestion length] > 0 && [message rangeOfString:suggestion].location == NSNotFound)
-        message = [NSString stringWithFormat:@"%@ %@", message, suggestion];
+    if ([suggestion length] > 0 && [message rangeOfString:suggestion].location != NSNotFound)
+        suggestion = nil;
     [currentExchange setErrorMessage:message];
+    [currentExchange setErrorSuggestion:suggestion];
+    [currentExchange setRetryable:[self isRetryableError:error]];
 
     // a refused answer must not leave its partial text on screen
     if ([[error domain] isEqualToString:SKAskErrorDomain] &&
@@ -1079,16 +1812,18 @@ static NSString * const SKAskCitationLinkPrefix = @"skim-find-and-ask-citation:"
 
     BOOL keyError = [[error domain] isEqualToString:SKAskErrorDomain] &&
                     ([error code] == SKAskErrorMissingAPIKey || [error code] == SKAskErrorInvalidAPIKey);
+    followsAnswer = YES;
     if (keyError) {
         // keep it as the current exchange, so asking again replaces it
         [currentExchange setReplaceable:YES];
-        [self renderCurrentExchangeScrollingToBottom:YES];
         if ([[currentExchange question] length] > 0)
             pendingQuestion = [currentExchange question];
         [self updateControls];
-        [self beginAPIKeySheetForError:error];
+        if ([self beginAPIKeySheetForError:error] == NO)
+            pendingQuestion = nil;
+        [self renderNow];
     } else {
-        [self renderCurrentExchangeScrollingToBottom:YES];
+        [self renderNow];
         [self freezeCurrentExchange];
         [self updateControls];
     }

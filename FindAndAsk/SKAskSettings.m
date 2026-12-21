@@ -11,6 +11,11 @@
 
 NSString * const SKAskModelKey = @"SKAskModel";
 NSString * const SKAskContextTokenBudgetKey = @"SKAskContextTokenBudget";
+NSString * const SKAskTestEndpointKey = @"SKAskTestEndpoint";
+
+// Sent instead of the user's key while the self-test endpoint is in use.
+static NSString * const SKAskTestAPIKey = @"skask-self-test-key";
+static NSString * const SKAskOfficialEndpoint = @"https://api.anthropic.com/v1/messages";
 
 NSNotificationName const SKAskAPIKeyDidChangeNotification = @"SKAskAPIKeyDidChangeNotification";
 
@@ -30,6 +35,35 @@ static BOOL SKAskAPIKeyIsCached = NO;
 
 @implementation SKAskSettings
 
+#pragma mark Endpoint
+
+// Only a launch argument counts (not a stored default), and only plain http to
+// this machine, so the override cannot be planted or point anywhere else.
++ (NSURL *)testEndpointURL {
+    static NSURL *testURL = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSDictionary *arguments = [[NSUserDefaults standardUserDefaults] volatileDomainForName:NSArgumentDomain];
+        id value = [arguments objectForKey:SKAskTestEndpointKey];
+        if ([value isKindOfClass:[NSString class]] && [(NSString *)value length] > 0) {
+            NSURL *url = [NSURL URLWithString:(NSString *)value];
+            NSString *scheme = [[url scheme] lowercaseString];
+            NSString *host = [[url host] lowercaseString];
+            if ([scheme isEqualToString:@"http"] && ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"]))
+                testURL = url;
+        }
+    });
+    return testURL;
+}
+
++ (BOOL)isUsingTestEndpoint {
+    return [self testEndpointURL] != nil;
+}
+
++ (NSURL *)messagesEndpointURL {
+    return [self testEndpointURL] ?: [NSURL URLWithString:SKAskOfficialEndpoint];
+}
+
 #pragma mark API key
 
 static NSMutableDictionary *SKAskKeychainQuery(void) {
@@ -41,6 +75,9 @@ static NSMutableDictionary *SKAskKeychainQuery(void) {
 }
 
 + (NSString *)APIKey {
+    if ([self isUsingTestEndpoint])
+        return SKAskTestAPIKey;
+
     if (SKAskAPIKeyIsCached)
         return SKAskCachedAPIKey;
 
@@ -73,6 +110,9 @@ static NSMutableDictionary *SKAskKeychainQuery(void) {
 }
 
 + (BOOL)hasAPIKey {
+    if ([self isUsingTestEndpoint])
+        return YES;
+
     if (SKAskAPIKeyIsCached)
         return [SKAskCachedAPIKey length] > 0;
 
@@ -108,7 +148,7 @@ static NSMutableDictionary *SKAskKeychainQuery(void) {
         NSMutableDictionary *item = SKAskKeychainQuery();
         [item setObject:data forKey:(__bridge id)kSecValueData];
         [item setObject:SKAskKeychainService forKey:(__bridge id)kSecAttrLabel];
-        [item setObject:NSLocalizedString(@"Anthropic API key used by Skim's Find and Ask", @"Keychain item comment") forKey:(__bridge id)kSecAttrComment];
+        [item setObject:NSLocalizedString(@"Anthropic API key used by Skim’s Find and Ask", @"Keychain item comment") forKey:(__bridge id)kSecAttrComment];
         status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
     }
     return status == errSecSuccess;
@@ -125,8 +165,20 @@ static NSMutableDictionary *SKAskKeychainQuery(void) {
 }
 
 + (BOOL)setAPIKey:(NSString *)key {
-    NSString *trimmed = [key stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    // A key pasted from a wrapped line or a password manager can carry
+    // spaces, line breaks or control characters anywhere; none belongs to a
+    // key, and any of them would make the x-api-key header invalid.
+    NSMutableCharacterSet *junk = [[NSCharacterSet whitespaceAndNewlineCharacterSet] mutableCopy];
+    [junk formUnionWithCharacterSet:[NSCharacterSet controlCharacterSet]];
+    NSString *trimmed = [[key componentsSeparatedByCharactersInSet:junk] componentsJoinedByString:@""];
     BOOL success;
+
+    // The self-test never touches the Keychain: the user's stored key is
+    // neither replaced nor removed.
+    if ([self isUsingTestEndpoint]) {
+        [self postAPIKeyDidChange];
+        return YES;
+    }
 
     if ([trimmed length] == 0) {
         success = [self removeKeychainItem];

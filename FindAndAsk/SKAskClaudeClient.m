@@ -7,18 +7,27 @@
 //
 
 #import "SKAskClaudeClient.h"
+#import "SKAskSettings.h"
 #import "SKAskSSEParser.h"
 #import "SKAskRequestBuilder.h"
 #import "SKAskErrors.h"
 
-// Longest pause between two pieces of data. The API sends `ping` events
-// while it works, and with thinking display "omitted" a thinking block
-// is followed by silence until the text starts; two minutes is generous.
+// Longest pause between two pieces of data (NSURLSession's request timeout
+// is an idle timeout). The streaming page says only that streams "might
+// include any number of `ping` events", and with thinking display "omitted"
+// "the server skips streaming thinking tokens entirely", so a long think can
+// be silent. Answers here run at low or medium effort; two minutes is
+// generous for that. A timeout after the response started is not retried
+// (SKAskRetryPolicy), so a slow think costs at most this long once.
 static NSTimeInterval const SKAskIdleTimeout = 120.0;
 // Longest time for the whole answer.
 static NSTimeInterval const SKAskResourceTimeout = 600.0;
 // Error bodies are small JSON objects; do not hoard anything bigger.
 static NSUInteger const SKAskMaximumErrorBodyLength = 256 * 1024;
+// Largest amount of data without a complete event. Real events are at most
+// a few kilobytes (a citation repeats a passage of the document); anything
+// this big is not the Messages API.
+static NSUInteger const SKAskMaximumEventLength = 8 * 1024 * 1024;
 
 @interface SKAskClaudeClient () <NSURLSessionDataDelegate>
 @end
@@ -30,7 +39,10 @@ static NSUInteger const SKAskMaximumErrorBodyLength = 256 * 1024;
     void (^_eventHandler)(NSString *eventName, NSString *data);
     void (^_completion)(NSError *error);
     NSInteger _statusCode;
+    NSDictionary *_responseHeaders;
+    NSString *_unexpectedMIMEType; // a 200 that is not an event stream
     NSMutableData *_errorBody;
+    NSUInteger _bytesSinceEvent;
     BOOL _started;
     BOOL _done;
 }
@@ -52,6 +64,7 @@ static NSUInteger const SKAskMaximumErrorBodyLength = 256 * 1024;
         SKAskClaudeClient *strongSelf = weakSelf;
         if (strongSelf == nil || strongSelf->_done)
             return;
+        strongSelf->_bytesSinceEvent = 0;
         void (^handler)(NSString *, NSString *) = strongSelf->_eventHandler;
         if (handler)
             handler(eventName, data);
@@ -74,12 +87,13 @@ static NSUInteger const SKAskMaximumErrorBodyLength = 256 * 1024;
     // self -> session -> self cycle.
     _session = [NSURLSession sessionWithConfiguration:configuration delegate:self delegateQueue:[NSOperationQueue mainQueue]];
 
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:SKAskMessagesEndpointURLString]];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[SKAskSettings messagesEndpointURL]];
     [request setHTTPMethod:@"POST"];
     [request setHTTPBody:body];
     [request setValue:APIKey forHTTPHeaderField:@"x-api-key"];
     [request setValue:SKAskAnthropicVersion forHTTPHeaderField:@"anthropic-version"];
     [request setValue:@"application/json" forHTTPHeaderField:@"content-type"];
+    [request setValue:@"text/event-stream" forHTTPHeaderField:@"accept"];
 
     _task = [_session dataTaskWithRequest:request];
     [_task resume];
@@ -123,8 +137,21 @@ static NSUInteger const SKAskMaximumErrorBodyLength = 256 * 1024;
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
-    _statusCode = [response isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)response statusCode] : 0;
-    if (_statusCode != 200)
+    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+        _statusCode = [(NSHTTPURLResponse *)response statusCode];
+        _responseHeaders = [[(NSHTTPURLResponse *)response allHeaderFields] copy];
+    } else {
+        _statusCode = 0;
+    }
+    if (_statusCode == 200) {
+        // A captive portal or a proxy can answer 200 with an HTML page.
+        // The Messages API streams text/event-stream; a missing type is let
+        // through (the accumulator then reports an incomplete response).
+        NSString *MIMEType = [[response MIMEType] lowercaseString];
+        if ([MIMEType length] > 0 && [MIMEType isEqualToString:@"text/event-stream"] == NO)
+            _unexpectedMIMEType = [MIMEType copy];
+    }
+    if (_statusCode != 200 || _unexpectedMIMEType)
         _errorBody = [[NSMutableData alloc] init];
     completionHandler(NSURLSessionResponseAllow);
 }
@@ -132,7 +159,15 @@ static NSUInteger const SKAskMaximumErrorBodyLength = 256 * 1024;
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
     if (_done || dataTask != _task)
         return;
-    if (_statusCode == 200) {
+    if (_statusCode == 200 && _unexpectedMIMEType == nil) {
+        _bytesSinceEvent += [data length];
+        if (_bytesSinceEvent > SKAskMaximumEventLength) {
+            NSURLSessionDataTask *task = _task;
+            [self finishWithError:[SKAskErrors oversizedEventError]];
+            [task cancel];
+            return;
+        }
+        // may deliver events, and through them call -cancel; _done is checked per event
         [_parser appendData:data];
     } else if ([_errorBody length] < SKAskMaximumErrorBodyLength) {
         [_errorBody appendData:data];
@@ -144,9 +179,11 @@ static NSUInteger const SKAskMaximumErrorBodyLength = 256 * 1024;
         return;
     NSError *result = nil;
     if (error)
-        result = [SKAskErrors errorForTransportError:error];
+        result = [SKAskErrors errorForTransportError:error responseStatus:_statusCode];
+    else if (_unexpectedMIMEType)
+        result = [SKAskErrors unexpectedResponseErrorWithMIMEType:_unexpectedMIMEType];
     else if (_statusCode != 200)
-        result = [SKAskErrors errorForHTTPStatus:_statusCode body:_errorBody];
+        result = [SKAskErrors errorForHTTPStatus:_statusCode body:_errorBody headers:_responseHeaders];
     _errorBody = nil;
     [self finishWithError:result];
 }

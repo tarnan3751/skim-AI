@@ -18,7 +18,8 @@ typedef NS_ENUM(NSInteger, SKAskMarkdownSpanType) {
     SKAskMarkdownSpanTypeBold,     // **bold**
     SKAskMarkdownSpanTypeCode,     // `code`, or a line inside a ``` fence
     SKAskMarkdownSpanTypeHeading,  // "# Heading" line, rendered as a bold line
-    SKAskMarkdownSpanTypeListItem  // "- item", "* item", "+ item" or "1. item" line
+    SKAskMarkdownSpanTypeListItem, // "- item", "* item", "+ item" or "1. item" line
+    SKAskMarkdownSpanTypeItalic    // *italic* or _italic_ (underscores only at word boundaries)
 };
 
 @interface SKAskMarkdownSpan : NSObject
@@ -38,16 +39,19 @@ typedef NS_ENUM(NSInteger, SKAskMarkdownSpanType) {
 
 @end
 
-/// Forgiving light-Markdown renderer. Recognised: **bold**, `inline code`,
+/// Forgiving light-Markdown renderer. Recognised: **bold**, *italic* and
+/// _italic_ (not inside words, so snake_case stays), [text](url) (shown as
+/// its text), `inline code`,
 /// "- " / "* " / "+ " bullets and "1. " / "1) " numbered items (as list items),
 /// "# " to "###### " headings, and ``` fences (lines between them are code).
 /// Everything else stays literal. Never fails on any input.
 @interface SKAskMarkdownRendering : NSObject
 
-/// `partial` is YES while the text is still streaming: then an unclosed ** or `
+/// `partial` is YES while the text is still streaming: then an unclosed **, *, _ or `
 /// on the last line styles the rest of that line instead of showing the
-/// marker, and a lone trailing * (half of a **) is hidden, so text does not
-/// flicker between literal and styled while it arrives.
+/// marker, a lone trailing * (half of a **) is hidden, and a last line that is
+/// so far only the start of a block marker ("-", "##", "3.", "``") is hidden,
+/// so text does not flicker between literal and styled while it arrives.
 + (instancetype)renderingWithMarkdown:(NSString *)markdown partial:(BOOL)partial;
 
 - (instancetype)init NS_UNAVAILABLE;

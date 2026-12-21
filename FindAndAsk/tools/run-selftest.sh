@@ -1,0 +1,304 @@
+#!/bin/bash
+#
+#  run-selftest.sh
+#  Skim - Find and Ask
+#
+#  Runs the in-app self-test (FindAndAsk/SKAskSelfTest.m) of a built Skim.app
+#  against the local replay server (FindAndAsk/tools/sse_replay_server.py)
+#  and prints everything worth reading to stdout, as plain text, in this
+#  order: SUMMARY, FAIL lines, Auto Layout conflicts, the full SKASK-SELFTEST
+#  log, the session's "SKAskSession:" lines, the replay server's log, the tail of the app's other stderr, crash
+#  reports, snapshots (base64 between marker lines), and a final verdict line
+#  "SKASK SELFTEST VERDICT: ...". Always exits 0 (the verdict line tells).
+#
+#  macOS only (bash 3.2 compatible). No Accessibility or Screen Recording
+#  permission is needed; the optional screencapture attempt may fail.
+#
+#  Usage: run-selftest.sh path/to/Skim.app [output-dir]
+#  Environment: SKASK_SELFTEST_TIMEOUT (seconds, default 540: the app's own
+#  limit; the script kills the app 60 s later), SKASK_SELFTEST_ONLY
+#  (comma-separated scenario name parts, e.g. "S03,S12").
+#
+
+set -u
+
+APP=${1:?usage: $0 path/to/Skim.app [output-dir]}
+OUT=${2:-$PWD/build/selftest}
+APP_TIMEOUT=${SKASK_SELFTEST_TIMEOUT:-540}
+SCRIPT_TIMEOUT=$((APP_TIMEOUT + 60))
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+SERVER="$HERE/sse_replay_server.py"
+FIXTURE="$REPO/FindAndAsk/Tests/selftest/selftest.pdf"
+BIN="$APP/Contents/MacOS/Skim"
+INFO_PLIST="$APP/Contents/Info.plist"
+PB=/usr/libexec/PlistBuddy
+ATS_PATCHED=0
+
+# run a command with a time limit (macOS has no timeout(1))
+limit() { # seconds command...
+    local secs=$1; shift
+    perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' "$secs" "$@"
+}
+
+section() {
+    echo
+    echo "======================================================================"
+    echo "== $*"
+    echo "======================================================================"
+}
+
+say() { echo "[selftest $(date +%H:%M:%S)] $*"; }
+
+rm -rf "$OUT"
+mkdir -p "$OUT/snapshots"
+APP_ERR="$OUT/app-stderr.log"
+APP_OUT="$OUT/app-stdout.log"
+REPLAY_LOG="$OUT/replay.log"
+: > "$APP_ERR"; : > "$APP_OUT"; : > "$REPLAY_LOG"
+VERDICT=""
+SERVER_PID=""
+APP_PID=""
+WATCHDOG_FIRED=0
+APP_STATUS="?"
+
+[ -x "$BIN" ] || VERDICT="NO-APP ($BIN is missing)"
+[ -f "$FIXTURE" ] || VERDICT="NO-FIXTURE ($FIXTURE is missing)"
+
+# ---------------------------------------------------------------- replay server
+if [ -z "$VERDICT" ]; then
+    say "starting the replay server ($(python3 --version 2>&1))"
+    python3 "$SERVER" --port 0 --port-file "$OUT/port" --log "$REPLAY_LOG" > "$OUT/replay-stdout.log" 2>&1 &
+    SERVER_PID=$!
+    PORT=""
+    for _ in $(seq 1 30); do
+        [ -s "$OUT/port" ] && PORT=$(cat "$OUT/port") && break
+        kill -0 "$SERVER_PID" 2>/dev/null || break
+        sleep 0.5
+    done
+    if [ -n "$PORT" ] && curl -fsS --max-time 5 "http://127.0.0.1:$PORT/health" > /dev/null; then
+        say "replay server answers on port $PORT (pid $SERVER_PID)"
+        curl -sS --max-time 5 -o /dev/null -w "[selftest] http://localhost:$PORT/health -> %{http_code} via %{remote_ip}\n" "http://localhost:$PORT/health" || true
+    else
+        VERDICT="SERVER-FAILED (no answer on port '${PORT}')"
+        cat "$OUT/replay-stdout.log"
+    fi
+fi
+
+# ---------------------------------------------------------------- the app
+if [ -z "$VERDICT" ]; then
+    cp "$FIXTURE" "$OUT/selftest.pdf"
+    touch "$OUT/start.marker"
+    START_TS=$(date '+%Y-%m-%d %H:%M:%S')
+    say "launching $BIN"
+    ONLY_ARGS=()
+    [ -n "${SKASK_SELFTEST_ONLY:-}" ] && ONLY_ARGS=(-SKAskSelfTestOnly "$SKASK_SELFTEST_ONLY")
+    # App Transport Security: the replay server speaks plain http on this
+    # machine. Apple's notes disagree across macOS versions about whether an
+    # IP address or "localhost" needs an exception, so for the duration of
+    # the test the built app's Info.plist gets NSAllowsLocalNetworking, which
+    # covers both. It is removed again below, so the app that is packaged
+    # afterwards does not carry it. (Editing Info.plist breaks the bundle's
+    # signature seal; that does not stop a binary launched directly, and the
+    # packaging step re-signs everything.) The self-test probes both hosts.
+    ATS_PATCHED=0
+    if [ -x "$PB" ] && ! "$PB" -c "Print :NSAppTransportSecurity" "$INFO_PLIST" > /dev/null 2>&1; then
+        if "$PB" -c "Add :NSAppTransportSecurity dict" "$INFO_PLIST" > /dev/null 2>&1 \
+           && "$PB" -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$INFO_PLIST" > /dev/null 2>&1; then
+            ATS_PATCHED=1
+            say "added NSAllowsLocalNetworking to the test app's Info.plist for this run"
+        else
+            say "could not add NSAllowsLocalNetworking to $INFO_PLIST (continuing)"
+        fi
+    fi
+    # OS_ACTIVITY_DT_MODE makes os_log messages (AppKit's Auto Layout
+    # warnings among them) also go to stderr, as under Xcode.
+    # The -SU* keys keep Sparkle quiet, -SKLastVersionLaunched skips the
+    # release notes window, the persistence keys skip window restoration.
+    OS_ACTIVITY_DT_MODE=YES "$BIN" "$OUT/selftest.pdf" \
+        -SKAskSelfTest YES \
+        -SKAskTestEndpoint "http://127.0.0.1:$PORT/v1/messages" \
+        -SKAskSelfTestOutput "$OUT/snapshots" \
+        -SKAskSelfTestPDF "$OUT/selftest.pdf" \
+        -SKAskSelfTestTimeout "$APP_TIMEOUT" \
+        ${ONLY_ARGS[@]+"${ONLY_ARGS[@]}"} \
+        -SUEnableAutomaticChecks NO -SUHasLaunchedBefore YES -SUAutomaticallyUpdate NO -SUSendProfileInfo NO \
+        -SKLastVersionLaunched 99999 -SKReopenLastOpenFiles 0 \
+        -ApplePersistenceIgnoreState YES -NSQuitAlwaysKeepsWindows NO \
+        -AppleLanguages '(en)' \
+        > "$APP_OUT" 2> "$APP_ERR" &
+    APP_PID=$!
+    say "app pid $APP_PID"
+
+    STARTED=$(date +%s)
+    LAST_REPORT=0
+    SCREEN_TRIED=0
+    while kill -0 "$APP_PID" 2>/dev/null; do
+        NOW=$(date +%s)
+        ELAPSED=$((NOW - STARTED))
+        if grep -aqE '^SKASK-SELFTEST-(FINISHED|ABORTED)' "$APP_ERR" 2>/dev/null; then
+            say "the self-test reports it has finished; waiting for the app to quit"
+            for _ in $(seq 1 15); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 1; done
+            break
+        fi
+        if [ $ELAPSED -ge $SCRIPT_TIMEOUT ]; then
+            WATCHDOG_FIRED=1
+            say "WATCHDOG: the app is still running after ${ELAPSED}s; sampling and killing it"
+            limit 40 sudo -n sample "$APP_PID" 3 -file "$OUT/hang-sample.txt" > /dev/null 2>&1 || say "sample failed"
+            break
+        fi
+        if [ $SCREEN_TRIED -eq 0 ] && [ $ELAPSED -ge 45 ]; then
+            SCREEN_TRIED=1
+            ( limit 20 screencapture -x -t jpg "$OUT/screen-full.jpg" > "$OUT/screencapture.log" 2>&1 \
+              && limit 20 sips -Z 720 -s format jpeg -s formatOptions 40 "$OUT/screen-full.jpg" --out "$OUT/snapshots/99-screencapture.jpg" >> "$OUT/screencapture.log" 2>&1 ) &
+        fi
+        if [ $((NOW - LAST_REPORT)) -ge 20 ]; then
+            LAST_REPORT=$NOW
+            LINES=$(grep -c '^SKASK-SELFTEST' "$APP_ERR" 2>/dev/null || true)
+            LASTBEGIN=$(grep -E '^SKASK-SELFTEST t=[0-9.]+ BEGIN ' "$APP_ERR" 2>/dev/null | tail -1 | sed 's/^SKASK-SELFTEST //')
+            say "t=${ELAPSED}s selftest lines=${LINES} last: ${LASTBEGIN:-(no scenario started yet)}"
+            ps -o pid=,stat=,etime=,rss= -p "$APP_PID" 2>/dev/null | sed 's/^/[selftest]   ps: /' || true
+        fi
+        sleep 2
+    done
+    if kill -0 "$APP_PID" 2>/dev/null; then
+        kill -TERM "$APP_PID" 2>/dev/null
+        sleep 3
+        kill -KILL "$APP_PID" 2>/dev/null
+        say "app killed"
+    fi
+    wait "$APP_PID" 2>/dev/null
+    APP_STATUS=$?
+    say "app exit status $APP_STATUS (128+N = killed by signal N)"
+fi
+
+if [ -n "$SERVER_PID" ]; then
+    kill -TERM "$SERVER_PID" 2>/dev/null
+    sleep 1
+    kill -KILL "$SERVER_PID" 2>/dev/null
+    wait "$SERVER_PID" 2>/dev/null
+fi
+
+# Auto Layout messages from the unified log, in case they did not reach stderr
+if [ -n "${START_TS:-}" ]; then
+    limit 90 log show --style compact --info --debug --start "$START_TS" \
+        --predicate 'process == "Skim" AND (eventMessage CONTAINS[c] "satisfy constraints" OR eventMessage CONTAINS[c] "ambiguous" OR eventMessage CONTAINS "LAYOUT_CONSTRAINTS")' \
+        > "$OUT/oslog-layout.txt" 2>&1 || true
+fi
+
+# the app that gets packaged must not keep the test-only ATS exception
+if [ "$ATS_PATCHED" = "1" ]; then
+    if "$PB" -c "Delete :NSAppTransportSecurity" "$INFO_PLIST" > /dev/null 2>&1; then
+        say "removed NSAllowsLocalNetworking from the app's Info.plist again"
+    else
+        say "WARNING: could not remove NSAppTransportSecurity from $INFO_PLIST"
+    fi
+fi
+
+# ---------------------------------------------------------------- report
+SELFTEST_LINES="$OUT/selftest-lines.log"
+grep -a '^SKASK-SELFTEST' "$APP_ERR" > "$SELFTEST_LINES" 2>/dev/null || true
+
+section "SUMMARY"
+if grep -aq 'SUMMARY-BEGIN' "$SELFTEST_LINES"; then
+    sed -n '/SUMMARY-BEGIN/,/SUMMARY-END/p' "$SELFTEST_LINES" | sed 's/^SKASK-SELFTEST t=[0-9.]* //'
+else
+    echo "(no SUMMARY: the self-test did not finish)"
+fi
+grep -aE '^SKASK-SELFTEST-(FINISHED|ABORTED)' "$SELFTEST_LINES" || true
+
+section "FAIL lines (self-test checks, request checks, ATS)"
+grep -aE '^SKASK-SELFTEST t=[0-9.]+ FAIL ' "$SELFTEST_LINES" || echo "(no FAIL lines from the self-test)"
+grep -aE 'REQ-(CHECK|EXPECT) FAIL' "$REPLAY_LOG" || echo "(no request-format or effort/max_tokens problems found by the replay server)"
+grep -aE ' probe ' "$SELFTEST_LINES" || true
+
+section "Auto Layout conflicts"
+CONFLICTS=$(grep -ac 'Unable to simultaneously satisfy constraints' "$APP_ERR" 2>/dev/null || true)
+CONFLICTS=${CONFLICTS:-0}
+OSLOG_CONFLICTS=$(grep -ac 'satisfy constraints' "$OUT/oslog-layout.txt" 2>/dev/null || true)
+OSLOG_CONFLICTS=${OSLOG_CONFLICTS:-0}
+echo "conflict blocks in stderr: $CONFLICTS; matching unified-log entries: $OSLOG_CONFLICTS"
+awk '
+    /Unable to simultaneously satisfy constraints/ { inblock = 1; n = 0; blocks++; print "----- conflict " blocks " -----" }
+    inblock { print; n++ }
+    inblock && (/LAYOUT_CONSTRAINTS_NOT_SATISFIABLE/ || /visualizeConstraints/ || n >= 80) { inblock = 0; print "" }
+' "$APP_ERR"
+OTHER_LAYOUT=$(grep -aiE 'ambiguous|\[Layout\]|NSLayoutConstraint' "$APP_ERR" | grep -avc '^SKASK-SELFTEST' || true)
+echo "other stderr lines mentioning layout/constraints/ambiguity: ${OTHER_LAYOUT:-0}"
+grep -aiE 'ambiguous|\[Layout\]' "$APP_ERR" | grep -av '^SKASK-SELFTEST' | grep -av 'satisfy constraints' | head -40 || true
+if [ "$OSLOG_CONFLICTS" != "0" ] && [ "$CONFLICTS" = "0" ]; then
+    echo "----- unified log (stderr had none) -----"
+    head -400 "$OUT/oslog-layout.txt"
+fi
+
+section "Full SKASK-SELFTEST log ($(wc -l < "$SELFTEST_LINES" | tr -d ' ') lines)"
+cat "$SELFTEST_LINES"
+
+section "SKAskSession lines (the session's own test-mode log)"
+grep -a 'SKAskSession:' "$APP_ERR" || echo "(no SKAskSession: lines)"
+
+section "Replay server log"
+cat "$REPLAY_LOG"
+
+section "Last 100 lines of the app's stderr other than SKASK-SELFTEST lines, and its stdout"
+grep -av '^SKASK-SELFTEST' "$APP_ERR" | tail -100
+echo "----- stdout (last 30 lines) -----"
+tail -30 "$APP_OUT"
+
+section "Crash reports and hang sample"
+FOUND_CRASH=0
+if [ -f "$OUT/start.marker" ]; then
+    for DIR in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do
+        [ -d "$DIR" ] || continue
+        while IFS= read -r F; do
+            FOUND_CRASH=1
+            echo "----- $F -----"
+            head -250 "$F"
+        done < <(find "$DIR" -type f -newer "$OUT/start.marker" -name '*Skim*' 2>/dev/null)
+    done
+fi
+[ $FOUND_CRASH -eq 0 ] && echo "(no crash report for Skim since the launch)"
+if [ -s "$OUT/hang-sample.txt" ]; then
+    echo "----- sample of the hung app -----"
+    head -400 "$OUT/hang-sample.txt"
+fi
+[ -s "$OUT/screencapture.log" ] && { echo "----- screencapture -----"; cat "$OUT/screencapture.log"; }
+
+section "Snapshots (base64)"
+# at most about 500 KB of images in all (about 680 KB of base64), in name order
+BUDGET=500000
+for F in "$OUT"/snapshots/*.jpg "$OUT"/snapshots/*.png; do
+    [ -f "$F" ] || continue
+    SIZE=$(wc -c < "$F" | tr -d ' ')
+    if [ "$SIZE" -gt "$BUDGET" ]; then
+        echo "(skipping $(basename "$F"): $SIZE bytes, $BUDGET bytes of the budget left; the file is in the build-log artifact)"
+        continue
+    fi
+    BUDGET=$((BUDGET - SIZE))
+    echo "-----BEGIN SKASK SNAPSHOT $(basename "$F")-----"
+    python3 -c 'import base64, sys, textwrap; print("\n".join(textwrap.wrap(base64.b64encode(open(sys.argv[1], "rb").read()).decode("ascii"), 76)))' "$F"
+    echo "-----END SKASK SNAPSHOT-----"
+done
+
+# ---------------------------------------------------------------- verdict
+if [ -z "$VERDICT" ]; then
+    FINISHED=$(grep -a '^SKASK-SELFTEST-FINISHED' "$SELFTEST_LINES" | tail -1)
+    ABORTED=$(grep -a '^SKASK-SELFTEST-ABORTED' "$SELFTEST_LINES" | tail -1)
+    if [ -n "$FINISHED" ]; then
+        VERDICT="FINISHED ${FINISHED#SKASK-SELFTEST-FINISHED }"
+    elif [ -n "$ABORTED" ]; then
+        VERDICT="ABORTED ${ABORTED#SKASK-SELFTEST-ABORTED }"
+    elif [ $WATCHDOG_FIRED -eq 1 ]; then
+        VERDICT="HUNG (killed by the script after ${SCRIPT_TIMEOUT}s)"
+    elif ! grep -aq 'BEGIN S00' "$SELFTEST_LINES"; then
+        VERDICT="NO-SELFTEST-OUTPUT (app exit $APP_STATUS; SKAskSelfTest.m not compiled in, not activated, or the app died at launch)"
+    else
+        VERDICT="CRASHED (app exit $APP_STATUS before the self-test finished)"
+    fi
+fi
+FAILS=$(grep -acE '^SKASK-SELFTEST t=[0-9.]+ FAIL ' "$SELFTEST_LINES" 2>/dev/null || true)
+REQFAILS=$(grep -acE 'REQ-(CHECK|EXPECT) FAIL' "$REPLAY_LOG" 2>/dev/null || true)
+REQUESTS=$(grep -ac ' REQUEST #' "$REPLAY_LOG" 2>/dev/null || true)
+echo
+echo "SKASK SELFTEST VERDICT: $VERDICT; FAIL lines=${FAILS:-0}; autolayout conflicts=$CONFLICTS (unified log $OSLOG_CONFLICTS); requests=${REQUESTS:-0} request-format problems=${REQFAILS:-0}; app exit=$APP_STATUS"
+exit 0

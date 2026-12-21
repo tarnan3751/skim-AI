@@ -104,6 +104,7 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
     
     SKFindController                    *findController;
     SKFindAskController                 *findAskController;
+    NSViewController                    *pendingTopBarController;
     NSLayoutConstraint                  *findBarTopConstraint;
     
     SKFieldEditor                       *fieldEditor;

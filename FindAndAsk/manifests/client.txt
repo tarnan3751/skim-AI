@@ -10,6 +10,8 @@ FindAndAsk/SKAskRequestBuilder.h                header
 FindAndAsk/SKAskRequestBuilder.m                source pure
 FindAndAsk/SKAskStreamAccumulator.h             header
 FindAndAsk/SKAskStreamAccumulator.m             source pure
+FindAndAsk/SKAskRetryPolicy.h                   header
+FindAndAsk/SKAskRetryPolicy.m                   source pure
 FindAndAsk/SKAskClaudeClient.h                  header
 FindAndAsk/SKAskClaudeClient.m                  source
 FindAndAsk/SKAskSettings.m                      source
@@ -20,3 +22,4 @@ FindAndAsk/Tests/SKAskCitationMapperTests.m     test
 FindAndAsk/Tests/SKAskRequestBuilderTests.m     test
 FindAndAsk/Tests/SKAskStreamAccumulatorTests.m  test
 FindAndAsk/Tests/SKAskStreamErrorTests.m        test
+FindAndAsk/Tests/SKAskRetryPolicyTests.m        test

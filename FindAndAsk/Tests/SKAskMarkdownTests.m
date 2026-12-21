@@ -232,3 +232,77 @@ SKASK_TEST(citation_marks_clamp_bad_ranges) {
     marks = [SKAskCitationMark marksForText:@"" answerRanges:@[R(0, 0)] pageIndexes:@[] pageRanges:@[]];
     SKAskAssertEqualInt([marks count], 0);
 }
+
+SKASK_TEST(markdown_partial_block_marker_hidden_while_streaming) {
+    SKAskMarkdownRendering *r = [SKAskMarkdownRendering renderingWithMarkdown:@"Intro\n-" partial:YES];
+    SKAskAssertEqualObjects([r string], @"Intro\n");
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"Intro\n##" partial:YES];
+    SKAskAssertEqualObjects([r string], @"Intro\n");
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"Intro\n  12." partial:YES];
+    SKAskAssertEqualObjects([r string], @"Intro\n");
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"Intro\n``" partial:YES];
+    SKAskAssertEqualObjects([r string], @"Intro\n");
+    // the start of a closing fence (a fence line itself renders as an empty line)
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"```\ncode\n`" partial:YES];
+    SKAskAssertEqualObjects([r string], @"\ncode\n");
+    // the end of the source maps to the end of the rendered text
+    SKAskAssertEqualInt([r renderedIndexForSourceIndex:10], 6);
+}
+
+SKASK_TEST(markdown_partial_block_marker_kept_when_complete_or_longer) {
+    SKAskMarkdownRendering *r = [SKAskMarkdownRendering renderingWithMarkdown:@"Intro\n-" partial:NO];
+    SKAskAssertEqualObjects([r string], @"Intro\n-");
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"Intro\n1." partial:NO];
+    SKAskAssertEqualObjects([r string], @"Intro\n1.");
+    // more than a marker: shown as it is
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"Intro\n2024 was" partial:YES];
+    SKAskAssertEqualObjects([r string], @"Intro\n2024 was");
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"Intro\n1234" partial:YES];
+    SKAskAssertEqualObjects([r string], @"Intro\n1234");
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"Intro\n- it" partial:YES];
+    SKAskAssertEqualObjects([r string], @"Intro\n•\tit");
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"Intro\n####### x" partial:YES];
+    SKAskAssertEqualObjects([r string], @"Intro\n####### x");
+}
+
+SKASK_TEST(markdown_italic_star_and_underscore) {
+    SKAskMarkdownRendering *r = [SKAskMarkdownRendering renderingWithMarkdown:@"An *italic* and _another_ word." partial:NO];
+    SKAskAssertEqualObjects([r string], @"An italic and another word.");
+    NSArray *italic = SKAskSpansOfType(r, SKAskMarkdownSpanTypeItalic);
+    SKAskAssertEqualInt([italic count], 2);
+    SKAskAssertEqualObjects(SKAskSpanText(r, [italic objectAtIndex:0]), @"italic");
+    SKAskAssertEqualObjects(SKAskSpanText(r, [italic objectAtIndex:1]), @"another");
+    // "w" of "word" (source 26) maps to rendered 22
+    SKAskAssertEqualInt([r renderedIndexForSourceIndex:26], 22);
+}
+
+SKASK_TEST(markdown_italic_not_inside_words_or_spaced) {
+    NSString *text = @"snake_case_name and 2 * 3 * 4 and a_b";
+    SKAskMarkdownRendering *r = [SKAskMarkdownRendering renderingWithMarkdown:text partial:NO];
+    SKAskAssertEqualObjects([r string], text);
+    SKAskAssertEqualInt([SKAskSpansOfType(r, SKAskMarkdownSpanTypeItalic) count], 0);
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"an *unclosed star" partial:NO];
+    SKAskAssertEqualObjects([r string], @"an *unclosed star");
+}
+
+SKASK_TEST(markdown_italic_partial_and_bold_mix) {
+    SKAskMarkdownRendering *r = [SKAskMarkdownRendering renderingWithMarkdown:@"so *this is" partial:YES];
+    SKAskAssertEqualObjects([r string], @"so this is");
+    SKAskAssertEqualInt([SKAskSpansOfType(r, SKAskMarkdownSpanTypeItalic) count], 1);
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"**bold** and *it*" partial:NO];
+    SKAskAssertEqualObjects([r string], @"bold and it");
+    SKAskAssertEqualInt([SKAskSpansOfType(r, SKAskMarkdownSpanTypeBold) count], 1);
+    SKAskAssertEqualInt([SKAskSpansOfType(r, SKAskMarkdownSpanTypeItalic) count], 1);
+}
+
+SKASK_TEST(markdown_link_shows_text) {
+    SKAskMarkdownRendering *r = [SKAskMarkdownRendering renderingWithMarkdown:@"See [the **docs**](https://example.com/a) now." partial:NO];
+    SKAskAssertEqualObjects([r string], @"See the docs now.");
+    SKAskAssertEqualInt([SKAskSpansOfType(r, SKAskMarkdownSpanTypeBold) count], 1);
+    // " now" (source 41) maps right after "docs"
+    SKAskAssertEqualInt([r renderedIndexForSourceIndex:41], 12);
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"See [docs](https://exa" partial:YES];
+    SKAskAssertEqualObjects([r string], @"See docs");
+    r = [SKAskMarkdownRendering renderingWithMarkdown:@"a [b] (c) and [x](y z)" partial:NO];
+    SKAskAssertEqualObjects([r string], @"a [b] (c) and [x](y z)");
+}

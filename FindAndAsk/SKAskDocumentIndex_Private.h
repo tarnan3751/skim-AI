@@ -21,6 +21,10 @@ extern const NSUInteger SKAskMaximumKeywordHits;   // 200
 extern const NSUInteger SKAskMaximumSemanticHits;  // 60
 extern const NSUInteger SKAskNeighbourSourceHits;  // 8: hits whose neighbours are pulled in
 extern const double SKAskNearDuplicateContainment; // 0.85
+extern const NSUInteger SKAskReaderPagePromotedRank; // 2: the best hit near the reader moves up to this rank (General focus)
+extern const double SKAskCurrentPageBudgetShare;   // 0.5
+extern const double SKAskNeighbourPagesBudgetShare;// 0.7, current page included
+extern const double SKAskOpeningBudgetShare;       // 0.3
 
 @interface SKAskRetrievedChunk ()
 - (instancetype)initWithChunk:(SKAskChunk *)chunk score:(double)score rank:(NSUInteger)rank;

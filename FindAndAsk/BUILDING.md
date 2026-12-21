@@ -116,3 +116,45 @@ files in the Skim app target only, links any `framework` lines, and leaves
 `--project path/to/project.pbxproj` to try it on a copy. CI fails at the
 "Check that every manifest file is in the Xcode project" step if you forgot
 to run it.
+
+## Self-test (the bar at runtime)
+
+CI runs an in-app self-test of the Find and Ask bar after building
+(step "Self-test" in the workflow). It drives the real bar of the built app
+through about 40 scenarios (short and long answers, follow-ups, Esc, Done,
+swapping with the find bar, window resizing, citations, API errors and
+retries, key events and menu commands) against a local replay of the
+Messages API, and prints to the job log what the bar did. The step never
+fails the job; its last line is `SKASK SELFTEST VERDICT: ...`.
+
+Run it on a Mac (no API key, no Accessibility or Screen Recording
+permission needed; a Skim window appears for about six minutes):
+
+```sh
+bash FindAndAsk/tools/run-selftest.sh build/ci/Release/Skim.app build/selftest
+SKASK_SELFTEST_ONLY=long-answer,resize bash FindAndAsk/tools/run-selftest.sh build/ci/Release/Skim.app
+```
+
+Run it on the plain `Skim.app` that Xcode built, not on the renamed fork
+build. The pieces:
+
+- `FindAndAsk/tools/sse_replay_server.py`: answers `POST /v1/messages`
+  with paced, canned streams in the documented event format, citing real
+  sentences of the passages the app sent. The question picks the scenario
+  (`SKTEST-LONG`, `SKTEST-E529`, ...; `--list` shows them all). It also
+  checks each request against the documented format (`REQ-CHECK` lines).
+- `FindAndAsk/SKAskSelfTest.m`: compiled into the app but inert unless
+  the app is launched with `-SKAskSelfTest YES`. It uses only the bar's
+  public contract (`showFindAskBar`, view identifiers, `remove:`,
+  `cancelOperation:`).
+- `FindAndAsk/Tests/selftest/selftest.pdf`: six pages, one topic per page,
+  made by `make_selftest_pdf.py`.
+
+What it prints, in order: the summary table, every `FAIL` line, Auto Layout
+"Unable to simultaneously satisfy constraints" blocks, the full
+`SKASK-SELFTEST` log (geometry every 100 ms, in window coordinates with the
+origin at the window's top-left corner), the app's `SKAskSession:` lines,
+the replay server's log, the rest of the app's stderr, any crash report,
+and snapshots of the window as base64 JPEG between
+`-----BEGIN SKASK SNAPSHOT name-----` and `-----END SKASK SNAPSHOT-----`
+(decode with `base64 -D`).

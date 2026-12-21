@@ -81,25 +81,30 @@ static id SKAskObjectOfClass(id object, Class aClass) {
     return [[block type] isEqualToString:@"text"] ? block : nil;
 }
 
-- (BOOL)appendText:(NSString *)string toBlock:(SKAskStreamBlock *)block {
+// Text is only ever appended at the end of the answer, so every snapshot's
+// text is a prefix of every later one (the bar renders incrementally). The
+// API streams blocks one after another, so a block that receives text is
+// always the last one; should text ever arrive for an earlier block, it is
+// appended at the end as a continuation segment of that block, sharing its
+// citations, instead of being inserted in the middle.
+- (BOOL)appendText:(NSString *)string toBlock:(SKAskStreamBlock *)block index:(NSNumber *)index {
     NSUInteger length = [string length];
     if (length == 0)
         return NO;
-    NSUInteger insertion = [block start] + [block length];
-    if (insertion >= [_mutableText length]) {
-        [_mutableText appendString:string];
-    } else {
-        // Blocks arrive one after the other, so this does not happen in
-        // practice; keep later blocks' ranges right if it ever does.
-        [_mutableText insertString:string atIndex:insertion];
-        BOOL after = NO;
-        for (SKAskStreamBlock *other in _textBlocks) {
-            if (after)
-                [other setStart:[other start] + length];
-            else if (other == block)
-                after = YES;
-        }
+    if ([block start] + [block length] != [_mutableText length] && [block length] > 0) {
+        SKAskStreamBlock *segment = [[SKAskStreamBlock alloc] init];
+        [segment setType:@"text"];
+        [segment setStart:[_mutableText length]];
+        [segment setCitations:[block citations]];
+        if (index)
+            [_blocksByIndex setObject:segment forKey:index];
+        [_textBlocks addObject:segment];
+        block = segment;
+    } else if ([block length] == 0) {
+        // an empty block that a later block overtook: start it here
+        [block setStart:[_mutableText length]];
     }
+    [_mutableText appendString:string];
     [block setLength:[block length] + length];
     return YES;
 }
@@ -145,7 +150,7 @@ static id SKAskObjectOfClass(id object, Class aClass) {
             BOOL changed = NO;
             NSString *initialText = SKAskObjectOfClass([contentBlock objectForKey:@"text"], [NSString class]);
             if (block && initialText)
-                changed = [self appendText:initialText toBlock:block];
+                changed = [self appendText:initialText toBlock:block index:index];
             NSArray *citations = SKAskObjectOfClass([contentBlock objectForKey:@"citations"], [NSArray class]);
             for (id citation in citations) {
                 if (block && [self addAPICitation:citation toBlock:block])
@@ -171,7 +176,7 @@ static id SKAskObjectOfClass(id object, Class aClass) {
         if ([deltaType isEqualToString:@"text_delta"]) {
             NSString *string = SKAskObjectOfClass([delta objectForKey:@"text"], [NSString class]);
             SKAskStreamBlock *block = [self textBlockAtIndex:index createIfNeeded:YES];
-            return block && string ? [self appendText:string toBlock:block] : NO;
+            return block && string ? [self appendText:string toBlock:block index:index] : NO;
         } else if ([deltaType isEqualToString:@"citations_delta"]) {
             SKAskStreamBlock *block = [self textBlockAtIndex:index createIfNeeded:YES];
             return block ? [self addAPICitation:[delta objectForKey:@"citation"] toBlock:block] : NO;
@@ -263,14 +268,15 @@ static id SKAskObjectOfClass(id object, Class aClass) {
     NSString *text = [_mutableText copy];
     NSArray *citations = [self citationsForText:text];
     if ([self isTruncated]) {
-        NSString *note = NSLocalizedString(@"[The answer was cut short because it reached the length limit.]", @"Find and Ask note appended to a truncated answer");
-        // Drop trailing whitespace only, so every answerRange keeps its
-        // location; a range reaching into that whitespace is clamped below.
-        NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
-        NSUInteger end = [text length];
-        while (end > 0 && [whitespace characterIsMember:[text characterAtIndex:end - 1]])
-            end--;
-        text = [NSString stringWithFormat:@"%@\n\n%@", [text substringToIndex:end], note];
+        NSString *note = NSLocalizedString(@"The answer was cut short because it reached the length limit.", @"Find and Ask note appended to a truncated answer");
+        // Appended only, never trimming, so the streamed text stays a prefix
+        // of the final text; just enough newlines to start a new paragraph.
+        NSString *separator = @"\n\n";
+        if ([text hasSuffix:@"\n\n"] || [text length] == 0)
+            separator = @"";
+        else if ([text hasSuffix:@"\n"])
+            separator = @"\n";
+        text = [NSString stringWithFormat:@"%@%@%@", text, separator, note];
     }
     NSMutableArray *safeCitations = [NSMutableArray arrayWithCapacity:[citations count]];
     for (__strong SKAskCitation *citation in citations) {

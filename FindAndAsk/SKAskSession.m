@@ -8,6 +8,7 @@
 
 #import "SKAskSession.h"
 #import <Quartz/Quartz.h>
+#include <stdlib.h>
 #import "SKAskAnswer.h"
 #import "SKAskChunk.h"
 #import "SKAskDocumentIndex.h"
@@ -16,25 +17,71 @@
 #import "SKAskSettings.h"
 #import "SKAskErrors.h"
 #import "SKAskRequestBuilder.h"
+#import "SKAskRetryPolicy.h"
 #import "SKAskStreamAccumulator.h"
 #import "SKAskClaudeClient.h"
 
 // SKAskErrorDomain is defined in SKAskErrors.m (a pure Foundation file) so
 // that the command-line tests can link it.
-
-// Behaviour details the header leaves open:
 //
-// - Indexing started by -prepare runs in the background without changing
-//   `state` (it stays Idle; progress is still reported through
-//   askSession:didUpdateIndexingProgress:). The state is Indexing only while
-//   a question is waiting for the index. Cancelling that question returns
-//   to Idle but lets the indexing finish, since the work is not wasted.
-// - Every question gets a generation number. Any callback (indexer,
-//   retrieval, network) belonging to an older generation is dropped, so a
-//   superseded or cancelled question never reaches the delegate.
-// - Missing API key: askSession:didFailWithError: (SKAskErrorMissingAPIKey)
-//   is delivered on the next turn of the main run loop, never from inside
-//   -ask:, so the delegate may safely call -ask: again from its handler.
+// How the state machine stays consistent:
+//
+// - Every question gets a generation number (_generation). -ask:, -cancel,
+//   -resetConversation, -setPDFDocument:, a failure and a finish all bump it
+//   through -cancelQuestion. Every asynchronous step (retrieval, network
+//   events, completion, a scheduled retry, a deferred error) carries the
+//   generation it belongs to and does nothing when it is no longer current,
+//   so a superseded or cancelled question never reaches the delegate.
+// - Indexing has its own generation (_documentGeneration), bumped when the
+//   document changes or the index is invalidated; an older indexing run's
+//   callbacks are dropped. Indexing is not tied to a question: cancelling a
+//   question lets it finish, since the work is kept.
+// - Every delegate call can re-enter the session (the delegate may ask,
+//   cancel or change the document from any callback). After each one the
+//   code re-checks the generation before doing anything more.
+// - An index without text is reported and then forgotten, so a document
+//   that was locked or still loading is read again next time.
+
+static void SKAskSessionLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+
+// Logged only in the self-test (launch argument -SKAskTestEndpoint) or with
+// the user default SKAskDebugLog set. Never logs the key or document text.
+static void SKAskSessionLog(NSString *format, ...) {
+    static BOOL enabled = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        enabled = [SKAskSettings isUsingTestEndpoint] || [[NSUserDefaults standardUserDefaults] boolForKey:@"SKAskDebugLog"];
+    });
+    if (enabled == NO)
+        return;
+    va_list arguments;
+    va_start(arguments, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:arguments];
+    va_end(arguments);
+    NSLog(@"SKAskSession: %@", message);
+}
+
+static NSString *SKAskStateName(SKAskSessionState state) {
+    switch (state) {
+        case SKAskSessionStateIdle: return @"Idle";
+        case SKAskSessionStateIndexing: return @"Indexing";
+        case SKAskSessionStateRetrieving: return @"Retrieving";
+        case SKAskSessionStateWaiting: return @"Waiting";
+        case SKAskSessionStateStreaming: return @"Streaming";
+    }
+    return @"?";
+}
+
+static NSString *SKAskErrorSummary(NSError *error) {
+    NSDictionary *info = [error userInfo];
+    NSError *underlying = [info objectForKey:NSUnderlyingErrorKey];
+    return [NSString stringWithFormat:@"%@ %ld type=%@ status=%@ code=%@ retry-after=%@ request=%@ underlying=%@ %ld",
+            [error domain], (long)[error code],
+            [info objectForKey:SKAskAPIErrorTypeErrorKey], [info objectForKey:SKAskHTTPStatusErrorKey],
+            [info objectForKey:SKAskAPIErrorCodeErrorKey], [info objectForKey:SKAskRetryAfterErrorKey],
+            [info objectForKey:SKAskRequestIDErrorKey],
+            [underlying domain], (long)[underlying code]];
+}
 
 @interface SKAskSession ()
 @property (nonatomic, readwrite) SKAskSessionState state;
@@ -42,21 +89,27 @@
 
 @implementation SKAskSession {
     PDFDocument *_document;
-    SKAskDocumentIndex *_index;
+    SKAskDocumentIndex *_index;      // only ever an index with text
     NSProgress *_indexProgress;      // non-nil while the index is being built
-    NSUInteger _documentGeneration;  // bumped when the document changes
+    NSUInteger _documentGeneration;  // bumped when the document changes or the index is invalidated
 
-    NSUInteger _generation;          // bumped for every question and every cancel
-    NSString *_pendingQuestion;      // waiting for the index
+    NSUInteger _generation;          // bumped for every question, cancel, failure and finish
+    BOOL _waitingForIndex;           // the current question waits for indexing
     NSString *_currentQuestion;
+    NSUInteger _questionPageIndex;   // currentPageIndex when the question was asked
+    NSData *_requestBody;            // kept for retries
+    NSArray<SKAskChunk *> *_documentChunks;
+    NSUInteger _retryCount;
+    BOOL _deliveredUpdate;           // the delegate has seen part of this answer
     SKAskClaudeClient *_client;
     SKAskStreamAccumulator *_accumulator;
 
     NSMutableArray<SKAskAnswer *> *_answers;
     SKAskSessionState _state;
+    NSUInteger _currentPageIndex;
 }
 
-@synthesize delegate = _delegate, state = _state;
+@synthesize delegate = _delegate, state = _state, currentPageIndex = _currentPageIndex;
 
 - (instancetype)initWithPDFDocument:(PDFDocument *)document {
     self = [super init];
@@ -64,11 +117,14 @@
         _document = document;
         _answers = [[NSMutableArray alloc] init];
         _state = SKAskSessionStateIdle;
+        _currentPageIndex = NSNotFound;
+        _questionPageIndex = NSNotFound;
     }
     return self;
 }
 
 - (void)dealloc {
+    // No callbacks after this: every block holds the session weakly.
     [_client cancel];
     [_indexProgress cancel];
 }
@@ -84,12 +140,22 @@
     if (document == _document)
         return;
     [self cancelQuestion];
-    [_indexProgress cancel];
-    _indexProgress = nil;
-    _index = nil;
-    _documentGeneration++;
+    [self dropIndex];
     [_answers removeAllObjects];
     _document = document;
+    _currentPageIndex = NSNotFound;
+    [self setState:SKAskSessionStateIdle];
+}
+
+- (void)replacePDFDocumentKeepingConversation:(PDFDocument *)document {
+    NSAssert([NSThread isMainThread], @"SKAskSession is main thread only");
+    if (document == _document)
+        return;
+    [self cancelQuestion];
+    [self dropIndex]; // bumps the document generation: the old object's indexing callbacks are dropped
+    _document = document;
+    _currentPageIndex = NSNotFound;
+    SKAskSessionLog(@"document replaced, keeping %lu answers", (unsigned long)[_answers count]);
     [self setState:SKAskSessionStateIdle];
 }
 
@@ -97,9 +163,14 @@
     return [_answers copy];
 }
 
+- (BOOL)isIndexing {
+    return _indexProgress != nil;
+}
+
 - (void)setState:(SKAskSessionState)state {
     if (_state == state)
         return;
+    SKAskSessionLog(@"state %@ -> %@", SKAskStateName(_state), SKAskStateName(state));
     _state = state;
     id <SKAskSessionDelegate> delegate = [self delegate];
     if ([delegate respondsToSelector:@selector(askSessionDidChangeState:)])
@@ -113,6 +184,18 @@
     [self startIndexingIfNeeded];
 }
 
+- (void)invalidateIndex {
+    NSAssert([NSThread isMainThread], @"SKAskSession is main thread only");
+    [self dropIndex];
+    if (_waitingForIndex) {
+        // the question in flight waits for the new index
+        if ([_document isLocked])
+            [self failLaterWithError:[SKAskErrors lockedDocumentError] generation:_generation];
+        else
+            [self startIndexingIfNeeded];
+    }
+}
+
 - (void)ask:(NSString *)question {
     NSAssert([NSThread isMainThread], @"SKAskSession is main thread only");
     NSString *trimmed = [question stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -122,25 +205,33 @@
     [self cancelQuestion];
     NSUInteger generation = _generation;
     _currentQuestion = [trimmed copy];
+    _questionPageIndex = _currentPageIndex;
+    SKAskSessionLog(@"ask (generation %lu, %lu characters, page %ld)", (unsigned long)generation, (unsigned long)[trimmed length], _questionPageIndex == NSNotFound ? -1L : (long)_questionPageIndex);
 
-    if ([SKAskSettings hasAPIKey] == NO) {
+    NSError *error = nil;
+    if ([SKAskSettings hasAPIKey] == NO)
+        error = [SKAskErrors missingAPIKeyError];
+    else if (_document == nil)
+        error = [SKAskErrors noTextError];
+    else if ([_document isLocked])
+        error = [SKAskErrors lockedDocumentError];
+    if (error) {
         [self setState:SKAskSessionStateIdle];
-        [self failLaterWithError:[SKAskErrors missingAPIKeyError] generation:generation];
+        if (generation != _generation)
+            return;
+        [self failLaterWithError:error generation:generation];
         // Read the document while the user looks for a key.
         [self startIndexingIfNeeded];
-        return;
-    }
-    if (_document == nil) {
-        [self setState:SKAskSessionStateIdle];
-        [self failLaterWithError:[SKAskErrors noTextError] generation:generation];
         return;
     }
 
     if (_index) {
         [self retrieveForGeneration:generation];
     } else {
-        _pendingQuestion = _currentQuestion;
+        _waitingForIndex = YES;
         [self setState:SKAskSessionStateIndexing];
+        if (generation != _generation)
+            return;
         [self startIndexingIfNeeded];
     }
 }
@@ -153,18 +244,25 @@
 
 - (void)resetConversation {
     NSAssert([NSThread isMainThread], @"SKAskSession is main thread only");
-    [self cancel];
+    [self cancelQuestion];
     [_answers removeAllObjects];
+    [self setState:SKAskSessionStateIdle];
 }
 
 #pragma mark Question lifecycle
 
 // Stops the question in flight without telling the delegate anything and
-// without touching the state; callers set the state.
+// without touching the state; callers set the state. A scheduled retry or a
+// deferred error dies with the generation.
 - (void)cancelQuestion {
     _generation++;
-    _pendingQuestion = nil;
+    _waitingForIndex = NO;
     _currentQuestion = nil;
+    _questionPageIndex = NSNotFound;
+    _requestBody = nil;
+    _documentChunks = nil;
+    _retryCount = 0;
+    _deliveredUpdate = NO;
     [_client cancel];
     _client = nil;
     _accumulator = nil;
@@ -173,8 +271,12 @@
 - (void)failWithError:(NSError *)error generation:(NSUInteger)generation {
     if (generation != _generation)
         return;
+    SKAskSessionLog(@"fail: %@", SKAskErrorSummary(error));
     [self cancelQuestion];
+    NSUInteger after = _generation;
     [self setState:SKAskSessionStateIdle];
+    if (after != _generation)
+        return; // the delegate asked again from the state change
     if ([error code] == SKAskErrorCancelled && [[error domain] isEqualToString:SKAskErrorDomain])
         return;
     id <SKAskSessionDelegate> delegate = [self delegate];
@@ -191,16 +293,24 @@
 
 #pragma mark Indexing
 
+- (void)dropIndex {
+    [_indexProgress cancel];
+    _indexProgress = nil;
+    _index = nil;
+    _documentGeneration++;
+}
+
 - (void)startIndexingIfNeeded {
-    if (_document == nil || _index != nil || _indexProgress != nil)
+    if (_document == nil || _index != nil || _indexProgress != nil || [_document isLocked])
         return;
 
     __weak SKAskSession *weakSelf = self;
     NSUInteger documentGeneration = _documentGeneration;
-    // The indexer promises main-thread callbacks, but should it ever call
-    // `completion` before returning, the returned progress must not be kept
-    // as "indexing in flight".
+    // The indexer promises main-thread callbacks on a later run loop turn,
+    // but should it ever call `completion` before returning, the returned
+    // progress must not be kept as "indexing in flight".
     __block BOOL completed = NO;
+    SKAskSessionLog(@"indexing starts (%lu pages)", (unsigned long)[_document pageCount]);
     NSProgress *progress = [SKAskDocumentIndexer buildIndexForPDFDocument:_document progress:^(double fraction) {
         [weakSelf indexingProgress:fraction documentGeneration:documentGeneration];
     } completion:^(SKAskDocumentIndex *index, NSError *error) {
@@ -223,28 +333,29 @@
     if (documentGeneration != _documentGeneration)
         return;
     _indexProgress = nil;
-    _index = index;
 
-    NSString *pending = _pendingQuestion;
-    _pendingQuestion = nil;
-    if (pending == nil)
-        return; // background indexing from -prepare, or the question was cancelled
+    NSError *indexError = nil;
+    if (index == nil)
+        indexError = [SKAskErrors unreadableDocumentErrorWithUnderlyingError:error];
+    else if ([index hasText] == NO)
+        indexError = [_document isLocked] ? [SKAskErrors lockedDocumentError] : [SKAskErrors noTextError];
+    // An index without text is not kept: the document may have been locked
+    // or still loading, so it is read again next time.
+    _index = indexError ? nil : index;
+    SKAskSessionLog(@"indexing finished: %@%@", index, indexError ? [@" error " stringByAppendingString:SKAskErrorSummary(indexError)] : @"");
 
     NSUInteger generation = _generation;
-    if (index == nil) {
-        if ([[error domain] isEqualToString:NSCocoaErrorDomain] && [error code] == NSUserCancelledError) {
-            // Cancelled under us without a document change; nothing to report.
-            [self failWithError:[SKAskErrors cancelledError] generation:generation];
-        } else {
-            NSError *failure = [SKAskErrors errorWithCode:SKAskErrorNoText
-                                              description:NSLocalizedString(@"Find and Ask could not read the text of this document.", @"Find and Ask error description")
-                                               suggestion:nil
-                                          underlyingError:error];
-            [self failWithError:failure generation:generation];
-        }
-        return;
-    }
-    [self retrieveForGeneration:generation];
+    id <SKAskSessionDelegate> delegate = [self delegate];
+    if ([delegate respondsToSelector:@selector(askSession:didFinishIndexingWithError:)])
+        [delegate askSession:self didFinishIndexingWithError:indexError];
+    if (documentGeneration != _documentGeneration || generation != _generation || _waitingForIndex == NO)
+        return; // nothing waits, or the delegate changed things
+
+    _waitingForIndex = NO;
+    if (indexError)
+        [self failWithError:indexError generation:generation];
+    else
+        [self retrieveForGeneration:generation];
 }
 
 #pragma mark Retrieval
@@ -253,21 +364,31 @@
     if (generation != _generation)
         return;
     SKAskDocumentIndex *index = _index;
-    if ([index hasText] == NO) {
+    if (index == nil) {
         [self failWithError:[SKAskErrors noTextError] generation:generation];
         return;
     }
 
     [self setState:SKAskSessionStateRetrieving];
+    if (generation != _generation)
+        return;
 
     NSString *question = _currentQuestion;
     NSString *previousQuestion = [[_answers lastObject] question];
     NSString *query = [SKAskRequestBuilder retrievalQueryForQuestion:question previousQuestion:previousQuestion];
     NSUInteger budget = [SKAskSettings contextTokenBudget];
+    NSUInteger page = _questionPageIndex < [index pageCount] ? _questionPageIndex : NSNotFound;
+    SKAskRetrievalFocus focus;
+    switch ([SKAskRequestBuilder scopeForQuestion:question]) {
+        case SKAskQuestionScopeCurrentPage: focus = SKAskRetrievalFocusCurrentPage; break;
+        case SKAskQuestionScopeWholeDocument: focus = SKAskRetrievalFocusWholeDocument; break;
+        default: focus = SKAskRetrievalFocusGeneral; break;
+    }
+    NSString *pageLabel = page != NSNotFound ? [index labelForPageIndex:page] : nil;
 
     __weak SKAskSession *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray<SKAskRetrievedChunk *> *retrieved = [index retrieveChunksForQuery:query tokenBudget:budget];
+        NSArray<SKAskRetrievedChunk *> *retrieved = [index retrieveChunksForQuery:query tokenBudget:budget currentPageIndex:page focus:focus];
         NSMutableArray<SKAskChunk *> *chunks = [NSMutableArray arrayWithCapacity:[retrieved count]];
         for (SKAskRetrievedChunk *item in retrieved)
             [chunks addObject:[item chunk]];
@@ -277,28 +398,23 @@
         if ([chunks count] == 0)
             [chunks addObjectsFromArray:[index leadingChunksWithinTokenBudget:budget]];
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf sendQuestion:question chunks:chunks generation:generation];
+            [weakSelf sendQuestion:question chunks:chunks readerPageLabel:pageLabel focus:focus generation:generation];
         });
     });
 }
 
 #pragma mark Asking
 
-- (void)sendQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks generation:(NSUInteger)generation {
+- (void)sendQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks readerPageLabel:(NSString *)pageLabel focus:(SKAskRetrievalFocus)focus generation:(NSUInteger)generation {
     if (generation != _generation)
         return;
-
-    NSString *APIKey = [SKAskSettings APIKey];
-    if ([APIKey length] == 0) {
-        [self failWithError:[SKAskErrors missingAPIKeyError] generation:generation];
-        return;
-    }
 
     // Retrieval returns document order; keep it, the order of the documents
     // is the order of document_index in citations.
     NSArray<SKAskChunk *> *documentChunks = [SKAskRequestBuilder documentChunksForChunks:chunks];
+    NSString *model = [SKAskSettings model];
     NSError *error = nil;
-    NSData *body = [SKAskRequestBuilder requestDataForQuestion:question chunks:documentChunks previousAnswers:_answers model:[SKAskSettings model] error:&error];
+    NSData *body = [SKAskRequestBuilder requestDataForQuestion:question chunks:documentChunks previousAnswers:_answers model:model readerPageLabel:pageLabel error:&error];
     if (body == nil) {
         [self failWithError:[SKAskErrors errorWithCode:SKAskErrorAPI
                                            description:NSLocalizedString(@"The question could not be sent.", @"Find and Ask error description")
@@ -307,45 +423,77 @@
                  generation:generation];
         return;
     }
+    SKAskSessionLog(@"retrieved %lu passages (focus %ld, reader page %@, style %ld, model %@, %lu bytes)",
+                    (unsigned long)[documentChunks count], (long)focus, pageLabel ?: @"-",
+                    (long)[SKAskRequestBuilder answerStyleForQuestion:question], model, (unsigned long)[body length]);
+    _requestBody = body;
+    _documentChunks = documentChunks;
+    [self startAttemptForGeneration:generation];
+}
 
-    _accumulator = [[SKAskStreamAccumulator alloc] initWithDocumentChunks:documentChunks];
+- (void)startAttemptForGeneration:(NSUInteger)generation {
+    if (generation != _generation || _requestBody == nil)
+        return;
+
+    NSString *APIKey = [SKAskSettings APIKey];
+    if ([APIKey length] == 0) {
+        [self failWithError:[SKAskErrors missingAPIKeyError] generation:generation];
+        return;
+    }
+
+    _accumulator = [[SKAskStreamAccumulator alloc] initWithDocumentChunks:_documentChunks];
     _client = [[SKAskClaudeClient alloc] init];
+    SKAskClaudeClient *client = _client;
     [self setState:SKAskSessionStateWaiting];
+    if (generation != _generation || client != _client)
+        return;
 
+    SKAskSessionLog(@"request sent (attempt %lu)", (unsigned long)(_retryCount + 1));
     __weak SKAskSession *weakSelf = self;
-    [_client startWithBody:body APIKey:APIKey eventHandler:^(NSString *eventName, NSString *data) {
-        [weakSelf handleEventNamed:eventName data:data generation:generation];
+    // The client keeps these blocks, so they must not retain it; an
+    // unretained identity is enough to tell this attempt from a retry.
+    const void *attempt = (__bridge const void *)client;
+    [client startWithBody:_requestBody APIKey:APIKey eventHandler:^(NSString *eventName, NSString *data) {
+        [weakSelf handleEventNamed:eventName data:data attempt:attempt generation:generation];
     } completion:^(NSError *completionError) {
-        [weakSelf requestFinishedWithError:completionError generation:generation];
+        [weakSelf requestFinishedWithError:completionError attempt:attempt generation:generation];
     }];
 }
 
-- (void)handleEventNamed:(NSString *)eventName data:(NSString *)data generation:(NSUInteger)generation {
-    if (generation != _generation || _accumulator == nil)
+- (BOOL)isCurrentAttempt:(const void *)attempt generation:(NSUInteger)generation {
+    return generation == _generation && _client != nil && (__bridge const void *)_client == attempt;
+}
+
+- (void)handleEventNamed:(NSString *)eventName data:(NSString *)data attempt:(const void *)attempt generation:(NSUInteger)generation {
+    if ([self isCurrentAttempt:attempt generation:generation] == NO || _accumulator == nil)
         return;
     BOOL changed = [_accumulator handleEventNamed:eventName data:data];
 
     NSError *streamError = [_accumulator streamError];
     if (streamError) {
         // The API ends the stream after an error event; do not wait for it.
-        [self failWithError:streamError generation:generation];
+        [self handleFailure:streamError generation:generation];
         return;
     }
     if (changed == NO)
         return;
 
     SKAskAnswer *answer = [_accumulator answerForQuestion:_currentQuestion complete:NO];
-    if ([[answer text] length] > 0)
+    if ([[answer text] length] > 0) {
+        if (_state != SKAskSessionStateStreaming)
+            SKAskSessionLog(@"first text");
         [self setState:SKAskSessionStateStreaming];
-    if (generation != _generation)
-        return; // the state change made the delegate ask or cancel
+        if (generation != _generation)
+            return; // the state change made the delegate ask or cancel
+    }
+    _deliveredUpdate = YES;
     id <SKAskSessionDelegate> delegate = [self delegate];
     if ([delegate respondsToSelector:@selector(askSession:didUpdateAnswer:)])
         [delegate askSession:self didUpdateAnswer:answer];
 }
 
-- (void)requestFinishedWithError:(NSError *)error generation:(NSUInteger)generation {
-    if (generation != _generation)
+- (void)requestFinishedWithError:(NSError *)error attempt:(const void *)attempt generation:(NSUInteger)generation {
+    if ([self isCurrentAttempt:attempt generation:generation] == NO)
         return;
     // A connection dropped after message_stop has still delivered the whole
     // answer; only a transport error before that is a failure.
@@ -355,17 +503,55 @@
     if (error == nil)
         error = [_accumulator completionError];
     if (error) {
-        [self failWithError:error generation:generation];
+        [self handleFailure:error generation:generation];
         return;
     }
 
     SKAskAnswer *answer = [_accumulator finalAnswerForQuestion:_currentQuestion];
+    SKAskSessionLog(@"finished: %lu characters, %lu citations, stop %@", (unsigned long)[[answer text] length], (unsigned long)[[answer citations] count], [_accumulator stopReason]);
     [_answers addObject:answer];
     [self cancelQuestion]; // clears the client and accumulator, bumps the generation
+    NSUInteger after = _generation;
     [self setState:SKAskSessionStateIdle];
+    if (after != _generation)
+        return; // the delegate asked again from the state change; the answer is in `answers`
     id <SKAskSessionDelegate> delegate = [self delegate];
     if ([delegate respondsToSelector:@selector(askSession:didFinishAnswer:)])
         [delegate askSession:self didFinishAnswer:answer];
+}
+
+// A failed attempt: retried when SKAskRetryPolicy allows (nothing shown
+// yet, a transient error, retries left), else reported.
+- (void)handleFailure:(NSError *)error generation:(NSUInteger)generation {
+    if (generation != _generation)
+        return;
+    BOOL receivedText = _deliveredUpdate || [[_accumulator text] length] > 0;
+    double jitter = (double)arc4random_uniform(1000) / 1000.0;
+    NSTimeInterval delay = [SKAskRetryPolicy delayBeforeRetry:_retryCount + 1 afterError:error receivedText:receivedText jitter:jitter];
+    if (delay < 0.0) {
+        [self failWithError:error generation:generation];
+        return;
+    }
+
+    _retryCount++;
+    SKAskSessionLog(@"retry %lu in %.2f s after %@", (unsigned long)_retryCount, delay, SKAskErrorSummary(error));
+    [_client cancel];
+    _client = nil;
+    _accumulator = nil;
+
+    id <SKAskSessionDelegate> delegate = [self delegate];
+    if ([delegate respondsToSelector:@selector(askSession:willRetryAfterError:delay:)]) {
+        [delegate askSession:self willRetryAfterError:error delay:delay];
+        if (generation != _generation)
+            return;
+    }
+    __weak SKAskSession *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SKAskSession *strongSelf = weakSelf;
+        // a cancel, a new question or a finished question bumped the generation
+        if (strongSelf && generation == strongSelf->_generation && strongSelf->_client == nil)
+            [strongSelf startAttemptForGeneration:generation];
+    });
 }
 
 @end

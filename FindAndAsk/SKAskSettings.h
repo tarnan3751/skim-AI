@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 // NSUserDefaults keys.
 extern NSString * const SKAskModelKey;              // NSString, API model identifier
 extern NSString * const SKAskContextTokenBudgetKey; // NSNumber, tokens of document text sent per question
+extern NSString * const SKAskTestEndpointKey;       // launch argument only, see +messagesEndpointURL
 
 /// Posted on the main thread when the stored API key is added, changed or removed.
 extern NSNotificationName const SKAskAPIKeyDidChangeNotification;
@@ -24,8 +25,9 @@ extern NSNotificationName const SKAskAPIKeyDidChangeNotification;
 /// The user's Anthropic API key, or nil when none is stored.
 + (nullable NSString *)APIKey;
 + (BOOL)hasAPIKey;
-/// Stores the key (whitespace trimmed). nil or empty removes it.
-/// Returns NO if the Keychain refused.
+/// Stores the key (all whitespace and control characters removed). nil or
+/// empty removes it. Returns NO if the Keychain refused. While the test
+/// endpoint is in use it touches nothing and returns YES.
 + (BOOL)setAPIKey:(nullable NSString *)key;
 
 /// API model identifiers the user can pick, best default first.
@@ -38,6 +40,18 @@ extern NSNotificationName const SKAskAPIKeyDidChangeNotification;
 
 /// Tokens of document text to send with each question.
 + (NSUInteger)contextTokenBudget;
+
+/// Where questions are sent: always the Anthropic Messages API, except in the
+/// app's self-test. There the launch argument `-SKAskTestEndpoint <url>`
+/// (honoured only as a launch argument, and only for a plain-http URL on
+/// 127.0.0.1 or localhost) points the client at a local replay server.
++ (NSURL *)messagesEndpointURL;
+
+/// YES while the test endpoint is in use. The Keychain is then never read
+/// or written and the user's key is never sent: +APIKey returns a
+/// placeholder, +hasAPIKey returns YES, +setAPIKey: only posts the
+/// notification.
++ (BOOL)isUsingTestEndpoint;
 
 @end
 

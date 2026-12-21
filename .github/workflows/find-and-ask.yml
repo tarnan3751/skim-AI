@@ -93,6 +93,22 @@ jobs:
             | grep -E '(/FindAndAsk/|[Ff]indAsk|TopBarController|SKAsk)' \
             | sed "s#$GITHUB_WORKSPACE/##" | sort -u | head -150 || true
 
+      # Drives the real Find and Ask bar of the plain built Skim.app (before
+      # it is renamed and re-signed) against a local replay of the Messages
+      # API, and prints geometry samples, invariant checks, Auto Layout
+      # conflicts and a few base64 snapshots to this log (see "Self-test" in
+      # FindAndAsk/BUILDING.md). It never fails the job: read the line
+      # "SKASK SELFTEST VERDICT:" at the end of the step.
+      - name: Self-test (Find and Ask UI against a replay server)
+        continue-on-error: true
+        timeout-minutes: 16
+        env:
+          SKASK_SELFTEST_TIMEOUT: "540"
+        run: |
+          # The output (app stderr, replay log, snapshots) goes under LOG_DIR,
+          # so the build-log artifact below carries it too.
+          bash FindAndAsk/tools/run-selftest.sh "$BUILD_DIR/Release/Skim.app" "$LOG_DIR/selftest" || true
+
       - name: Make the "Skim (Find and Ask)" app
         id: app
         run: |

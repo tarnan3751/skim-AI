@@ -1,0 +1,57 @@
+//
+//  SKAskAnswerAreaView.h
+//  Skim - Find and Ask
+//
+//  Part of the Find and Ask addition to Skim. Distributed under the same
+//  BSD license as Skim; see the LICENSE file.
+//
+//  The views of the Find and Ask bar's answer panel, the part that hangs below
+//  the strip and overlays the PDF. Main thread only.
+//
+
+#import <Cocoa/Cocoa.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// The transcript's text view. Leaves the Find menu actions to the window
+/// controller (like SKFieldEditor) and passes Esc up the responder chain.
+@interface SKAskAnswerTextView : NSTextView
+@end
+
+/// A soft shadow along the bottom edge of the answer panel. Ignores clicks.
+@interface SKAskShadowView : NSView
+@end
+
+/// The answer panel: an opaque text background, a bottom separator, and a
+/// scroll view holding the transcript in a column at most 620 points wide.
+///
+/// Every view it creates uses Auto Layout, except the text view, which is the
+/// scroll view's frame-managed document view. It lays out correctly at any
+/// height, including 0. Its height is set from outside (one constraint).
+@interface SKAskAnswerAreaView : NSView
+
+@property (nonatomic, readonly) NSScrollView *scrollView;
+@property (nonatomic, readonly) SKAskAnswerTextView *textView;
+@property (nonatomic, readonly) NSTextStorage *textStorage;
+
+/// Sets the text column's width from the scroll view's width. Returns YES if
+/// it changed (the text then needs measuring again).
+- (BOOL)updateTextContainerWidth;
+
+/// Lays out all of the text at the text view's current width, sizes the text
+/// view to fit it, and returns the height the panel needs to show all of it
+/// without scrolling. 0 when there is no text.
+- (CGFloat)layOutTextAndReturnFittingHeight;
+
+/// YES when the end of the text is visible (within a couple of points).
+@property (nonatomic, readonly, getter=isScrolledToBottom) BOOL scrolledToBottom;
+
+/// Scrolls so the end of the text is visible, without animation.
+- (void)scrollToBottom;
+
+/// Scrolls up or down by a page (Page Up / Page Down from the question field).
+- (void)scrollAnswerPageUp:(BOOL)up;
+
+@end
+
+NS_ASSUME_NONNULL_END

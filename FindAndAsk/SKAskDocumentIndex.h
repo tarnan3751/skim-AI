@@ -12,6 +12,13 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class SKAskChunk;
 
+/// What a question is about, for retrieval (see -retrieveChunksForQuery:...focus:).
+typedef NS_ENUM(NSInteger, SKAskRetrievalFocus) {
+    SKAskRetrievalFocusGeneral,       // relevance only; the reader's page is a light hint
+    SKAskRetrievalFocusCurrentPage,   // "explain this page": the reader's page and its neighbours first
+    SKAskRetrievalFocusWholeDocument  // "what is this paper about": the document's opening first
+};
+
 /// A chunk selected for a query.
 @interface SKAskRetrievedChunk : NSObject
 @property (nonatomic, readonly, strong) SKAskChunk *chunk;
@@ -54,6 +61,28 @@ NS_ASSUME_NONNULL_BEGIN
 /// Returns an empty array when nothing is relevant or the document has no text.
 - (NSArray<SKAskRetrievedChunk *> *)retrieveChunksForQuery:(NSString *)query
                                                tokenBudget:(NSUInteger)tokenBudget;
+
+/// Retrieval with the reader's position. `currentPageIndex` is the page the
+/// reader is looking at, or NSNotFound.
+///  - General: relevance as above, except that the best hit on the reader's
+///    page or a page next to it moves up to third place if it ranked lower
+///    (one chunk; the two best hits keep their places). Nothing is added
+///    just for being near.
+///  - CurrentPage: up to half the budget goes to the reader's page (in
+///    order), then up to 70% in all to the following and preceding page;
+///    the rest is filled by relevance. Without a current page this is General.
+///  - WholeDocument: up to 30% of the budget goes to the opening chunks of
+///    the document (title, abstract, contents); the rest by relevance.
+/// Results are in document order and within `tokenBudget`, as above. Returns
+/// an empty array only when nothing is relevant and nothing was reserved.
+- (NSArray<SKAskRetrievedChunk *> *)retrieveChunksForQuery:(NSString *)query
+                                               tokenBudget:(NSUInteger)tokenBudget
+                                          currentPageIndex:(NSUInteger)currentPageIndex
+                                                     focus:(SKAskRetrievalFocus)focus;
+
+/// The label of page `pageIndex` as given when the index was built ("iv",
+/// "12"); pageIndex + 1 when none was given; nil when out of range.
+- (nullable NSString *)labelForPageIndex:(NSUInteger)pageIndex;
 
 /// The shared token estimate used for budgets everywhere in Find and Ask.
 + (NSUInteger)estimatedTokenCountForString:(NSString *)string;

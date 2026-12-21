@@ -127,6 +127,7 @@
 #define MIN_PDF_PANE_HEIGHT 50.0
 
 #define FIND_RESULT_MARGIN 50.0
+#define REVEAL_MARGIN 8.0
 
 #define OVERVIEW_DURATION 0.5
 
@@ -1244,7 +1245,8 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     [pdfView setDocument:pdfDocument];
     [pdfDocument setDelegate:self];
     
-    [findAskController setPDFDocument:pdfDocument];
+    // after the first document, this is the same file read again (reload, revert)
+    [findAskController setReloadedPDFDocument:pdfDocument];
     
     [secondaryPdfView setDocument:pdfDocument];
     
@@ -1891,6 +1893,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
                 [window recalculateKeyViewLoop];
                 
                 mwcFlags.isAnimatingFindBar = NO;
+                [self showPendingTopBarController];
             }];
     } else {
         if (isAskBar)
@@ -1909,9 +1912,12 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     NSView *findBar = [barController view];
     NSTextField *findField = isAskBar ? [findAskController questionField] : [findController findField];
     
-    if ([findBar window]) {
+    if (mwcFlags.isAnimatingFindBar) {
+        // a bar is sliding in or out: show this one when it is done
+        pendingTopBarController = barController;
+    } else if ([findBar window]) {
         [findField selectText:nil];
-    } else if (mwcFlags.isAnimatingFindBar == 0) {
+    } else {
         
         // the other bar is in the slot: swap them without sliding, through the other
         // controller's remove: so it cleans up as usual
@@ -1975,6 +1981,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
                     [findField selectText:nil];
                     
                     mwcFlags.isAnimatingFindBar = NO;
+                    [self showPendingTopBarController];
                 }];
         } else {
             [centerContentView layoutSubtreeIfNeeded];
@@ -1982,6 +1989,14 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
             [findField selectText:nil];
         }
     }
+}
+
+// A bar asked for while the slot was animating
+- (void)showPendingTopBarController {
+    NSViewController *barController = pendingTopBarController;
+    pendingTopBarController = nil;
+    if (barController && [self interactionMode] != SKPresentationMode)
+        [self showTopBarController:barController];
 }
 
 - (BOOL)removeFindController {
@@ -2010,6 +2025,11 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     }
     
     [self showTopBarController:findAskController];
+}
+
+- (NSUInteger)currentPageIndexForFindAskController:(SKFindAskController *)controller {
+    PDFPage *page = [pdfView currentPage];
+    return page ? [page pageIndex] : NSNotFound;
 }
 
 - (void)findAskController:(SKFindAskController *)controller revealCitation:(SKAskCitation *)citation {
@@ -2042,12 +2062,34 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
         NSRect rect = [selection boundsForPage:page];
         rect = NSIntersectionRect(NSInsetRect(rect, -FIND_RESULT_MARGIN, -FIND_RESULT_MARGIN), [page boundsForBox:kPDFDisplayBoxCropBox]);
         [pdfView goToRect:rect onPage:page];
+        [self scrollRect:[selection boundsForPage:page] onPage:page clearOfView:[controller answerView]];
         [leftSideController.findTableView deselectAll:self];
         [leftSideController.groupedFindTableView deselectAll:self];
         [pdfView setCurrentSelection:selection animate:YES];
     } else {
         [pdfView goToPage:page];
     }
+}
+
+// The answer panel of the Find and Ask bar overlays the top of the PDF, where
+// goToRect:onPage: tends to put a passage: move the PDF down until the passage
+// is below the panel.
+- (void)scrollRect:(NSRect)rect onPage:(PDFPage *)page clearOfView:(NSView *)overlayView {
+    if (overlayView == nil || [overlayView window] != [pdfView window] || [overlayView isHiddenOrHasHiddenAncestor])
+        return;
+    NSScrollView *scrollView = [pdfView embeddedScrollView];
+    NSClipView *clipView = [scrollView contentView];
+    NSRect rectInClip = [pdfView convertRect:[pdfView convertRect:rect fromPage:page] toView:clipView];
+    NSRect overlayInClip = [overlayView convertRect:[overlayView bounds] toView:clipView];
+    if (NSIsEmptyRect(overlayInClip) || NSIntersectsRect(NSInsetRect(rectInClip, 0.0, -REVEAL_MARGIN), overlayInClip) == NO)
+        return;
+    NSPoint origin = [clipView bounds].origin;
+    if ([clipView isFlipped])
+        origin.y -= NSMaxY(overlayInClip) + REVEAL_MARGIN - NSMinY(rectInClip);
+    else
+        origin.y += NSMaxY(rectInClip) + REVEAL_MARGIN - NSMinY(overlayInClip);
+    [clipView scrollToPoint:origin];
+    [scrollView reflectScrolledClipView:clipView];
 }
 
 - (NSString *)searchString {
@@ -2265,6 +2307,9 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
 - (void)documentDidUnlock:(NSNotification *)notification {
     BOOL wasLocked = [[savedNormalSetup objectForKey:LOCKED_KEY] boolValue];
     PDFDocument *pdfDoc = [pdfView document];
+    
+    if ([notification object] == pdfDoc)
+        [findAskController documentDidUnlock];
     
     if (placeholderPdfDocument && [pdfDoc allowsNotes]) {
         NSMutableIndexSet *pageIndexes = wasLocked ? nil : [NSMutableIndexSet indexSet];

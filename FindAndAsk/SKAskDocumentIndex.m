@@ -23,6 +23,10 @@ const NSUInteger SKAskMaximumKeywordHits = 200;
 const NSUInteger SKAskMaximumSemanticHits = 60;
 const NSUInteger SKAskNeighbourSourceHits = 8;
 const double SKAskNearDuplicateContainment = 0.85;
+const NSUInteger SKAskReaderPagePromotedRank = 2;
+const double SKAskCurrentPageBudgetShare = 0.5;
+const double SKAskNeighbourPagesBudgetShare = 0.7;
+const double SKAskOpeningBudgetShare = 0.3;
 // About 150 pages, or roughly 1,200 sentence-embedding calls: a few seconds.
 const NSUInteger SKAskEagerEmbeddingChunkLimit = 400;
 
@@ -106,6 +110,7 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
 
 @implementation SKAskDocumentIndex {
     NSArray<SKAskChunk *> *_chunks;
+    NSArray<NSString *> *_pageLabels; // one per page
     NSUInteger _pageCount;
     NSUInteger _estimatedTokenCount;
     BOOL _hasText;
@@ -187,6 +192,10 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
     @synchronized (self) {
         return _usesSemanticSearch;
     }
+}
+
+- (NSString *)labelForPageIndex:(NSUInteger)pageIndex {
+    return pageIndex < [_pageLabels count] ? [_pageLabels objectAtIndex:pageIndex] : nil;
 }
 
 - (BOOL)waitForBackgroundEmbeddingWithTimeout:(NSTimeInterval)timeout {
@@ -291,6 +300,16 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
     }
 
     _pageCount = [pageStrings count];
+    {
+        NSMutableArray *labels = [NSMutableArray arrayWithCapacity:_pageCount];
+        for (i = 0; i < _pageCount; i++) {
+            id label = i < [pageLabels count] ? [pageLabels objectAtIndex:i] : nil;
+            if ([label isKindOfClass:[NSString class]] == NO || [(NSString *)label length] == 0)
+                label = [NSString stringWithFormat:@"%lu", (unsigned long)(i + 1)];
+            [labels addObject:label];
+        }
+        _pageLabels = labels;
+    }
     for (NSString *page in pageStrings) {
         if ([page isKindOfClass:[NSString class]])
             tokens += [[self class] estimatedTokenCountForString:page];
@@ -475,6 +494,46 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
 #pragma mark Retrieval
 
 - (NSArray<SKAskRetrievedChunk *> *)retrieveChunksForQuery:(NSString *)query tokenBudget:(NSUInteger)tokenBudget {
+    return [self retrieveChunksForQuery:query tokenBudget:tokenBudget currentPageIndex:NSNotFound focus:SKAskRetrievalFocusGeneral];
+}
+
+// Chunks reserved ahead of relevance, in the order to take them, each group
+// with the cumulative share of the budget it may fill.
+- (void)getReservedChunks:(NSMutableArray<NSNumber *> *)indexes limits:(NSMutableArray<NSNumber *> *)limits forFocus:(SKAskRetrievalFocus)focus currentPageIndex:(NSUInteger)page tokenBudget:(NSUInteger)tokenBudget {
+    NSUInteger n = [_chunks count], i;
+    if (focus == SKAskRetrievalFocusCurrentPage && page < _pageCount) {
+        NSUInteger pageLimit = (NSUInteger)(SKAskCurrentPageBudgetShare * tokenBudget);
+        NSUInteger neighbourLimit = (NSUInteger)(SKAskNeighbourPagesBudgetShare * tokenBudget);
+        for (i = 0; i < n; i++) {
+            if ([[_chunks objectAtIndex:i] pageIndex] == page) {
+                [indexes addObject:[NSNumber numberWithUnsignedInteger:i]];
+                [limits addObject:[NSNumber numberWithUnsignedInteger:pageLimit]];
+            }
+        }
+        // the next page continues the passage; the previous one introduces it
+        for (i = 0; i < n; i++) {
+            if ([[_chunks objectAtIndex:i] pageIndex] == page + 1) {
+                [indexes addObject:[NSNumber numberWithUnsignedInteger:i]];
+                [limits addObject:[NSNumber numberWithUnsignedInteger:neighbourLimit]];
+            }
+        }
+        // the end of the previous page, nearest first
+        for (i = n; i > 0; i--) {
+            if (page > 0 && [[_chunks objectAtIndex:i - 1] pageIndex] == page - 1) {
+                [indexes addObject:[NSNumber numberWithUnsignedInteger:i - 1]];
+                [limits addObject:[NSNumber numberWithUnsignedInteger:neighbourLimit]];
+            }
+        }
+    } else if (focus == SKAskRetrievalFocusWholeDocument) {
+        NSUInteger openingLimit = (NSUInteger)(SKAskOpeningBudgetShare * tokenBudget);
+        for (i = 0; i < n && i < 64; i++) {
+            [indexes addObject:[NSNumber numberWithUnsignedInteger:i]];
+            [limits addObject:[NSNumber numberWithUnsignedInteger:openingLimit]];
+        }
+    }
+}
+
+- (NSArray<SKAskRetrievedChunk *> *)retrieveChunksForQuery:(NSString *)query tokenBudget:(NSUInteger)tokenBudget currentPageIndex:(NSUInteger)currentPageIndex focus:(SKAskRetrievalFocus)focus {
     NSUInteger n = [_chunks count], hitCount, i, candidateCount = 0, selectedCount = 0, remaining = tokenBudget, minimumCost = NSUIntegerMax;
     NSMutableArray *rankings = [NSMutableArray array], *weights = [NSMutableArray array];
     NSArray *keywordRanking, *semanticRanking, *fused, *fusedScores = nil;
@@ -501,6 +560,33 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
     }
     fused = [[self class] fuseRankings:rankings weights:weights k:SKAskRankFusionK scores:&fusedScores];
     hitCount = [fused count];
+    if (currentPageIndex < _pageCount && focus == SKAskRetrievalFocusGeneral && hitCount > SKAskReaderPagePromotedRank) {
+        // A light hint: the best hit on or next to the reader's page moves up
+        // to third place if it is lower, taking the score of the hit it
+        // overtakes (scores stay ordered). Only one chunk moves, the two best
+        // hits keep their places, and pages that do not match are not added.
+        for (i = SKAskReaderPagePromotedRank + 1; i < hitCount; i++) {
+            NSUInteger index = [[fused objectAtIndex:i] unsignedIntegerValue], page = [[_chunks objectAtIndex:index] pageIndex];
+            if (page + 1 >= currentPageIndex && page <= currentPageIndex + 1)
+                break;
+        }
+        NSUInteger j;
+        for (j = 0; j <= SKAskReaderPagePromotedRank; j++) {
+            NSUInteger page = [[_chunks objectAtIndex:[[fused objectAtIndex:j] unsignedIntegerValue]] pageIndex];
+            if (page + 1 >= currentPageIndex && page <= currentPageIndex + 1)
+                i = hitCount; // already near the top
+        }
+        if (i < hitCount) {
+            NSMutableArray *order = [fused mutableCopy], *scores = [fusedScores mutableCopy];
+            id item = [order objectAtIndex:i];
+            [order removeObjectAtIndex:i];
+            [scores removeObjectAtIndex:i];
+            [order insertObject:item atIndex:SKAskReaderPagePromotedRank];
+            [scores insertObject:[scores objectAtIndex:SKAskReaderPagePromotedRank] atIndex:SKAskReaderPagePromotedRank];
+            fused = order;
+            fusedScores = scores;
+        }
+    }
 
     ownScores = calloc(n, sizeof(double));
     isSelected = calloc(n, sizeof(uint8_t));
@@ -535,7 +621,10 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
         return result;
     }
 
-    if (hitCount == 0) {
+    NSMutableArray<NSNumber *> *reserved = [NSMutableArray array], *reservedLimits = [NSMutableArray array];
+    [self getReservedChunks:reserved limits:reservedLimits forFocus:focus currentPageIndex:currentPageIndex tokenBudget:tokenBudget];
+
+    if (hitCount == 0 && [reserved count] == 0) {
         free(ownScores);
         free(isSelected);
         return [NSArray array];
@@ -544,7 +633,7 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
     // Candidates: every hit at its fused rank, plus the neighbours of the
     // strongest hits, interleaved after them so a strong passage is read in
     // context before weaker hits are added.
-    candidates = malloc(3 * hitCount * sizeof(SKAskSelectionCandidate));
+    candidates = malloc((3 * hitCount + 1) * sizeof(SKAskSelectionCandidate));
     selected = malloc((n + 1) * sizeof(SKAskRankedItem));
     if (candidates == NULL || selected == NULL) {
         free(candidates);
@@ -584,6 +673,21 @@ static BOOL SKAskNormalizeVector(float *vector, NSUInteger dimension) {
     for (i = 0; i < n; i++) {
         if (_chunkTokens[i] < minimumCost)
             minimumCost = _chunkTokens[i];
+    }
+
+    // Reserved chunks first, each group only up to its share of the budget.
+    for (i = 0; i < [reserved count]; i++) {
+        NSUInteger index = [[reserved objectAtIndex:i] unsignedIntegerValue], cost = _chunkTokens[index];
+        NSUInteger used = tokenBudget - remaining, limit = [[reservedLimits objectAtIndex:i] unsignedIntegerValue];
+        if (isSelected[index] || cost > remaining || used + cost > limit)
+            continue;
+        isSelected[index] = 1;
+        selected[selectedCount].index = index;
+        selected[selectedCount].score = ownScores[index];
+        if (selectedCount > 0 && selected[selectedCount].score > selected[selectedCount - 1].score)
+            selected[selectedCount].score = selected[selectedCount - 1].score;
+        selectedCount++;
+        remaining -= cost;
     }
 
     for (i = 0; i < candidateCount && remaining >= minimumCost; i++) {

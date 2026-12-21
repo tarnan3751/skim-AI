@@ -46,7 +46,12 @@ SKASK_TEST(error_invalid_key_tells_user_what_to_do) {
     NSError *missing = [SKAskErrors missingAPIKeyError];
     SKAskAssertEqualInt([missing code], SKAskErrorMissingAPIKey);
     SKAskAssertTrue([[missing localizedRecoverySuggestion] rangeOfString:@"Set API Key"].location != NSNotFound);
-    SKAskAssertTrue([[missing localizedRecoverySuggestion] rangeOfString:@"Keychain"].location != NSNotFound);
+    // the menu the user can actually see, and one domain everywhere
+    SKAskAssertEqualObjects([missing localizedRecoverySuggestion], @"Choose Set API Key\u2026 from the Find and Ask options menu and paste a key from platform.claude.com.");
+    SKAskAssertTrue([[error localizedRecoverySuggestion] rangeOfString:@"Find and Ask options menu"].location != NSNotFound);
+    for (NSNumber *status in @[@401, @402, @403, @404, @429, @529, @500])
+        SKAskAssertTrue([[[SKAskErrors errorForHTTPStatus:[status integerValue] body:nil] localizedRecoverySuggestion] rangeOfString:@"Claude Console"].location == NSNotFound);
+    SKAskAssertEqualObjects([[SKAskErrors cancelledError] localizedDescription], @"The question was canceled.");
 }
 
 SKASK_TEST(error_invalid_request_shows_server_message) {

@@ -15,6 +15,14 @@ NSErrorDomain const SKAskErrorDomain = @"SKAskErrorDomain";
 NSString * const SKAskHTTPStatusErrorKey = @"SKAskHTTPStatus";
 NSString * const SKAskAPIErrorTypeErrorKey = @"SKAskAPIErrorType";
 NSString * const SKAskRequestIDErrorKey = @"SKAskRequestID";
+NSString * const SKAskAPIErrorCodeErrorKey = @"SKAskAPIErrorCode";
+NSString * const SKAskRetryAfterErrorKey = @"SKAskRetryAfter";
+NSString * const SKAskShouldRetryErrorKey = @"SKAskShouldRetry";
+NSString * const SKAskResponseStatusErrorKey = @"SKAskResponseStatus";
+
+// Server messages are shown to the user; keep them to a readable size (and
+// limit what an echoing proxy could put on screen).
+static const NSUInteger SKAskMaximumServerMessageLength = 300;
 
 @implementation SKAskErrors
 
@@ -37,7 +45,7 @@ NSString * const SKAskRequestIDErrorKey = @"SKAskRequestID";
 #pragma mark Fixed errors
 
 + (NSString *)setKeySuggestion {
-    return NSLocalizedString(@"Choose “Set API Key…” from the menu in the Find and Ask field and paste a key from the Claude Console (platform.claude.com). The key is stored in your Keychain and sent only to Anthropic.", @"Find and Ask error recovery suggestion");
+    return NSLocalizedString(@"Choose Set API Key… from the Find and Ask options menu and paste a key from platform.claude.com.", @"Find and Ask error recovery suggestion");
 }
 
 + (NSError *)missingAPIKeyError {
@@ -50,13 +58,27 @@ NSString * const SKAskRequestIDErrorKey = @"SKAskRequestID";
 + (NSError *)noTextError {
     return [self errorWithCode:SKAskErrorNoText
                    description:NSLocalizedString(@"This document has no text that Find and Ask can read.", @"Find and Ask error description")
-                    suggestion:NSLocalizedString(@"It may be a scanned document. Run text recognition (OCR) on it in another application, then try again.", @"Find and Ask error recovery suggestion")
+                    suggestion:NSLocalizedString(@"It may be a scanned document. Run text recognition (OCR) on it in another app, then try again.", @"Find and Ask error recovery suggestion")
                underlyingError:nil];
+}
+
++ (NSError *)lockedDocumentError {
+    return [self errorWithCode:SKAskErrorNoText
+                   description:NSLocalizedString(@"This document is locked.", @"Find and Ask error description")
+                    suggestion:NSLocalizedString(@"Unlock it with its password, then ask again.", @"Find and Ask error recovery suggestion")
+               underlyingError:nil];
+}
+
++ (NSError *)unreadableDocumentErrorWithUnderlyingError:(NSError *)error {
+    return [self errorWithCode:SKAskErrorNoText
+                   description:NSLocalizedString(@"Find and Ask could not read the text of this document.", @"Find and Ask error description")
+                    suggestion:nil
+               underlyingError:error];
 }
 
 + (NSError *)cancelledError {
     return [self errorWithCode:SKAskErrorCancelled
-                   description:NSLocalizedString(@"The question was cancelled.", @"Find and Ask error description")
+                   description:NSLocalizedString(@"The question was canceled.", @"Find and Ask error description")
                     suggestion:nil
                underlyingError:nil];
 }
@@ -65,11 +87,12 @@ NSString * const SKAskRequestIDErrorKey = @"SKAskRequestID";
     return [self errorWithCode:SKAskErrorNetwork
                    description:NSLocalizedString(@"The connection to Anthropic ended before the answer was complete.", @"Find and Ask error description")
                     suggestion:NSLocalizedString(@"Ask again.", @"Find and Ask error recovery suggestion")
-               underlyingError:nil];
+               underlyingError:nil
+                     extraInfo:@{SKAskAPIErrorTypeErrorKey: @"incomplete_response"}];
 }
 
 + (NSError *)refusalErrorWithExplanation:(NSString *)explanation {
-    NSString *suggestion = NSLocalizedString(@"Try rephrasing the question, or choose another model from the menu in the Find and Ask field.", @"Find and Ask error recovery suggestion");
+    NSString *suggestion = NSLocalizedString(@"Try rephrasing the question, or choose another model from the Find and Ask options menu.", @"Find and Ask error recovery suggestion");
     if ([explanation length] > 0)
         suggestion = [NSString stringWithFormat:@"%@ %@", [self stringByRemovingSecretsFromString:explanation], suggestion];
     return [self errorWithCode:SKAskErrorAPI
@@ -112,7 +135,15 @@ static NSString *SKAskStringValue(id value) {
 }
 
 + (NSError *)errorForAPIErrorType:(NSString *)type message:(NSString *)message requestID:(NSString *)requestID HTTPStatus:(NSInteger)status {
+    return [self errorForAPIErrorType:type errorCode:nil message:message requestID:requestID HTTPStatus:status extraInfo:nil];
+}
+
++ (NSError *)errorForAPIErrorType:(NSString *)type errorCode:(NSString *)errorCode message:(NSString *)message requestID:(NSString *)requestID HTTPStatus:(NSInteger)status extraInfo:(NSDictionary *)extraInfo {
     NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    if (extraInfo)
+        [info addEntriesFromDictionary:extraInfo];
+    if ([errorCode length] > 0)
+        [info setObject:errorCode forKey:SKAskAPIErrorCodeErrorKey];
     if (status > 0)
         [info setObject:[NSNumber numberWithInteger:status] forKey:SKAskHTTPStatusErrorKey];
     if ([type length] > 0)
@@ -121,6 +152,10 @@ static NSString *SKAskStringValue(id value) {
         [info setObject:requestID forKey:SKAskRequestIDErrorKey];
 
     message = [message length] > 0 ? [self stringByRemovingSecretsFromString:message] : nil;
+    if ([message length] > SKAskMaximumServerMessageLength) {
+        NSRange keep = [message rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, SKAskMaximumServerMessageLength)];
+        message = [[message substringWithRange:keep] stringByAppendingString:@"\u2026"];
+    }
 
     SKAskErrorCode code;
     NSString *description, *suggestion = nil;
@@ -128,28 +163,37 @@ static NSString *SKAskStringValue(id value) {
     if (status == 401 || [type isEqualToString:@"authentication_error"]) {
         code = SKAskErrorInvalidAPIKey;
         description = NSLocalizedString(@"Anthropic did not accept your API key.", @"Find and Ask error description");
-        suggestion = NSLocalizedString(@"The key may be mistyped, revoked or expired. Choose “Set API Key…” from the menu in the Find and Ask field and paste a valid key from the Claude Console (platform.claude.com).", @"Find and Ask error recovery suggestion");
+        suggestion = NSLocalizedString(@"The key may be mistyped, revoked, or expired. Choose Set API Key… from the Find and Ask options menu and paste a valid key from platform.claude.com.", @"Find and Ask error recovery suggestion");
     } else if (status == 403 || [type isEqualToString:@"permission_error"]) {
         code = SKAskErrorInvalidAPIKey;
         description = NSLocalizedString(@"Your API key is not allowed to make this request.", @"Find and Ask error description");
-        suggestion = NSLocalizedString(@"Check the key’s organization and workspace settings in the Claude Console (platform.claude.com), choose another model, or set a different key with “Set API Key…”.", @"Find and Ask error recovery suggestion");
+        suggestion = NSLocalizedString(@"Check the key’s workspace settings at platform.claude.com, choose another model, or set a different key.", @"Find and Ask error recovery suggestion");
+    } else if ([errorCode isEqualToString:@"enforced_spend_limit_reached"]) {
+        // a spend cap keeps failing until access resumes: waiting does not help
+        code = SKAskErrorRateLimited;
+        description = NSLocalizedString(@"Your Anthropic account has reached its spending limit.", @"Find and Ask error description");
+        suggestion = NSLocalizedString(@"Raise the limit at platform.claude.com, or wait for it to reset.", @"Find and Ask error recovery suggestion");
     } else if (status == 429 || [type isEqualToString:@"rate_limit_error"]) {
         code = SKAskErrorRateLimited;
         description = NSLocalizedString(@"Your Anthropic account has reached a rate or usage limit.", @"Find and Ask error description");
-        suggestion = NSLocalizedString(@"Wait a moment and ask again. If this keeps happening, check your limits in the Claude Console (platform.claude.com).", @"Find and Ask error recovery suggestion");
+        suggestion = NSLocalizedString(@"Wait a moment and ask again. If this keeps happening, check your limits at platform.claude.com.", @"Find and Ask error recovery suggestion");
     } else if (status == 529 || [type isEqualToString:@"overloaded_error"]) {
         code = SKAskErrorOverloaded;
         description = NSLocalizedString(@"Claude is overloaded right now.", @"Find and Ask error description");
         suggestion = NSLocalizedString(@"Wait a moment and ask again.", @"Find and Ask error recovery suggestion");
     } else if (status == 402 || [type isEqualToString:@"billing_error"]) {
         code = SKAskErrorAPI;
-        description = NSLocalizedString(@"There is a problem with the billing of your Anthropic account.", @"Find and Ask error description");
-        suggestion = NSLocalizedString(@"Check your payment details in the Claude Console (platform.claude.com).", @"Find and Ask error recovery suggestion");
+        description = NSLocalizedString(@"There is a problem with your Anthropic account’s billing.", @"Find and Ask error description");
+        suggestion = NSLocalizedString(@"Check your payment details at platform.claude.com.", @"Find and Ask error recovery suggestion");
     } else if (status == 413 || [type isEqualToString:@"request_too_large"]) {
         code = SKAskErrorAPI;
         description = NSLocalizedString(@"The question and the passages sent with it were too large.", @"Find and Ask error description");
         suggestion = NSLocalizedString(@"Ask a shorter question, or start a new conversation.", @"Find and Ask error recovery suggestion");
-    } else if (status == 504 || [type isEqualToString:@"timeout_error"]) {
+    } else if (status == 404 || [type isEqualToString:@"not_found_error"]) {
+        code = SKAskErrorAPI;
+        description = NSLocalizedString(@"The chosen Claude model is not available to your API key.", @"Find and Ask error description");
+        suggestion = NSLocalizedString(@"Choose another model from the Find and Ask options menu.", @"Find and Ask error recovery suggestion");
+    } else if (status == 504 || status == 408 || [type isEqualToString:@"timeout_error"]) {
         code = SKAskErrorAPI;
         description = NSLocalizedString(@"Anthropic took too long to answer.", @"Find and Ask error description");
         suggestion = NSLocalizedString(@"Ask again in a moment.", @"Find and Ask error recovery suggestion");
@@ -157,6 +201,10 @@ static NSString *SKAskStringValue(id value) {
         code = SKAskErrorAPI;
         description = NSLocalizedString(@"Anthropic’s service ran into a problem.", @"Find and Ask error description");
         suggestion = NSLocalizedString(@"Ask again in a moment.", @"Find and Ask error recovery suggestion");
+    } else if (status == 409 || [type isEqualToString:@"conflict_error"]) {
+        code = SKAskErrorAPI;
+        description = NSLocalizedString(@"Anthropic could not handle the question right now.", @"Find and Ask error description");
+        suggestion = NSLocalizedString(@"Ask again.", @"Find and Ask error recovery suggestion");
     } else if (message) {
         // invalid_request_error, not_found_error and anything new: the
         // server's own message is the most useful thing to show.
@@ -178,8 +226,23 @@ static NSString *SKAskStringValue(id value) {
     return [self errorWithCode:code description:description suggestion:suggestion underlyingError:nil extraInfo:info];
 }
 
++ (NSString *)valueForHeader:(NSString *)name inHeaders:(NSDictionary *)headers {
+    for (id key in headers) {
+        if ([key isKindOfClass:[NSString class]] && [(NSString *)key caseInsensitiveCompare:name] == NSOrderedSame) {
+            id value = [headers objectForKey:key];
+            return [value isKindOfClass:[NSString class]] ? value : ([value respondsToSelector:@selector(stringValue)] ? [value stringValue] : nil);
+        }
+    }
+    return nil;
+}
+
 + (NSError *)errorForHTTPStatus:(NSInteger)status body:(NSData *)body {
-    NSString *type = nil, *message = nil, *requestID = nil;
+    return [self errorForHTTPStatus:status body:body headers:nil];
+}
+
++ (NSError *)errorForHTTPStatus:(NSInteger)status body:(NSData *)body headers:(NSDictionary *)headers {
+    NSString *type = nil, *message = nil, *requestID = nil, *errorCode = nil;
+    NSMutableDictionary *extra = [NSMutableDictionary dictionary];
     if ([body length] > 0) {
         id json = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
         if ([json isKindOfClass:[NSDictionary class]]) {
@@ -187,11 +250,47 @@ static NSString *SKAskStringValue(id value) {
             if ([error isKindOfClass:[NSDictionary class]]) {
                 type = SKAskStringValue([error objectForKey:@"type"]);
                 message = SKAskStringValue([error objectForKey:@"message"]);
+                id details = [error objectForKey:@"details"];
+                if ([details isKindOfClass:[NSDictionary class]])
+                    errorCode = SKAskStringValue([details objectForKey:@"error_code"]);
             }
             requestID = SKAskStringValue([json objectForKey:@"request_id"]);
         }
     }
-    return [self errorForAPIErrorType:type message:message requestID:requestID HTTPStatus:status];
+    if (requestID == nil)
+        requestID = [self valueForHeader:@"request-id" inHeaders:headers];
+    // retry-after: delay-seconds (an HTTP-date is ignored; the caller backs off instead)
+    NSString *retryAfter = [[self valueForHeader:@"retry-after" inHeaders:headers] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    if ([retryAfter length] > 0 && [retryAfter rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789."] invertedSet]].location == NSNotFound) {
+        double seconds = [retryAfter doubleValue];
+        if (seconds >= 0.0 && seconds < 86400.0)
+            [extra setObject:[NSNumber numberWithDouble:seconds] forKey:SKAskRetryAfterErrorKey];
+    }
+    NSString *shouldRetry = [[self valueForHeader:@"x-should-retry" inHeaders:headers] lowercaseString];
+    if ([shouldRetry isEqualToString:@"true"])
+        [extra setObject:@YES forKey:SKAskShouldRetryErrorKey];
+    else if ([shouldRetry isEqualToString:@"false"])
+        [extra setObject:@NO forKey:SKAskShouldRetryErrorKey];
+    return [self errorForAPIErrorType:type errorCode:errorCode message:message requestID:requestID HTTPStatus:status extraInfo:extra];
+}
+
++ (NSError *)unexpectedResponseErrorWithMIMEType:(NSString *)MIMEType {
+    NSMutableDictionary *info = [NSMutableDictionary dictionaryWithObject:@"unexpected_response" forKey:SKAskAPIErrorTypeErrorKey];
+    if ([MIMEType length] > 0)
+        [info setObject:[NSString stringWithFormat:@"Content-Type %@", MIMEType] forKey:NSLocalizedFailureReasonErrorKey];
+    return [self errorWithCode:SKAskErrorNetwork
+                   description:NSLocalizedString(@"Something on your network answered instead of Anthropic.", @"Find and Ask error description")
+                    suggestion:NSLocalizedString(@"If you’re on a public Wi‑Fi network, sign in to it in your browser. Otherwise, check your proxy settings, then ask again.", @"Find and Ask error recovery suggestion")
+               underlyingError:nil
+                     extraInfo:info];
+}
+
++ (NSError *)oversizedEventError {
+    return [self errorWithCode:SKAskErrorNetwork
+                   description:NSLocalizedString(@"Anthropic sent a response Find and Ask could not read.", @"Find and Ask error description")
+                    suggestion:NSLocalizedString(@"Ask again.", @"Find and Ask error recovery suggestion")
+               underlyingError:nil
+                     extraInfo:@{SKAskAPIErrorTypeErrorKey: @"oversized_event"}];
 }
 
 + (NSError *)errorForStreamErrorPayload:(NSDictionary *)payload {
@@ -210,8 +309,13 @@ static NSString *SKAskStringValue(id value) {
 #pragma mark Transport errors
 
 + (NSError *)errorForTransportError:(NSError *)error {
+    return [self errorForTransportError:error responseStatus:0];
+}
+
++ (NSError *)errorForTransportError:(NSError *)error responseStatus:(NSInteger)status {
     if ([[error domain] isEqualToString:SKAskErrorDomain])
         return error;
+    NSDictionary *extra = status > 0 ? @{SKAskResponseStatusErrorKey: [NSNumber numberWithInteger:status]} : nil;
 
     NSString *description = NSLocalizedString(@"Could not connect to Anthropic.", @"Find and Ask error description");
     NSString *suggestion = NSLocalizedString(@"Check your internet connection and ask again.", @"Find and Ask error recovery suggestion");
@@ -219,7 +323,7 @@ static NSString *SKAskStringValue(id value) {
     if ([[error domain] isEqualToString:NSURLErrorDomain]) {
         switch ([error code]) {
             case NSURLErrorCancelled:
-                return [self errorWithCode:SKAskErrorCancelled description:NSLocalizedString(@"The question was cancelled.", @"Find and Ask error description") suggestion:nil underlyingError:error];
+                return [self errorWithCode:SKAskErrorCancelled description:NSLocalizedString(@"The question was canceled.", @"Find and Ask error description") suggestion:nil underlyingError:error];
             case NSURLErrorNotConnectedToInternet:
                 description = NSLocalizedString(@"You appear to be offline.", @"Find and Ask error description");
                 suggestion = NSLocalizedString(@"Connect to the internet and ask again.", @"Find and Ask error recovery suggestion");
@@ -236,7 +340,7 @@ static NSString *SKAskStringValue(id value) {
             case NSURLErrorDNSLookupFailed:
             case NSURLErrorCannotConnectToHost:
                 description = NSLocalizedString(@"Could not reach Anthropic’s servers.", @"Find and Ask error description");
-                suggestion = NSLocalizedString(@"Check your internet connection, proxy and firewall settings, and ask again.", @"Find and Ask error recovery suggestion");
+                suggestion = NSLocalizedString(@"Check your internet connection, proxy, and firewall settings, and ask again.", @"Find and Ask error recovery suggestion");
                 break;
             case NSURLErrorSecureConnectionFailed:
             case NSURLErrorServerCertificateHasBadDate:
@@ -245,13 +349,13 @@ static NSString *SKAskStringValue(id value) {
             case NSURLErrorServerCertificateNotYetValid:
             case NSURLErrorClientCertificateRejected:
                 description = NSLocalizedString(@"A secure connection to Anthropic could not be made.", @"Find and Ask error description");
-                suggestion = NSLocalizedString(@"Check your network, proxy and date and time settings, and ask again.", @"Find and Ask error recovery suggestion");
+                suggestion = NSLocalizedString(@"Check your network, proxy, and date and time settings, and ask again.", @"Find and Ask error recovery suggestion");
                 break;
             default:
                 break;
         }
     }
-    return [self errorWithCode:SKAskErrorNetwork description:description suggestion:suggestion underlyingError:error];
+    return [self errorWithCode:SKAskErrorNetwork description:description suggestion:suggestion underlyingError:error extraInfo:extra];
 }
 
 @end

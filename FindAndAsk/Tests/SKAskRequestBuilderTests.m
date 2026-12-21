@@ -56,7 +56,12 @@ SKASK_TEST(request_effort_per_model_and_unknown_model_gets_defaults) {
     NSDictionary *opus = [SKAskRequestBuilder requestBodyForQuestion:@"q" chunks:chunks previousAnswers:@[] model:@"claude-opus-5-5"];
     NSDictionary *other = [SKAskRequestBuilder requestBodyForQuestion:@"q" chunks:chunks previousAnswers:@[] model:@"claude-future-9"];
     SKAskAssertEqualObjects([[haiku objectForKey:@"output_config"] objectForKey:@"effort"], @"low");
-    SKAskAssertEqualObjects([[opus objectForKey:@"output_config"] objectForKey:@"effort"], @"medium");
+    // low effort for a brief answer on every model (chat latency), medium when depth is asked for
+    SKAskAssertEqualObjects([[opus objectForKey:@"output_config"] objectForKey:@"effort"], @"low");
+    NSDictionary *opusDetailed = [SKAskRequestBuilder requestBodyForQuestion:@"Explain the proof in detail" chunks:chunks previousAnswers:@[] model:@"claude-opus-5-5"];
+    SKAskAssertEqualObjects([[opusDetailed objectForKey:@"output_config"] objectForKey:@"effort"], @"medium");
+    SKAskAssertEqualInt([[opusDetailed objectForKey:@"max_tokens"] integerValue], 16000);
+    SKAskAssertEqualInt([[opus objectForKey:@"max_tokens"] integerValue], 8192);
     SKAskAssertEqualObjects([[opus objectForKey:@"thinking"] objectForKey:@"type"], @"adaptive");
     SKAskAssertNil([other objectForKey:@"output_config"]);
     SKAskAssertNil([other objectForKey:@"thinking"]);
@@ -156,4 +161,54 @@ SKASK_TEST(request_merges_overlapping_chunks_of_one_page) {
     SKAskChunk *inner = [[SKAskChunk alloc] initWithChunkIndex:9 pageIndex:2 pageRange:NSMakeRange(11, 9) text:[page substringWithRange:NSMakeRange(11, 9)] pageLabel:@"iii"];
     NSArray *containing = [SKAskRequestBuilder documentChunksForChunks:[NSArray arrayWithObjects:a, inner, nil]];
     SKAskAssertEqualInt([containing count], 1);
+}
+
+SKASK_TEST(request_answer_style_heuristics) {
+    NSArray *brief = @[@"What is entropy?", @"Who proposed the model?", @"explain this", @"Why does the sample cool?", @"tl;dr", @"what does this mean", @""];
+    NSArray *detailed = @[@"Explain in detail how the proof works", @"Summarise the chapter", @"summarize this", @"Give me a detailed explanation",
+                          @"walk me through the algorithm", @"Explain step by step", @"Can you elaborate?", @"Summary of section 3 please",
+                          @"Go through the derivation", @"Explain it thoroughly", @"Give me an outline"];
+    for (NSString *q in brief)
+        SKAskAssertEqualInt([SKAskRequestBuilder answerStyleForQuestion:q], SKAskAnswerStyleBrief);
+    for (NSString *q in detailed)
+        SKAskAssertEqualInt([SKAskRequestBuilder answerStyleForQuestion:q], SKAskAnswerStyleDetailed);
+}
+
+SKASK_TEST(request_question_scope_heuristics) {
+    NSArray *page = @[@"Explain this page", @"what does this section mean?", @"Summarise this", @"explain this", @"What is going on here?",
+                      @"What does the author mean here?", @"Explain this figure", @"What does this equation say", @"summarise the chapter",
+                      @"Can you explain this proof step by step?", @"What does this mean?", @"Is this table about revenue?"];
+    NSArray *document = @[@"What is this paper about?", @"What is this document about", @"What are the main findings?", @"Who wrote this?",
+                          @"Summarize the whole book", @"What's the key takeaway of this article?", @"Give me an overview", @"What is it about?",
+                          @"What is the title?", @"tl;dr"];
+    NSArray *general = @[@"What is entropy?", @"How does photosynthesis produce oxygen in plants?", @"Which enzymes break down glucose?",
+                         @"What does the section on glycolysis say about ATP yield?", @"Why is this approach better than the baseline method described earlier in the paper by Smith?"];
+    for (NSString *q in page)
+        SKAskAssertEqualInt([SKAskRequestBuilder scopeForQuestion:q], SKAskQuestionScopeCurrentPage);
+    for (NSString *q in document)
+        SKAskAssertEqualInt([SKAskRequestBuilder scopeForQuestion:q], SKAskQuestionScopeWholeDocument);
+    for (NSString *q in general)
+        SKAskAssertEqualInt([SKAskRequestBuilder scopeForQuestion:q], SKAskQuestionScopeGeneral);
+}
+
+SKASK_TEST(request_reader_page_goes_before_the_question_only) {
+    NSArray *chunks = @[SKAskBuilderChunk(0, 3, @"Alpha.", @"iv")];
+    SKAskAnswer *earlier = [[SKAskAnswer alloc] initWithQuestion:@"Q0" text:@"A0" citations:@[] complete:YES];
+    NSDictionary *body = SKAskRoundTrip([SKAskRequestBuilder requestBodyForQuestion:@"Explain this page" chunks:chunks previousAnswers:@[earlier] model:@"claude-sonnet-5-5" readerPageLabel:@"iv"]);
+    NSArray *messages = [body objectForKey:@"messages"];
+    SKAskAssertEqualObjects([[messages objectAtIndex:0] objectForKey:@"content"], @"Q0");
+    NSString *text = [[[[messages lastObject] objectForKey:@"content"] lastObject] objectForKey:@"text"];
+    SKAskAssertEqualObjects(text, @"(The reader is on page iv.)\n\nExplain this page");
+    NSDictionary *without = SKAskRoundTrip([SKAskRequestBuilder requestBodyForQuestion:@"Explain this page" chunks:chunks previousAnswers:@[] model:@"claude-sonnet-5-5" readerPageLabel:@"  "]);
+    SKAskAssertEqualObjects([[[[[without objectForKey:@"messages"] lastObject] objectForKey:@"content"] lastObject] objectForKey:@"text"], @"Explain this page");
+}
+
+SKASK_TEST(request_system_prompt_asks_for_short_grounded_answers) {
+    NSString *prompt = [SKAskRequestBuilder systemPrompt];
+    SKAskAssertTrue([prompt rangeOfString:@"one or two sentences"].location != NSNotFound);
+    SKAskAssertTrue([prompt rangeOfString:@"preamble"].location != NSNotFound);
+    SKAskAssertTrue([prompt rangeOfString:@"explicitly asks"].location != NSNotFound);
+    SKAskAssertTrue([prompt rangeOfString:@"Answer only from these passages"].location != NSNotFound);
+    SKAskAssertTrue([prompt rangeOfString:@"do not contain the answer"].location != NSNotFound);
+    SKAskAssertTrue([prompt rangeOfString:@"reader is on"].location != NSNotFound);
 }

@@ -86,9 +86,14 @@ delegate (the bar) renders text, citation links, state, errors
   and `anthropic-version: 2026-10-21`.
 - Models offered: `claude-sonnet-5-5` (default), `claude-haiku-5-5`,
   `claude-opus-5-5` (`SKAskModel` in user defaults).
-- `thinking: {"type": "adaptive", "display": "omitted"}`, `output_config.effort`
-  "low" for Sonnet and Haiku and "medium" for Opus, `max_tokens` 8192. No
-  sampling parameters (that API version rejects them).
+- `thinking: {"type": "adaptive", "display": "omitted"}`. Questions are sorted
+  into brief and detailed ("in detail", "step by step", "summarise…"): brief
+  ones use `output_config.effort` "low" and `max_tokens` 8192, detailed ones
+  "medium" and 16000. No sampling parameters (that API version rejects them).
+- When the bar knows the reader's page, the question is prefixed with
+  "(The reader is on page N.)", and retrieval favours that page for questions
+  such as "explain this page"; questions about the whole document reserve
+  part of the budget for its opening pages.
 - Each retrieved passage is sent as a plain-text **document block with
   citations enabled**, titled "Page N", before the question. Overlapping chunks
   of one page are merged into one block first. The API returns the exact text
@@ -96,31 +101,67 @@ delegate (the bar) renders text, citation links, state, errors
   text in the chunk (exact, then normalisation- and whitespace-insensitive)
   and maps it to a page range.
 - The system prompt makes Claude a study assistant that answers only from the
-  supplied passages, says so when they do not contain the answer, and writes
-  plain prose with light Markdown.
+  supplied passages and says so when they do not contain the answer. Answers
+  are meant for a small panel: the direct answer first, in a sentence or two,
+  longer only when the user asks. Light Markdown only.
 - Follow-ups: up to six earlier turns are sent as plain text; retrieval runs
   fresh for each question, using the previous question as extra context for
   short follow-ups.
+- A 429, 529, 5xx or dropped connection before any answer text is retried up
+  to twice with backoff (`SKAskRetryPolicy`), honouring `retry-after`. Nothing
+  is retried once text has arrived.
+- Each answer snapshot's text is a prefix of the next, so the bar can render
+  incrementally.
 - Errors map to `SKAskErrorCode` (`SKAskSession.h`) with a localized
   description and recovery suggestion (`SKAskErrors`).
 
 ### The bar
 
-- `SKFindAskController` builds its UI in code on an `SKTopBarView`, with the
-  same height (36), fonts and control styles as `Base.lproj/FindBar.xib`.
+```
+SKAskContainerView "SKAskBar"         Auto Layout; pinned at the top by SKMainWindowController
+├─ SKTopBarView "SKAskStrip"          fixed 36 high, like FindBar.xib
+│     field, spinner, Ask/Stop, options pull-down, Done
+├─ SKAskAnswerAreaView "SKAskAnswerArea"   sibling below the strip; hidden when empty
+│     scroll view with the transcript text view, bottom separator
+└─ shadow view                        4 points, ignores clicks
+```
+
 - `SKMainWindowController` treats the find bar and the ask bar as one slot:
   `showTopBarController:` / `removeTopBarController:animate:restoreLayout:`
   share the slide animation, `findBarTopConstraint` and the PDF's top inset.
-  Opening one bar while the other is showing swaps them.
-- Only the strip takes space from the PDF. The answer area hangs below it and
-  overlays the PDF, so the PDF does not re-layout while text streams. It grows
-  with the answer up to 45% of the content height, then scrolls.
-- `SKAskMarkdown` renders light Markdown and places the citation marks.
-- Return asks. Esc stops a streaming answer, or closes the bar when idle.
-- The field's menu offers the model choice, "Set API Key...", and
-  "New Conversation".
+  Opening one bar while the other is showing swaps them; a shortcut pressed
+  during a slide is remembered and applied afterwards.
+- Only the strip takes space from the PDF. The answer area overlays the PDF,
+  so the PDF does not re-layout while text streams. It grows downward with
+  the answer up to 45% of the content height, then scrolls.
+- **Nothing in the bar may be able to resize the window.** A window only
+  holds its size at layout priority 500, so every constraint that involves
+  the answer height is either satisfiable at height 0 or has a priority below
+  490. The answer height is one constraint (priority 490), written directly
+  from the measured text height and never animated. (The first version set
+  that height at priority 750 next to a required "at most 45% of the content
+  height": Auto Layout satisfied both by growing the window on every streamed
+  line.)
+- The transcript is rendered at most 30 times a second and only from the
+  first changed character, so selections survive streaming.
+  `SKAskMarkdown` renders light Markdown and places the citation marks.
+- Return asks. Esc stops a streaming answer, or closes the bar when idle,
+  from wherever focus is inside the bar; Done has no key equivalent, so Esc
+  in the PDF never touches the bar. Page Up/Down in the field scroll the
+  answer; Up/Down recall earlier questions.
+- Hiding or swapping the bar does not stop an answer; it keeps streaming and
+  is there when the bar comes back. A stopped answer keeps its text and
+  offers "Ask Again".
+- The options pull-down (and the field's magnifier menu) offer Copy Answer,
+  New Conversation, the model choice and "Set API Key…".
+- A reload of the same file keeps the transcript; a different document
+  clears it.
 - The key lives in the login Keychain: generic password, service
   "Skim Find and Ask", account "Anthropic API Key" (`SKAskSettings`).
+- The views carry `NSUserInterfaceItemIdentifier`s (`SKAskBar`, `SKAskStrip`,
+  `SKAskQuestionField`, `SKAskSpinner`, `SKAskAskButton`,
+  `SKAskOptionsButton`, `SKAskDoneButton`, `SKAskAnswerArea`,
+  `SKAskAnswerTextView`) that the self-test relies on.
 
 ## Tests
 
@@ -136,6 +177,19 @@ make -C FindAndAsk/Tests test
 This runs on macOS and, with the GNUstep toolchain from
 `tools/build-linux-toolchain.sh`, on Linux. Code that uses PDFKit, AppKit,
 NaturalLanguage, Security or NSURLSession is not covered by these tests.
+
+### Self-test of the running app
+
+`SKAskSelfTest` is compiled into the app and inert unless the app is launched
+with `-SKAskSelfTest YES`. It then drives the real bar through scripted
+scenarios (streaming a long answer, swapping bars, resizing, errors, keys)
+against `tools/sse_replay_server.py`, a local replay of the Messages API
+reached through the launch argument `-SKAskTestEndpoint` (plain http to this
+machine only; the real key is never read or sent in that mode). It logs view
+frames in every sample, checks invariants such as "the window frame does not
+change while an answer streams", and writes a few snapshots.
+`tools/run-selftest.sh` runs it; CI runs it on every build and prints the
+results to the job log. See `BUILDING.md`.
 
 ## Manifests
 
@@ -164,5 +218,5 @@ test Makefile builds from the same lists.
 - Scanned PDFs without a text layer cannot be answered from.
 - Equations, tables and multi-column layouts come through only as well as
   PDFKit's text extraction handles them.
-- The model is not told which page the reader is on.
+- There is no way yet to ask about the selected text.
 - The new strings are English only.

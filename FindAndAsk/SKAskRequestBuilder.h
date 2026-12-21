@@ -12,6 +12,20 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class SKAskChunk, SKAskAnswer;
 
+/// How long an answer the question asks for (English heuristics; anything
+/// unrecognised is Brief).
+typedef NS_ENUM(NSInteger, SKAskAnswerStyle) {
+    SKAskAnswerStyleBrief,    // the default: a sentence or two, a few bullets at most
+    SKAskAnswerStyleDetailed  // the user asked for depth: "explain in detail", "summarise the chapter"...
+};
+
+/// What part of the document a question is about (English heuristics).
+typedef NS_ENUM(NSInteger, SKAskQuestionScope) {
+    SKAskQuestionScopeGeneral,       // anything; retrieval by relevance
+    SKAskQuestionScopeCurrentPage,   // "this page", "this section", "explain this", "here"
+    SKAskQuestionScopeWholeDocument  // "what is this paper about", "main argument", "who wrote it"
+};
+
 /// The Messages API endpoint and the API version this code was written
 /// against (https://platform.claude.com/docs/en/api/versioning).
 extern NSString * const SKAskMessagesEndpointURLString; // https://api.anthropic.com/v1/messages
@@ -23,11 +37,11 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
 ///
 ///     {
 ///       "model": "<model>",
-///       "max_tokens": 8192,
+///       "max_tokens": 8192,                                      // 16000 for Detailed
 ///       "stream": true,
 ///       "system": "<study assistant prompt>",
 ///       "thinking": {"type": "adaptive", "display": "omitted"},  // known models only
-///       "output_config": {"effort": "low"},                      // per model, known models only
+///       "output_config": {"effort": "low"},                      // "medium" for Detailed; known models only
 ///       "messages": [
 ///         {"role": "user", "content": "<earlier question>"},       // earlier turns,
 ///         {"role": "assistant", "content": "<earlier answer>"},    // plain text
@@ -37,7 +51,7 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
 ///            "title": "Page 12",
 ///            "citations": {"enabled": true}},
 ///           ...one per chunk, in document order...,
-///           {"type": "text", "text": "<question>"}
+///           {"type": "text", "text": "<reader position, if known>\n\n<question>"}
 ///         ]}
 ///       ]
 ///     }
@@ -47,6 +61,12 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
 + (NSUInteger)maximumHistoryTurns;
 
 + (NSString *)systemPrompt;
+
++ (SKAskAnswerStyle)answerStyleForQuestion:(NSString *)question;
++ (SKAskQuestionScope)scopeForQuestion:(NSString *)question;
+/// Effort for a model and style (nil for unknown models: API default).
++ (nullable NSString *)effortForModel:(NSString *)model style:(SKAskAnswerStyle)style;
++ (NSInteger)maxTokensForStyle:(SKAskAnswerStyle)style;
 
 /// Title of the document block for a chunk ("Page 12", "Page iv").
 + (NSString *)titleForChunk:(SKAskChunk *)chunk;
@@ -66,6 +86,23 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
                                                   chunks:(NSArray<SKAskChunk *> *)chunks
                                          previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers
                                                    model:(NSString *)model;
+
+/// The full form. `readerPageLabel` is the label of the page the reader is
+/// looking at ("12", "iv"), or nil when unknown; it is put in front of the
+/// question so "this page" can be resolved. The style (effort, max_tokens)
+/// comes from +answerStyleForQuestion:.
++ (NSDictionary<NSString *, id> *)requestBodyForQuestion:(NSString *)question
+                                                  chunks:(NSArray<SKAskChunk *> *)chunks
+                                         previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers
+                                                   model:(NSString *)model
+                                         readerPageLabel:(nullable NSString *)readerPageLabel;
+
++ (nullable NSData *)requestDataForQuestion:(NSString *)question
+                                     chunks:(NSArray<SKAskChunk *> *)chunks
+                            previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers
+                                      model:(NSString *)model
+                            readerPageLabel:(nullable NSString *)readerPageLabel
+                                      error:(NSError **)error;
 
 /// The same, serialized as UTF-8 JSON.
 + (nullable NSData *)requestDataForQuestion:(NSString *)question

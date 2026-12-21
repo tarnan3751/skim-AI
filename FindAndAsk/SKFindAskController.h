@@ -6,8 +6,17 @@
 //  BSD license as Skim; see the LICENSE file.
 //
 //  The Find and Ask bar: a strip like the find bar (question field, Ask/Stop,
-//  Done) with an answer area hanging below it that overlays the PDF.
-//  Built in code. Main thread only.
+//  Done) with an answer panel hanging below it that overlays the PDF.
+//  Built in code (view tree in SKFindAskController.m). Main thread only.
+//
+//  Views carry NSUserInterfaceItemIdentifiers for the self-test: SKAskBar
+//  (the view), SKAskStrip, SKAskQuestionField, SKAskSpinner, SKAskAskButton,
+//  SKAskOptionsButton, SKAskDoneButton, SKAskAnswerArea (hidden with height
+//  0 when empty) and SKAskAnswerTextView.
+//
+//  An answer keeps streaming while the bar is hidden. Only Stop, Esc while
+//  answering, a new question, New Conversation, another document and
+//  -invalidate stop it.
 //
 
 #import <Cocoa/Cocoa.h>
@@ -30,8 +39,17 @@ NS_ASSUME_NONNULL_BEGIN
 /// work in flight and clears the conversation.
 @property (nonatomic, nullable, strong) PDFDocument *PDFDocument;
 
-/// Like -[SKFindController topConstraint]: the bar's top relative to the
-/// controller's view, animated from -height to 0 to slide the bar in.
+/// The same file was read again (reloaded from disk, reverted): stops an
+/// answer in flight, keeps the transcript and reads the new text. With no
+/// document before, the same as setting PDFDocument.
+- (void)setReloadedPDFDocument:(nullable PDFDocument *)document;
+
+/// The document was unlocked: reads its text again.
+- (void)documentDidUnlock;
+
+/// Like -[SKFindController topConstraint]: the strip's top relative to the
+/// controller's view, animated from -height to 0 to slide the bar in. The
+/// answer panel hangs from the strip and moves with it.
 @property (nonatomic, readonly) NSLayoutConstraint *topConstraint;
 
 /// Height of the strip, the part that takes space from the PDF like the find
@@ -42,6 +60,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// pin it to the strip's bottom, not to the view's.
 @property (nonatomic, readonly) NSView *stripView;
 
+/// The answer panel while it shows something, otherwise nil. It overlays the
+/// PDF, so a passage revealed from a citation should be scrolled clear of it.
+@property (nonatomic, nullable, readonly) NSView *answerView;
+
 /// The question field, to focus and select.
 @property (nonatomic, readonly) NSSearchField *questionField;
 
@@ -49,12 +71,18 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)didAddFindAskBar;
 
 /// Call right before the view is removed. With `animate` YES, call it inside
-/// the NSAnimationContext group that slides the bar out, so the answer area
-/// collapses along with it. Stops an answer in flight.
+/// the NSAnimationContext group that slides the bar out: the answer panel
+/// keeps its height, slides with the strip and fades out. The transcript is
+/// kept for the next time the bar is shown; an answer in flight keeps
+/// streaming into it.
 - (void)willRemoveFindAskBarAnimating:(BOOL)animate;
 
-/// Done button. Asks the delegate to remove the bar.
+/// Done button: asks the delegate to remove the bar. An answer in flight
+/// keeps streaming.
 - (IBAction)remove:(nullable id)sender;
+
+/// Esc: stops an answer in flight, otherwise closes the bar.
+- (void)cancelOperation:(nullable id)sender;
 
 /// Cancels all work. Call when the window closes.
 - (void)invalidate;
@@ -67,6 +95,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)removeFindAskController;
 /// Go to the citation's page and select the cited passage.
 - (void)findAskController:(SKFindAskController *)controller revealCitation:(SKAskCitation *)citation;
+@optional
+/// The zero-based index of the page the reader is on, or NSNotFound. Asked
+/// right before each question is sent.
+- (NSUInteger)currentPageIndexForFindAskController:(SKFindAskController *)controller;
 @end
 
 NS_ASSUME_NONNULL_END

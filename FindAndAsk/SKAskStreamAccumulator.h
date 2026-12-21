@@ -25,11 +25,22 @@ NS_ASSUME_NONNULL_BEGIN
 ///   `content_block_start`) becomes an SKAskCitation through
 ///   SKAskCitationMapper; citations to unknown documents are dropped.
 ///
+/// **Snapshots only grow.** The text of every snapshot is a prefix of the
+/// text of every later snapshot and of the final answer (the truncation
+/// note is appended, nothing is trimmed or inserted), so a client may render
+/// incrementally by appending `[text substringFromIndex:previousLength]`.
+/// What can change for text already shown: Markdown that was incomplete at
+/// the end of the previous snapshot (an unclosed `**`), and the answerRange
+/// of the citations of the last, still streaming block (it grows).
+/// Citations of closed blocks never change.
+///
 /// **answerRange.** The API attaches citations to a whole text block: the
 /// block is the claim and the citations are its sources. So a citation's
 /// `answerRange` is the range in `SKAskAnswer.text` of the text block that
 /// carries it, minus leading and trailing whitespace (the untrimmed range if
-/// the block is all whitespace). Several citations can share one
+/// the block is all whitespace). Should the API ever send text for an earlier
+/// block after a later one started, that text is appended at the end and its
+/// citations then also appear with the range of that continuation. Several citations can share one
 /// answerRange (a claim with several sources, in the order the API sent
 /// them); ranges of different blocks never overlap. While a block is still
 /// streaming its range can grow in later snapshots; it is final once the

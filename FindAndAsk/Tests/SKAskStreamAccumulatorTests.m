@@ -193,8 +193,9 @@ SKASK_TEST(stream_max_tokens_finishes_with_note) {
     SKAskAssertNil([accumulator completionError]);
     SKAskAssertTrue([accumulator isTruncated]);
     SKAskAnswer *answer = [accumulator finalAnswerForQuestion:@"Q"];
-    SKAskAssertTrue([[answer text] hasPrefix:@"A long answer\n\n"]);
-    SKAskAssertTrue([[answer text] length] > [@"A long answer\n\n" length]);
+    // appended, not trimmed: the streamed text stays a prefix
+    SKAskAssertTrue([[answer text] hasPrefix:@"A long answer \n\nThe answer was cut short because it reached the length limit."]);
+    SKAskAssertTrue([[answer text] hasPrefix:[accumulator text]]);
     SKAskAssertEqualInt([[answer citations] count], 1);
     SKAskAssertEqualObjects([[answer text] substringWithRange:[[[answer citations] objectAtIndex:0] answerRange]], @"A long answer");
 }
@@ -234,4 +235,55 @@ SKASK_TEST(stream_tolerates_garbage_and_missing_block_start) {
     SKAskAssertEqualInt([[answer citations] count], 1);
     SKAskAssertEqualObjects([[answer text] substringWithRange:[[[answer citations] objectAtIndex:0] answerRange]], @"there");
     SKAskAssertNil([accumulator completionError]);
+}
+
+SKASK_TEST(stream_snapshots_are_prefixes_even_for_out_of_order_blocks) {
+    NSArray *chunks = @[[[SKAskChunk alloc] initWithChunkIndex:0 pageIndex:0 pageRange:NSMakeRange(0, 16) text:@"The sky is blue." pageLabel:@"1"]];
+    SKAskStreamAccumulator *accumulator = [[SKAskStreamAccumulator alloc] initWithDocumentChunks:chunks];
+    NSArray *events = @[
+        @"{\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"text\", \"text\": \"\"}}",
+        @"{\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"citations_delta\", \"citation\": {\"type\": \"char_location\", \"cited_text\": \"The sky is blue.\", \"document_index\": 0}}}",
+        @"{\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"Blue **sky**\"}}",
+        @"{\"type\": \"content_block_start\", \"index\": 1, \"content_block\": {\"type\": \"text\", \"text\": \" and\"}}",
+        // out of order: more text for block 0 after block 1 started
+        @"{\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \" late\"}}",
+        @"{\"type\": \"content_block_start\", \"index\": 2, \"content_block\": {\"type\": \"text\", \"text\": \"   \"}}",
+        @"{\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\"}}",
+        @"{\"type\": \"message_stop\"}"];
+    NSString *previous = @"";
+    for (NSString *event in events) {
+        [accumulator handleEventNamed:@"message" data:event];
+        NSString *text = [[accumulator answerForQuestion:@"Q" complete:NO] text];
+        // (-hasPrefix:@"" is NO in Foundation)
+        SKAskAssertTrue([previous length] == 0 || [text hasPrefix:previous]);
+        previous = text;
+    }
+    SKAskAssertEqualObjects(previous, @"Blue **sky** and late   ");
+    SKAskAnswer *final = [accumulator finalAnswerForQuestion:@"Q"];
+    SKAskAssertEqualObjects([final text], previous);
+    // the citation covers the block and its continuation
+    SKAskAssertEqualInt([[final citations] count], 2);
+    SKAskAssertEqualObjects([[final text] substringWithRange:[[[final citations] objectAtIndex:0] answerRange]], @"Blue **sky**");
+    SKAskAssertEqualObjects([[final text] substringWithRange:[[[final citations] objectAtIndex:1] answerRange]], @"late");
+}
+
+SKASK_TEST(stream_every_stop_reason) {
+    NSArray *ok = @[@"end_turn", @"stop_sequence", @"tool_use", @"pause_turn", @"some_future_reason"];
+    for (NSString *reason in ok) {
+        SKAskStreamAccumulator *accumulator = [[SKAskStreamAccumulator alloc] initWithDocumentChunks:@[]];
+        [accumulator handleEventNamed:@"content_block_start" data:@"{\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"text\", \"text\": \"Hi\"}}"];
+        [accumulator handleEventNamed:@"message_delta" data:[NSString stringWithFormat:@"{\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"%@\"}}", reason]];
+        [accumulator handleEventNamed:@"message_stop" data:@"{\"type\": \"message_stop\"}"];
+        SKAskAssertNil([accumulator completionError]);
+        SKAskAssertFalse([accumulator isTruncated]);
+        SKAskAssertEqualObjects([[accumulator finalAnswerForQuestion:@"Q"] text], @"Hi");
+    }
+    for (NSString *reason in @[@"max_tokens", @"model_context_window_exceeded"]) {
+        SKAskStreamAccumulator *accumulator = [[SKAskStreamAccumulator alloc] initWithDocumentChunks:@[]];
+        [accumulator handleEventNamed:@"content_block_start" data:@"{\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"text\", \"text\": \"Hi\\n\"}}"];
+        [accumulator handleEventNamed:@"message_delta" data:[NSString stringWithFormat:@"{\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"%@\"}}", reason]];
+        [accumulator handleEventNamed:@"message_stop" data:@"{\"type\": \"message_stop\"}"];
+        SKAskAssertTrue([accumulator isTruncated]);
+        SKAskAssertTrue([[[accumulator finalAnswerForQuestion:@"Q"] text] isEqualToString:@"Hi\n\nThe answer was cut short because it reached the length limit."]);
+    }
 }

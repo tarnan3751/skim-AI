@@ -1,6 +1,8 @@
 # Find and Ask bar UI and its integration into Skim.
 FindAndAsk/SKFindAskController.h      header
 FindAndAsk/SKFindAskController.m      source
+FindAndAsk/SKAskAnswerAreaView.h      header
+FindAndAsk/SKAskAnswerAreaView.m      source
 FindAndAsk/SKAskMarkdown.h            header
 FindAndAsk/SKAskMarkdown.m            source pure
 FindAndAsk/Tests/SKAskMarkdownTests.m test

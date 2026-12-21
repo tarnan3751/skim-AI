@@ -12,11 +12,17 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class PDFDocument, SKAskAnswer, SKAskSession;
 
+/// The life of one question: Idle -> [Indexing] -> Retrieving -> Waiting ->
+/// [Streaming] -> Idle. Indexing only when the question has to wait for the
+/// document index; Streaming from the first answer text on. Each change is
+/// reported once, through askSessionDidChangeState:, on the main thread, in
+/// this order. A question asked while another is in flight goes straight to
+/// Indexing or Retrieving (no Idle in between).
 typedef NS_ENUM(NSInteger, SKAskSessionState) {
-    SKAskSessionStateIdle,       // nothing in flight
-    SKAskSessionStateIndexing,   // building the document index
+    SKAskSessionStateIdle,       // nothing in flight (background indexing may still run, see `indexing`)
+    SKAskSessionStateIndexing,   // the question waits for the document index
     SKAskSessionStateRetrieving, // picking passages for the question
-    SKAskSessionStateWaiting,    // request sent, no answer text yet
+    SKAskSessionStateWaiting,    // request sent (or about to be retried), no answer text yet
     SKAskSessionStateStreaming   // answer text is arriving
 };
 
@@ -25,25 +31,55 @@ extern NSErrorDomain const SKAskErrorDomain;
 typedef NS_ERROR_ENUM(SKAskErrorDomain, SKAskErrorCode) {
     SKAskErrorMissingAPIKey = 1, // no key stored yet
     SKAskErrorInvalidAPIKey,     // the API rejected the key (401/403)
-    SKAskErrorNoText,            // the document has no extractable text
+    SKAskErrorNoText,            // the document has no extractable text (or is locked)
     SKAskErrorNetwork,           // offline, timeout, TLS...; underlying error attached
     SKAskErrorRateLimited,       // 429
     SKAskErrorOverloaded,        // 529 / overloaded_error
     SKAskErrorAPI,               // any other API error; server message in localizedDescription
     SKAskErrorCancelled          // never sent to the delegate; internal use
 };
-// Every NSError the session reports has a user-presentable localizedDescription.
+// Every NSError the session reports has a user-presentable
+// localizedDescription and, usually, a localizedRecoverySuggestion saying
+// what to do. Neither ever contains the API key or document text.
 
+/// All delegate methods are called on the main thread, never from inside a
+/// call the delegate made into the session (-ask:, -cancel, ...) except
+/// askSessionDidChangeState:, which -ask:, -cancel, -resetConversation and
+/// -setPDFDocument: report synchronously. The delegate may call any session
+/// method from any callback.
 @protocol SKAskSessionDelegate <NSObject>
 @optional
-// All delegate methods are called on the main thread.
 - (void)askSessionDidChangeState:(SKAskSession *)session;
+/// 0...1 while the index is built, also for background indexing (-prepare)
+/// while the state is Idle.
 - (void)askSession:(SKAskSession *)session didUpdateIndexingProgress:(double)fraction;
-/// Called as answer text and citations arrive. `answer` is the full snapshot so far.
+/// Called as answer text and citations arrive. `answer` is the full snapshot
+/// so far; each snapshot's text is a prefix of the next one's and of the
+/// final answer's (see SKAskStreamAccumulator.h). The first call may have
+/// empty text (citations only) while the state is still Waiting.
 - (void)askSession:(SKAskSession *)session didUpdateAnswer:(SKAskAnswer *)answer;
+/// The question finished. State is already Idle, and `answer` is already the
+/// last element of `answers`. Called once per question, unless the question
+/// failed or was cancelled, or the delegate asked another question from the
+/// askSessionDidChangeState: call for that Idle change (the answer is then
+/// still in `answers`).
 - (void)askSession:(SKAskSession *)session didFinishAnswer:(SKAskAnswer *)answer;
-/// The question in flight failed. State is Idle again when this is called.
+/// The question in flight failed (after any automatic retries). State is
+/// already Idle. Called at most once per question; never for a question that
+/// was cancelled or replaced by another -ask:.
 - (void)askSession:(SKAskSession *)session didFailWithError:(NSError *)error;
+/// A transient failure (429, 529, a 5xx, a dropped connection) happened
+/// before any answer text arrived; the same request is sent again after
+/// `delay` seconds. State stays Waiting. Use it for a status such as
+/// "Claude is busy, trying again...". -cancel stops the retry.
+- (void)askSession:(SKAskSession *)session willRetryAfterError:(NSError *)error delay:(NSTimeInterval)delay;
+/// An indexing run for the current document finished, whether started by
+/// -prepare or by -ask:. `error` is nil when the document has text, else an
+/// SKAskErrorNoText error (scanned or locked document). Not called when
+/// indexing was cancelled (document changed, session deallocated). When a
+/// question was waiting, this comes first and the question then continues
+/// (or fails with its own didFailWithError:).
+- (void)askSession:(SKAskSession *)session didFinishIndexingWithError:(nullable NSError *)error;
 @end
 
 /// The whole Find and Ask pipeline for one document window:
@@ -56,26 +92,71 @@ typedef NS_ERROR_ENUM(SKAskErrorDomain, SKAskErrorCode) {
 
 @property (nonatomic, weak, nullable) id <SKAskSessionDelegate> delegate;
 
-/// Setting a different document cancels work in flight, drops the index and
-/// clears the conversation.
+/// Setting a different document (or nil) cancels the question in flight
+/// (no didFail), stops indexing, drops the index, clears the conversation and
+/// `currentPageIndex`, and sets the state to Idle. Setting the same document
+/// does nothing.
 @property (nonatomic, strong, nullable) PDFDocument *PDFDocument;
 
+/// For the same document reloaded from disk (LaTeX auto-reload, Revert),
+/// where the conversation should survive. Cancels the question in flight
+/// (no didFail), drops the index and any pending indexing for the old
+/// object, keeps `answers` (sent as context with the next question), resets
+/// `currentPageIndex` to NSNotFound, and reports state Idle if it changed.
+/// Does not start indexing; call -prepare afterwards. Passing the same
+/// object does nothing.
+- (void)replacePDFDocumentKeepingConversation:(nullable PDFDocument *)document;
+
 @property (nonatomic, readonly) SKAskSessionState state;
+
+/// YES while the document index is being built, whatever the state (indexing
+/// started by -prepare runs while the state is Idle, and keeps running after
+/// -cancel).
+@property (nonatomic, readonly, getter=isIndexing) BOOL indexing;
 
 /// Finished answers of this conversation, oldest first. Earlier turns are sent
 /// back to the model so follow-up questions work.
 @property (nonatomic, readonly, copy) NSArray<SKAskAnswer *> *answers;
 
+/// The zero-based index of the page the reader is looking at, or NSNotFound
+/// (the default) when unknown. A hint, read when -ask: is called: set it
+/// right before each -ask: (for example to the index of the PDFView's
+/// current page). With it:
+///  - questions about "this page", "this section", "here", "explain this",
+///    "summarise this" get that page and the pages next to it as passages,
+///    and the model is told the page's label;
+///  - other questions get passages by relevance as before; a passage on or
+///    next to that page is preferred among similar matches;
+///  - questions about the whole document ("what is this paper about") always
+///    include the document's opening, with or without the hint.
+/// Out-of-range values are treated as NSNotFound.
+@property (nonatomic) NSUInteger currentPageIndex;
+
 /// Starts building the index if needed, so the first question is fast.
-/// Safe to call repeatedly. Reports nothing if the index already exists.
+/// Safe to call repeatedly. Does nothing for a locked document (call it
+/// again after unlocking). The result is reported through
+/// askSession:didFinishIndexingWithError: and progress through
+/// askSession:didUpdateIndexingProgress:; the state stays Idle.
 - (void)prepare;
 
+/// Forgets the index so the next -prepare or -ask: reads the document again.
+/// Call after the document's text may have changed (for example after it was
+/// unlocked). An index without text is also forgotten automatically after
+/// it has been reported, so a document that was still loading or locked is
+/// read again on the next question.
+- (void)invalidateIndex;
+
 /// Asks a question. Cancels any question in flight first (without calling
-/// didFail for it). Problems are reported through the delegate.
+/// didFail for it). An empty or whitespace question is ignored. Problems,
+/// including a missing API key or a document without text, are reported
+/// through askSession:didFailWithError: on a later turn of the run loop,
+/// never from inside -ask:.
 - (void)ask:(NSString *)question;
 
-/// Stops the question in flight, if any. No delegate error is sent; the state
-/// returns to Idle. Text already received is discarded from `answers`.
+/// Stops the question in flight, if any, including a pending automatic
+/// retry. No delegate error is sent; the state returns to Idle. Text already
+/// received is not added to `answers`. Background indexing keeps running
+/// (the work is kept for the next question); see `indexing`.
 - (void)cancel;
 
 /// Cancels and forgets the conversation. Keeps the index.

@@ -28,16 +28,39 @@
 //    on these models; it is sent explicitly because the answer never shows
 //    thinking and "the primary benefit is faster time-to-first-text-token
 //    when streaming".
-//  - `output_config.effort`: build-with-claude/effort. Sonnet 5.5: "For chat
-//    and other latency-sensitive work, start with medium or low" -> "low".
-//    Haiku 5.5: "Use low, the cheapest and fastest level, for chat" -> "low".
-//    Opus 5.5: "medium" is its default; someone who picks Opus wants the
-//    deeper answer, so it is kept. At low effort the models still think on
-//    hard questions ("Claude still thinks on sufficiently difficult
-//    problems"), which suits a study tool.
-//  - `max_tokens: 8192`: thinking counts toward max_tokens (thinking page,
-//    "Thinking tokens count toward max_tokens"), so leave room beyond the
-//    short answer the system prompt asks for.
+//  - Answer length is set by the system prompt, not by parameters: the
+//    effort page says "Effort barely changes how long the model's replies
+//    are, so use your prompt to change reply length and tone", and
+//    max_tokens is a hard cut (a cut-off answer is worse than a long one).
+//    The prompt follows prompt-engineering/claude-prompting-best-practices:
+//    say what to do rather than what not to do, quantify length, and the
+//    "Eliminating preambles" instruction ("Respond directly without
+//    preamble..."). The user's complaint was a long-form answer in a small
+//    bar, so the default is one or two sentences, a few bullets at most.
+//  - `output_config.effort` per answer style (+answerStyleForQuestion:):
+//    Brief -> "low" on all three models. Sonnet 5.5 (effort page): "For chat
+//    and other latency-sensitive work, start with medium or low" and
+//    (prompting-claude-sonnet-5-5) "higher effort means a longer wait before
+//    the reply starts". Haiku 5.5: "Use low, the cheapest and fastest level,
+//    for chat". Opus 5.5 (prompting-claude-opus-5-5, "Prompts written for
+//    thinking disabled"): "Start at low effort and measure ... move to
+//    medium if quality drops" when time to first token matters.
+//    Detailed -> "medium" (the user explicitly asked for depth; the effort
+//    page's best practice 4, "Consider dynamic effort"). We send no prompt
+//    caching, so changing effort per request costs nothing in cache.
+//    At low effort "Claude still thinks on sufficiently difficult problems".
+//    Thinking cannot be turned off on Opus 5.5; Sonnet 5.5's `between_tools`
+//    would answer without thinking, which the Sonnet guide advises against
+//    for reasoning tasks without tools, and Haiku's "disabled" makes
+//    reasoning-like text in replies more likely (Haiku guide). So adaptive
+//    thinking at low effort is the documented low-latency setting for all.
+//  - `max_tokens`: 8192 (Brief) / 16000 (Detailed). Thinking counts toward
+//    max_tokens (thinking page), so these are generous ceilings that only
+//    stop runaway output; they are not what keeps answers short.
+//  - The system prompt has no "think carefully" line and tells the model to
+//    treat earlier answers as settled; prompting-claude-opus-5-5, "Thinking
+//    instructions in chat system prompts", reports both make replies start
+//    sooner.
 //  - Earlier turns are sent as plain-text user/assistant messages, without
 //    their documents or thinking blocks (DESIGN.md). Version 2026-10-21
 //    rejects document blocks in assistant messages and text blocks with
@@ -58,7 +81,8 @@
 NSString * const SKAskMessagesEndpointURLString = @"https://api.anthropic.com/v1/messages";
 NSString * const SKAskAnthropicVersion = @"2026-10-21";
 
-static NSInteger const SKAskMaxTokens = 8192;
+static NSInteger const SKAskBriefMaxTokens = 8192;
+static NSInteger const SKAskDetailedMaxTokens = 16000;
 
 @implementation SKAskRequestBuilder
 
@@ -68,28 +92,142 @@ static NSInteger const SKAskMaxTokens = 8192;
 
 + (NSString *)systemPrompt {
     return
-    @"You are the study assistant built into Skim, a PDF reader on the Mac. "
-    @"The user is reading a document and asks you questions about it.\n"
+    @"You answer questions about a PDF that the user is reading in Skim, a PDF reader on the Mac. "
+    @"Your answer appears in a small panel under a search field, so it must be quick to read.\n"
     @"\n"
-    @"With each question you receive passages from the document, each as a separate "
-    @"document whose title is the page it comes from (for example \"Page 12\"). They are "
-    @"the parts of the document most relevant to the question, in reading order; they are "
-    @"not the whole document.\n"
+    @"Length and shape:\n"
+    @"- Start with the direct answer in one or two sentences. Often that is the whole answer.\n"
+    @"- Add a few short \"- \" bullets only when the answer really is a list (steps, parts, several "
+    @"distinct reasons). Keep a normal answer under about 80 words.\n"
+    @"- Begin with the answer itself. Skip any preamble (\"Based on the passages...\", \"Great "
+    @"question\"), do not restate the question, and end when the answer is complete, without a "
+    @"closing summary or an offer of more help.\n"
+    @"- Write a longer answer only when the user explicitly asks for one, for example \"explain in "
+    @"detail\", \"step by step\", \"walk me through\" or \"summarise this chapter\". Then use short "
+    @"paragraphs or bullets and stay under about 350 words.\n"
     @"\n"
-    @"Answer only from these passages. Do not add facts, figures or claims that the passages "
-    @"do not contain; general knowledge may only be used to explain or connect what the "
-    @"passages say. If the passages do not contain the answer, say so plainly in a sentence "
-    @"or two, and mention what they do cover if that helps. Never invent quotations or page "
-    @"numbers.\n"
+    @"Sources:\n"
+    @"- With each question you receive passages from the document, each as a separate document "
+    @"titled with the page it comes from (\"Page 12\"). They are the parts most relevant to the "
+    @"question, in reading order, not the whole document.\n"
+    @"- Answer only from these passages. General knowledge may only explain or connect what they "
+    @"say. If they do not contain the answer, say so in one sentence and, if it helps, name what "
+    @"they do cover. Never invent quotations or page numbers.\n"
+    @"- Do not write page references or citation marks yourself; the app links your sources.\n"
+    @"- When the message says which page the reader is on, \"this page\", \"this section\", "
+    @"\"here\" and \"this\" refer to that page.\n"
     @"\n"
-    @"Keep answers concise: usually a few sentences or a short list, unless the user asks for "
-    @"more detail. Write plain prose. Light Markdown is fine: **bold**, `code`, \"- \" bullets "
-    @"and numbered lists. Do not use headings, tables, code blocks or LaTeX; write simple "
-    @"mathematics with Unicode symbols (for example ×, ≤, √, x², π). Answer in the language "
-    @"of the question.\n"
+    @"Formatting: plain sentences. Use **bold** sparingly for a key term, `code` for code, \"- \" "
+    @"for bullets and \"1.\" for steps. No headings, tables, code blocks or LaTeX; write simple "
+    @"mathematics with Unicode symbols (×, ≤, √, x², π). Answer in the language of the question.\n"
     @"\n"
-    @"Earlier questions and answers in the conversation are context for follow-up questions. "
-    @"Always answer from the passages sent with the latest question.";
+    @"Earlier questions and answers are context for follow-up questions. Treat earlier answers as "
+    @"settled: answer what the user asks now, from the passages sent with the latest question.";
+}
+
+#pragma mark Question analysis
+
+static NSArray<NSString *> *SKAskQuestionWords(NSString *question) {
+    NSString *lower = [[question lowercaseString] stringByReplacingOccurrencesOfString:@"’" withString:@"'"];
+    NSMutableCharacterSet *separators = [[NSCharacterSet alphanumericCharacterSet] mutableCopy];
+    [separators addCharactersInString:@"'-;"];
+    [separators invert];
+    NSMutableArray *words = [NSMutableArray array];
+    for (NSString *part in [lower componentsSeparatedByCharactersInSet:separators]) {
+        NSString *word = [part stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"'-;"]];
+        if ([word length] > 0)
+            [words addObject:word];
+    }
+    return words;
+}
+
+// " w1 w2 ... " for phrase lookups on word boundaries.
+static NSString *SKAskJoinedWords(NSArray<NSString *> *words) {
+    return [NSString stringWithFormat:@" %@ ", [words componentsJoinedByString:@" "]];
+}
+
+static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
+    return [joined rangeOfString:[NSString stringWithFormat:@" %@ ", phrase] options:NSLiteralSearch].location != NSNotFound;
+}
+
++ (SKAskAnswerStyle)answerStyleForQuestion:(NSString *)question {
+    NSArray *words = SKAskQuestionWords(question ?: @"");
+    NSString *joined = SKAskJoinedWords(words);
+    static NSArray *phrases = nil, *prefixes = nil;
+    @synchronized (self) {
+        if (phrases == nil) {
+            phrases = @[@"in detail", @"in depth", @"in-depth", @"step by step", @"step-by-step", @"walk me through",
+                        @"walk through", @"at length", @"long answer", @"full explanation", @"explain fully",
+                        @"fully explain", @"everything about", @"list all", @"all the steps", @"break down",
+                        @"break it down", @"go through", @"tell me more", @"more detail", @"more details", @"tl;dr"];
+            // word prefixes: summary, summarise, summarize, elaborate, detailed, thorough(ly), comprehensive
+            prefixes = @[@"summar", @"elaborat", @"detail", @"thorough", @"comprehensiv", @"outline"];
+        }
+    }
+    for (NSString *phrase in phrases) {
+        if (SKAskContainsPhrase(joined, phrase))
+            return [phrase isEqualToString:@"tl;dr"] ? SKAskAnswerStyleBrief : SKAskAnswerStyleDetailed;
+    }
+    for (NSString *word in words) {
+        for (NSString *prefix in prefixes) {
+            if ([word hasPrefix:prefix])
+                return SKAskAnswerStyleDetailed;
+        }
+    }
+    return SKAskAnswerStyleBrief;
+}
+
++ (SKAskQuestionScope)scopeForQuestion:(NSString *)question {
+    NSArray<NSString *> *words = SKAskQuestionWords(question ?: @"");
+    NSUInteger count = [words count], i;
+    NSString *joined = SKAskJoinedWords(words);
+    static NSSet *pageNouns = nil, *documentNouns = nil, *documentTopics = nil;
+    @synchronized (self) {
+        if (pageNouns == nil) {
+            pageNouns = [[NSSet alloc] initWithObjects:@"page", @"pages", @"section", @"subsection", @"paragraph", @"paragraphs", @"passage", @"part", @"figure", @"fig", @"table", @"equation", @"equations", @"formula", @"proof", @"theorem", @"lemma", @"corollary", @"example", @"slide", @"slides", @"chapter", @"diagram", @"chart", @"graph", @"plot", @"algorithm", @"definition", @"exercise", @"problem", @"sentence", @"line", @"code", @"listing", @"footnote", @"excerpt", @"bit", @"box", @"step", @"derivation", nil];
+            documentNouns = [[NSSet alloc] initWithObjects:@"document", @"paper", @"pdf", @"book", @"article", @"report", @"thesis", @"dissertation", @"file", @"study", @"manuscript", @"essay", @"publication", @"textbook", @"text", @"work", @"guide", @"manual", @"lecture", @"deck", @"presentation", nil];
+            documentTopics = [[NSSet alloc] initWithObjects:@"idea", @"ideas", @"point", @"points", @"argument", @"arguments", @"contribution", @"contributions", @"finding", @"findings", @"claim", @"claims", @"theme", @"themes", @"topic", @"topics", @"message", @"takeaway", @"takeaways", @"conclusion", @"conclusions", @"goal", @"purpose", @"aim", @"result", @"results", @"thesis", nil];
+        }
+    }
+
+    BOOL thisWithoutNoun = NO, documentReference = NO;
+    for (i = 0; i < count; i++) {
+        NSString *word = [words objectAtIndex:i];
+        NSString *next = i + 1 < count ? [words objectAtIndex:i + 1] : nil;
+        BOOL deictic = [word isEqualToString:@"this"] || [word isEqualToString:@"these"] || [word isEqualToString:@"current"];
+        if (deictic && next && [pageNouns containsObject:next])
+            return SKAskQuestionScopeCurrentPage;
+        // "the page", "the slide" at the very end ("summarise the chapter")
+        if ([word isEqualToString:@"the"] && next && i + 2 == count && [pageNouns containsObject:next] && [next isEqualToString:@"part"] == NO)
+            return SKAskQuestionScopeCurrentPage;
+        // "this paper", "the whole book"; "the paper" only in a short question
+        // ("what is the paper about"), not "the method described in the paper by Smith"
+        if ((deictic || [word isEqualToString:@"whole"] || [word isEqualToString:@"entire"] || ([word isEqualToString:@"the"] && count <= 8)) && next && [documentNouns containsObject:next])
+            documentReference = YES;
+        if ([word isEqualToString:@"this"] && (next == nil || ([pageNouns containsObject:next] == NO && [documentNouns containsObject:next] == NO)))
+            thisWithoutNoun = YES;
+        if (([word isEqualToString:@"main"] || [word isEqualToString:@"key"] || [word isEqualToString:@"central"] || [word isEqualToString:@"overall"]) && next && [documentTopics containsObject:next])
+            documentReference = YES;
+    }
+    if (documentReference ||
+        SKAskContainsPhrase(joined, @"what is it about") || SKAskContainsPhrase(joined, @"what's it about") ||
+        SKAskContainsPhrase(joined, @"what is this about") || SKAskContainsPhrase(joined, @"what's this about") ||
+        SKAskContainsPhrase(joined, @"tl;dr") || SKAskContainsPhrase(joined, @"tldr") || SKAskContainsPhrase(joined, @"in a nutshell") ||
+        SKAskContainsPhrase(joined, @"who wrote"))
+        return SKAskQuestionScopeWholeDocument;
+    // "explain this", "what does this mean", "what does the author mean here"
+    if (SKAskContainsPhrase(joined, @"here") || (thisWithoutNoun && count <= 7))
+        return SKAskQuestionScopeCurrentPage;
+    if (SKAskContainsPhrase(joined, @"author") ||
+        SKAskContainsPhrase(joined, @"authors") || SKAskContainsPhrase(joined, @"overview") ||
+        SKAskContainsPhrase(joined, @"abstract") || SKAskContainsPhrase(joined, @"table of contents") ||
+        SKAskContainsPhrase(joined, @"title"))
+        return SKAskQuestionScopeWholeDocument;
+    return SKAskQuestionScopeGeneral;
+}
+
++ (NSInteger)maxTokensForStyle:(SKAskAnswerStyle)style {
+    return style == SKAskAnswerStyleDetailed ? SKAskDetailedMaxTokens : SKAskBriefMaxTokens;
 }
 
 + (NSString *)titleForChunk:(SKAskChunk *)chunk {
@@ -137,14 +275,10 @@ static NSInteger const SKAskMaxTokens = 8192;
 
 // Model-specific settings; nil for models this code does not know, which
 // then get the API's defaults.
-+ (NSString *)effortForModel:(NSString *)model {
-    if ([model isEqualToString:@"claude-sonnet-5-5"])
-        return @"low";
-    if ([model isEqualToString:@"claude-haiku-5-5"])
-        return @"low";
-    if ([model isEqualToString:@"claude-opus-5-5"])
-        return @"medium";
-    return nil;
++ (NSString *)effortForModel:(NSString *)model style:(SKAskAnswerStyle)style {
+    if ([self usesAdaptiveThinkingForModel:model] == NO)
+        return nil;
+    return style == SKAskAnswerStyleDetailed ? @"medium" : @"low";
 }
 
 + (BOOL)usesAdaptiveThinkingForModel:(NSString *)model {
@@ -161,6 +295,10 @@ static NSInteger const SKAskMaxTokens = 8192;
 }
 
 + (NSDictionary *)requestBodyForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model {
+    return [self requestBodyForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:nil];
+}
+
++ (NSDictionary *)requestBodyForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel {
     NSMutableArray *messages = [NSMutableArray array];
 
     // Earlier turns, plain text, most recent last.
@@ -192,25 +330,33 @@ static NSInteger const SKAskMaxTokens = 8192;
         questionText = [NSString stringWithFormat:@"(No passages of the document matched this question.)\n\n%@", questionText];
     if ([questionText length] == 0)
         questionText = @"?"; // the API requires non-empty text blocks
+    NSString *label = [readerPageLabel stringByTrimmingCharactersInSet:whitespace];
+    if ([label length] > 0)
+        questionText = [NSString stringWithFormat:@"(The reader is on page %@.)\n\n%@", label, questionText];
     [content addObject:@{@"type": @"text", @"text": questionText}];
     [messages addObject:@{@"role": @"user", @"content": content}];
 
     NSMutableDictionary *body = [NSMutableDictionary dictionary];
     [body setObject:model forKey:@"model"];
-    [body setObject:[NSNumber numberWithInteger:SKAskMaxTokens] forKey:@"max_tokens"];
+    SKAskAnswerStyle style = [self answerStyleForQuestion:question];
+    [body setObject:[NSNumber numberWithInteger:[self maxTokensForStyle:style]] forKey:@"max_tokens"];
     [body setObject:@YES forKey:@"stream"];
     [body setObject:[self systemPrompt] forKey:@"system"];
     [body setObject:messages forKey:@"messages"];
     if ([self usesAdaptiveThinkingForModel:model])
         [body setObject:@{@"type": @"adaptive", @"display": @"omitted"} forKey:@"thinking"];
-    NSString *effort = [self effortForModel:model];
+    NSString *effort = [self effortForModel:model style:style];
     if (effort)
         [body setObject:@{@"effort": effort} forKey:@"output_config"];
     return body;
 }
 
 + (NSData *)requestDataForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model error:(NSError **)error {
-    NSDictionary *body = [self requestBodyForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model];
+    return [self requestDataForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:nil error:error];
+}
+
++ (NSData *)requestDataForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel error:(NSError **)error {
+    NSDictionary *body = [self requestBodyForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:readerPageLabel];
     return [NSJSONSerialization dataWithJSONObject:body options:0 error:error];
 }
 
