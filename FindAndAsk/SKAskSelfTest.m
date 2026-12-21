@@ -204,6 +204,7 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 @property (nonatomic, strong) NSTimer *sampleTimer;
 @property (nonatomic, strong) NSTimer *waitTimer;
 @property (nonatomic) BOOL finishing;
+@property (nonatomic) BOOL autolayoutTraceLogged;   // the private trace, once per run, only for a real finding
 @property (nonatomic, copy) NSString *outputDirectory;
 // the window under test
 @property (nonatomic, weak) NSWindow *window;
@@ -288,6 +289,8 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 @property (nonatomic, copy) NSArray<NSValue *> *paintPoints;    // window top-left coordinates
 @property (nonatomic, copy) NSArray<NSString *> *paintBefore;   // "r,g,b" at paintPoints, overlay hidden
 @property (nonatomic, copy) NSDictionary<NSString *, NSValue *> *findFrames;   // the Find bar's controls (round 5 twin check)
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSString *> *> *findAmbiguityBySize;   // window size -> Find's ambiguous views (strip-relative paths), after a forced layout pass
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableOrderedSet<NSString *> *> *pendingStripAmbiguity;   // window size -> the Ask strip's ambiguous views, waiting for Find's baseline
 @end
 
 @implementation SKAskSelfTest
@@ -464,11 +467,14 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
         return;
     NSArray *parts = [(NSString *)only componentsSeparatedByString:@","];
     for (SKSTScenario *scenario in [self scenarios]) {
-        // setup and opening the bar always run
-        if ([[scenario name] hasPrefix:@"S00"] || [[scenario name] hasPrefix:@"S01"])
+        // setup, opening the bar and closing it always run
+        if ([[scenario name] hasPrefix:@"S00"] || [[scenario name] hasPrefix:@"S01"] || [[scenario name] hasSuffix:@"-close"])
             continue;
+        // each comma-separated part matches as a substring of the full name
+        // ("Snn-name"), case-sensitive, spaces around it ignored
         BOOL keep = NO;
-        for (NSString *part in parts) {
+        for (NSString *rawPart in parts) {
+            NSString *part = [rawPart stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if ([part length] > 0 && [[scenario name] rangeOfString:part].location != NSNotFound)
                 keep = YES;
         }
@@ -553,6 +559,7 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
         [self restorePageImagesMode];
     [self setLeakFragments:nil];
     [self logAnswerAreaConstraints];
+    [self resolveStripAmbiguity:YES];
     [self reportFailRepeats];
     [scenario setEnded:CFAbsoluteTimeGetCurrent()];
     if ([scenario result] == SKSTResultPass && [scenario failCount] > 0)
@@ -1222,21 +1229,262 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
     [self checkAmbiguity];
 }
 
+// Ambiguous layout, told apart:
+// - ambiguous only before a forced layout pass: transient (layout was dirty),
+//   an INFO line;
+// - still ambiguous after it, in a view the Find bar does not have (the
+//   container, the answer area, the handle): a FAIL;
+// - still ambiguous after it, inside the strip (loaded from the Find nib):
+//   compared with Find's strip at the same window size (a baseline the
+//   scenario records with -recordFindAmbiguity:); views Find has ambiguous
+//   too are "same as Find" (INFO), others FAIL. Without a baseline at that
+//   size the scenario's end fails it, saying so.
+- (NSString *)windowSizeKey {
+    NSSize size = [[[self window] contentView] bounds].size;
+    return [NSString stringWithFormat:@"%.0fx%.0f", size.width, size.height];
+}
+
+- (NSArray<NSView *> *)ambiguousViewsIn:(NSView *)root {
+    NSMutableArray *result = [NSMutableArray array];
+    NSMutableArray *queue = root ? [NSMutableArray arrayWithObject:root] : [NSMutableArray array];
+    while ([queue count] > 0) {
+        NSView *view = [queue objectAtIndex:0];
+        [queue removeObjectAtIndex:0];
+        if ([view hasAmbiguousLayout])
+            [result addObject:view];
+        [queue addObjectsFromArray:[view subviews]];
+    }
+    return result;
+}
+
+// class path from `root` down to `view` (root's class first); nil if view is not under root
+- (NSString *)pathOfView:(NSView *)view under:(NSView *)root {
+    NSMutableArray *names = [NSMutableArray array];
+    for (NSView *v = view; v; v = [v superview]) {
+        [names insertObject:[v className] atIndex:0];
+        if (v == root)
+            return [names componentsJoinedByString:@"/"];
+    }
+    return nil;
+}
+
+// path below a strip, without the strip's own class (Ask's strip and Find's
+// may be different classes): "(strip)" for the strip itself
+- (NSString *)stripRelativePathOfView:(NSView *)view strip:(NSView *)strip {
+    NSString *path = [self pathOfView:view under:strip];
+    if (path == nil)
+        return nil;
+    NSRange slash = [path rangeOfString:@"/"];
+    return slash.location == NSNotFound ? @"(strip)" : [path substringFromIndex:NSMaxRange(slash)];
+}
+
+- (NSString *)describeAmbiguousViews:(NSArray<NSView *> *)views under:(NSView *)root {
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSView *view in views)
+        [parts addObject:[NSString stringWithFormat:@"%@ id=%@ %@", [self pathOfView:view under:root] ?: [view className], [view identifier] ?: @"-", SKSTRectString([self windowRectOfView:view])]];
+    return [parts componentsJoinedByString:@"; "];
+}
+
+- (void)logConstraintsOfAmbiguousView:(NSView *)view label:(NSString *)label {
+    NSString *key = [NSString stringWithFormat:@"ambiguous-constraints|%@|%@", label, [self windowSizeKey]];
+    if ([[self lastViewLines] objectForKey:key])
+        return;
+    [[self lastViewLines] setObject:@"logged" forKey:key];
+    SKSTLog(@"AMBIG %@ constraints of %@ (%@ id=%@, frame %@), window %@:", [self scn], label, [view className], [view identifier] ?: @"-", SKSTRectString([self windowRectOfView:view]), [self windowSizeKey]);
+    for (NSLayoutConstraint *c in [view constraintsAffectingLayoutForOrientation:NSLayoutConstraintOrientationHorizontal])
+        SKSTLog(@"AMBIG %@   horizontal: %@ priority=%.0f", [self scn], SKSTOneLine([c description], 300), [c priority]);
+    for (NSLayoutConstraint *c in [view constraintsAffectingLayoutForOrientation:NSLayoutConstraintOrientationVertical])
+        SKSTLog(@"AMBIG %@   vertical: %@ priority=%.0f", [self scn], SKSTOneLine([c description], 300), [c priority]);
+}
+
+// The views above and beside the bar whose layout decides the bar
+// container's frame: the bar's ancestors (centerContentView, the split view
+// item wrappers, the main split view), the PDF view and its ancestors, and
+// the left pane's view and its ancestors; each once, nearest the bar first.
+- (NSArray<NSView *> *)layoutAncestorsOfBar:(NSView *)bar {
+    NSMutableOrderedSet *views = [NSMutableOrderedSet orderedSet];
+    NSView *top = [[self window] contentView];
+    NSView *leftPane = nil;
+    @try {
+        id controller = [[self windowController] valueForKey:@"leftSideController"];
+        leftPane = [controller isKindOfClass:[NSViewController class]] && [controller isViewLoaded] ? [controller view] : nil;
+    }
+    @catch (id exception) {
+    }
+    for (NSView *start in @[[bar superview] ?: (id)[NSNull null], [self pdfView] ?: (id)[NSNull null], leftPane ?: (id)[NSNull null]]) {
+        if ((id)start == [NSNull null])
+            continue;
+        for (NSView *v = start; v; v = [v superview]) {
+            [views addObject:v];
+            if (v == top)
+                break;
+        }
+    }
+    return [views array];
+}
+
+- (NSString *)describeLayoutAncestors:(NSArray<NSView *> *)ancestors {
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSView *v in ancestors)
+        [parts addObject:[NSString stringWithFormat:@"%@%@%@=%d %@", [v className], [v identifier] ? @" id=" : @"", [v identifier] ?: @"", [v hasAmbiguousLayout], SKSTRectString([self windowRectOfView:v])]];
+    return [parts componentsJoinedByString:@"; "];
+}
+
+- (void)logAutolayoutTraceOnce {
+    if ([self autolayoutTraceLogged])
+        return;
+    [self setAutolayoutTraceLogged:YES];
+    NSView *root = [[[self window] contentView] superview];
+    SEL selector = NSSelectorFromString(@"_autolayoutTrace");
+    if (root == nil || [root respondsToSelector:selector] == NO) {
+        SKSTLog(@"AMBIG %@ no _autolayoutTrace available", [self scn]);
+        return;
+    }
+    NSString *(*trace)(id, SEL) = (NSString *(*)(id, SEL))[root methodForSelector:selector];
+    NSString *text = trace ? trace(root, selector) : nil;
+    NSUInteger count = 0;
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        if ([line length] == 0)
+            continue;
+        if (++count > 120) {
+            SKSTLog(@"AMBIG %@ trace: (cut after 120 lines)", [self scn]);
+            break;
+        }
+        SKSTLog(@"AMBIG %@ trace: %@", [self scn], SKSTOneLine(line, 300));
+    }
+}
+
 - (void)checkAmbiguity {
     NSView *bar = [self barView];
     if (bar == nil || [bar window] == nil)
         return;
-    NSMutableArray *ambiguous = [NSMutableArray array];
-    [self collectAmbiguousViewsIn:bar path:[bar className] into:ambiguous];
-    if ([ambiguous count] > 0)
-        [self fail:@"no-ambiguous-layout" detail:[ambiguous componentsJoinedByString:@"; "]];
+    NSArray *before = [self ambiguousViewsIn:bar];
+    if ([before count] == 0)
+        return;
+    NSArray *ancestors = [self layoutAncestorsOfBar:bar];
+    NSString *ancestorsBefore = [self describeLayoutAncestors:ancestors];
+    [[self window] layoutIfNeeded];
+    NSArray *after = [self ambiguousViewsIn:bar];
+    NSString *ancestorsAfter = [self describeLayoutAncestors:ancestors];
+    NSString *ancestorKey = [NSString stringWithFormat:@"ambiguity-ancestors|%lu|%lu|%@|%@", (unsigned long)[before count], (unsigned long)[after count], ancestorsBefore, ancestorsAfter];
+    [self noteOnce:[NSString stringWithFormat:@"AMBIG %@ bar ambiguous: %lu view(s) before, %lu after [window layoutIfNeeded]; window %@; hasAmbiguousLayout of the views above the bar BEFORE: %@ || AFTER: %@", [self scn], (unsigned long)[before count], (unsigned long)[after count], [self windowSizeKey], ancestorsBefore, ancestorsAfter] key:ancestorKey];
+    NSView *topmost = nil;
+    for (NSView *v in ancestors) {
+        if ([v hasAmbiguousLayout] && (topmost == nil || [topmost isDescendantOf:v]))
+            topmost = v;
+    }
+    if (topmost) {
+        // the bar's views read ambiguous because something above it is: a
+        // finding about the window's split views, not about the bar
+        [self logConstraintsOfAmbiguousView:topmost label:@"the topmost ambiguous view above the bar"];
+        [self logAutolayoutTraceOnce];
+        [self fail:@"no-ambiguous-layout-above-bar" detail:[NSString stringWithFormat:@"after [window layoutIfNeeded], window %@: topmost ambiguous %@ id=%@ %@; bar views ambiguous: %lu", [self windowSizeKey], [topmost className], [topmost identifier] ?: @"-", SKSTRectString([self windowRectOfView:topmost]), (unsigned long)[after count]]];
+        return;
+    }
+    if ([after count] == 0) {
+        [self noteOnce:[NSString stringWithFormat:@"INFO %@ transient: layout was dirty; ambiguous before a forced layout pass, none after: %@", [self scn], [self describeAmbiguousViews:before under:bar]] key:[@"transient-ambiguity|" stringByAppendingString:[self describeAmbiguousViews:before under:bar]]];
+        return;
+    }
+    NSView *strip = [self barSubview:SKSTStripID];
+    NSMutableArray *outside = [NSMutableArray array];
+    NSMutableArray *inside = [NSMutableArray array];
+    for (NSView *view in after) {
+        if (strip && (view == strip || [view isDescendantOf:strip]))
+            [inside addObject:view];
+        else
+            [outside addObject:view];
+    }
+    if ([outside count] > 0) {
+        [self logConstraintsOfAmbiguousView:[outside firstObject] label:@"the first ambiguous view outside the strip"];
+        [self logAutolayoutTraceOnce];
+        [self fail:@"no-ambiguous-layout" detail:[NSString stringWithFormat:@"after a forced layout pass, in views the Find bar does not have (window %@): %@", [self windowSizeKey], [self describeAmbiguousViews:outside under:bar]]];
+    }
+    if ([inside count] > 0) {
+        [self logConstraintsOfAmbiguousView:[inside firstObject] label:@"the first ambiguous view in the Ask strip"];
+        if ([self pendingStripAmbiguity] == nil)
+            [self setPendingStripAmbiguity:[NSMutableDictionary dictionary]];
+        NSString *size = [self windowSizeKey];
+        NSMutableOrderedSet *pending = [[self pendingStripAmbiguity] objectForKey:size];
+        if (pending == nil) {
+            pending = [NSMutableOrderedSet orderedSet];
+            [[self pendingStripAmbiguity] setObject:pending forKey:size];
+        }
+        for (NSView *view in inside) {
+            NSString *path = [self stripRelativePathOfView:view strip:strip];
+            if (path && [pending containsObject:path] == NO) {
+                [pending addObject:path];
+                SKSTLog(@"AMBIG %@ Ask strip view ambiguous after a forced layout pass, window %@: %@ id=%@ %@ (compared with Find at this size)", [self scn], size, path, [view identifier] ?: @"-", SKSTRectString([self windowRectOfView:view]));
+            }
+        }
+        if ([[self findAmbiguityBySize] objectForKey:size])
+            [self resolveStripAmbiguity:NO];
+    }
 }
 
-- (void)collectAmbiguousViewsIn:(NSView *)view path:(NSString *)path into:(NSMutableArray *)result {
-    if ([view hasAmbiguousLayout])
-        [result addObject:[NSString stringWithFormat:@"%@ id=%@", path, [view identifier] ?: @"-"]];
-    for (NSView *subview in [view subviews])
-        [self collectAmbiguousViewsIn:subview path:[NSString stringWithFormat:@"%@/%@", path, [subview className]] into:result];
+// Find's bar at the current window size: which of its views are ambiguous
+// after a forced layout pass. Call while the Find bar is shown.
+- (void)recordFindAmbiguity:(NSString *)moment {
+    NSViewController *controller = [self findController];
+    NSView *root = [controller isKindOfClass:[NSViewController class]] && [controller isViewLoaded] ? [controller view] : nil;
+    NSView *strip = [self findStrip];
+    if (root == nil || [root window] == nil || strip == nil) {
+        SKSTLog(@"WARN %@ no Find bar in the window to record its ambiguity (%@)", [self scn], moment);
+        return;
+    }
+    [[self window] layoutIfNeeded];
+    NSArray *views = [self ambiguousViewsIn:root];
+    NSMutableArray *paths = [NSMutableArray array];
+    for (NSView *view in views)
+        [paths addObject:[self stripRelativePathOfView:view strip:strip] ?: [@"outside-strip:" stringByAppendingString:[self pathOfView:view under:root] ?: [view className]]];
+    if ([self findAmbiguityBySize] == nil)
+        [self setFindAmbiguityBySize:[NSMutableDictionary dictionary]];
+    [[self findAmbiguityBySize] setObject:paths forKey:[self windowSizeKey]];
+    SKSTLog(@"AMBIG %@ Find baseline (%@), window %@, strip %@: %@", [self scn], moment, [self windowSizeKey], SKSTRectString([self windowRectOfView:strip]), [views count] ? [self describeAmbiguousViews:views under:strip] : @"no ambiguous view after a forced layout pass");
+    if ([views count] > 0)
+        [self logConstraintsOfAmbiguousView:[views firstObject] label:@"the first ambiguous view of the Find bar"];
+}
+
+// Compares the Ask strip's ambiguous views with Find's at the same size.
+// atEnd: sizes with no Find baseline fail now.
+- (void)resolveStripAmbiguity:(BOOL)atEnd {
+    for (NSString *size in [[[self pendingStripAmbiguity] allKeys] copy]) {
+        NSOrderedSet *pending = [[self pendingStripAmbiguity] objectForKey:size];
+        NSArray *find = [[self findAmbiguityBySize] objectForKey:size];
+        if (find == nil) {
+            if (atEnd)
+                [self fail:@"no-ambiguous-layout" detail:[NSString stringWithFormat:@"Ask strip ambiguous after a forced layout pass at window %@ and no Find baseline at that size: %@", size, [[pending array] componentsJoinedByString:@"; "]]];
+            if (atEnd)
+                [[self pendingStripAmbiguity] removeObjectForKey:size];
+            continue;
+        }
+        NSMutableArray *same = [NSMutableArray array];
+        NSMutableArray *onlyAsk = [NSMutableArray array];
+        for (NSString *path in pending)
+            [([find containsObject:path] ? same : onlyAsk) addObject:path];
+        if ([same count] > 0)
+            SKSTLog(@"INFO %@ ambiguous layout same as Find at window %@: %@ (Find's strip has these ambiguous too)", [self scn], size, [same componentsJoinedByString:@"; "]);
+        if ([onlyAsk count] > 0)
+            [self fail:@"no-ambiguous-layout" detail:[NSString stringWithFormat:@"Ask strip ambiguous where Find's is not, window %@: %@; Find's ambiguous views there: %@", size, [onlyAsk componentsJoinedByString:@"; "], [find count] ? [find componentsJoinedByString:@"; "] : @"none"]];
+        [[self pendingStripAmbiguity] removeObjectForKey:size];
+    }
+}
+
++ (NSArray<SKSTStep> *)findAmbiguityBaseline:(NSString *)moment {
+    NSMutableArray *steps = [NSMutableArray array];
+    [steps addObject:[SKAskSelfTest action:[@"show the Find bar for its layout baseline " stringByAppendingString:moment] run:^(SKAskSelfTest *t) {
+        [t setExpectBar:NO];
+        [[t windowController] showFindBar];
+    }]];
+    [steps addObject:[SKAskSelfTest wait:@"ask bar replaced by the find bar" timeout:3.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t barIsInWindow] == NO; }]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    [steps addObject:[SKAskSelfTest action:@"Find's ambiguity" run:^(SKAskSelfTest *t) {
+        [t recordFindAmbiguity:moment];
+        [t resolveStripAmbiguity:NO];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest openBar:[NSString stringWithFormat:@"(after the Find baseline %@)", moment]]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    [steps addObject:[SKAskSelfTest action:@"Ask bar back at the same size" run:^(SKAskSelfTest *t) { [t checkAmbiguity]; }]];
+    return steps;
 }
 
 #pragma mark Reference points
@@ -2313,6 +2561,7 @@ static BOOL SKSTContains(NSString *text, NSString *fragment) {
     [steps addObject:[SKAskSelfTest action:@"new baseline at the small size" run:^(SKAskSelfTest *t) { [t beginStreamPhase]; [t snapshot:@"small-window-streaming"]; }]];
     [steps addObject:[SKAskSelfTest wait:@"answer finished" timeout:25.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t answerFinished]; }]];
     [steps addObject:[SKAskSelfTest action:@"after answer in the small window" run:^(SKAskSelfTest *t) { [t afterAnswer]; [t dumpBarTree:@"small window, answer complete"]; }]];
+    [steps addObjectsFromArray:[SKAskSelfTest findAmbiguityBaseline:@"in the small window"]];
     [steps addObject:[SKAskSelfTest action:@"restore window frame" run:^(SKAskSelfTest *t) { [t resizeWindowBy:0.0 height:0.0 label:@"back to original"]; }]];
     [steps addObject:[SKAskSelfTest sleep:0.6]];
     [self addScenario:@"resize-small-while-streaming" timeout:50.0 steps:steps];
@@ -4381,6 +4630,7 @@ static NSString *SKSTFrameString(NSRect r) {
         [t setFindFrames:frames];
         SKSTLog(@"TWIN %@ Find bar: %@", [t scn], [t describeBarFrames:frames]);
         [t checkBarsAlignedWithStrip:[t findStrip] which:@"find-strip"];
+        [t recordFindAmbiguity:@"twin-bars, normal size"];
     }]];
     [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"find-bar-pane-open"]];
     [steps addObjectsFromArray:[SKAskSelfTest openBar:@"(after the Find bar)"]];

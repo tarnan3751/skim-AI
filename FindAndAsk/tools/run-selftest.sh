@@ -247,6 +247,10 @@ section "Claude's pages (replay server and self-test)"
 grep -aE ' PAGES #| PAGES-SENT #| BEACON | REQ-EXPECT (PASS|FAIL) #[0-9]+ (page instructions|an earlier)' "$REPLAY_LOG" || echo "(no page lines from the replay server)"
 grep -aE '^SKASK-SELFTEST t=[0-9.]+ (PAGES|WORKPAGE|OVERLAY|PANE|HEIGHT|FRACTION|PAINT|SCREEN|TWIN|BARS|TAB|MENU) ' "$SELFTEST_LINES" || echo "(no page lines from the self-test)"
 
+section "Ambiguous layout (before/after a forced layout pass; Find baselines)"
+grep -aE '^SKASK-SELFTEST t=[0-9.]+ (AMBIG |INFO [^ ]+ (transient: layout was dirty|ambiguous layout same as Find))' "$SELFTEST_LINES" | head -250 || true
+grep -aqE '^SKASK-SELFTEST t=[0-9.]+ (AMBIG |INFO [^ ]+ (transient|ambiguous layout same))' "$SELFTEST_LINES" || echo "(no ambiguous layout seen)"
+
 section "Auto Layout conflicts"
 CONFLICTS=$(grep -ac 'Unable to simultaneously satisfy constraints' "$APP_ERR" 2>/dev/null || true)
 CONFLICTS=${CONFLICTS:-0}

@@ -528,9 +528,19 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     [spinner setHidden:YES];
     [strip addSubview:spinner];
     if (statusLabel) {
+        // The size the small spinner has anyway, at a priority below its
+        // intrinsic size's hugging and compression, so it changes nothing when
+        // AppKit gives the spinner an intrinsic size and pins it down when it
+        // does not (its leading edge is otherwise free while it is hidden).
+        NSLayoutConstraint *spinnerWidth = [[spinner widthAnchor] constraintEqualToConstant:16.0];
+        NSLayoutConstraint *spinnerHeight = [[spinner heightAnchor] constraintEqualToConstant:16.0];
+        [spinnerWidth setPriority:200.0];
+        [spinnerHeight setPriority:200.0];
         [NSLayoutConstraint activateConstraints:@[
             [[spinner trailingAnchor] constraintEqualToAnchor:[statusLabel leadingAnchor] constant:-SPINNER_GAP],
-            [[spinner centerYAnchor] constraintEqualToAnchor:[statusLabel centerYAnchor]]]];
+            [[spinner centerYAnchor] constraintEqualToAnchor:[statusLabel centerYAnchor]],
+            spinnerWidth,
+            spinnerHeight]];
         // keeps the spinner inside the strip while it shows; above the label's
         // own leading constraint (251) and below everything that is required,
         // so it can only give way

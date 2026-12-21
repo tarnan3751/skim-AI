@@ -110,14 +110,22 @@ jobs:
       # "SKASK SELFTEST VERDICT:" at the end of the step.
       # It runs only when asked, because it costs Actions minutes: on a push
       # whose head commit message contains "[selftest]", or on a manual run
-      # with the "selftest" input checked.
+      # with the "selftest" input checked. "[selftest:name,name]" runs only
+      # the named scenarios (SKASK_SELFTEST_ONLY), which is much quicker.
       - name: Self-test (Find and Ask UI against a replay server)
-        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.selftest) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[selftest]')) }}
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.selftest) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[selftest]') || contains(github.event.head_commit.message, '[selftest:'))) }}
         continue-on-error: true
         timeout-minutes: 16
         env:
           SKASK_SELFTEST_TIMEOUT: "540"
+          # passed through the environment, never pasted into the script
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
+          ONLY=$(printf '%s' "$HEAD_COMMIT_MESSAGE" | sed -n 's/.*\[selftest:\([A-Za-z0-9,_-]*\)\].*/\1/p' | head -1)
+          if [ -n "$ONLY" ]; then
+            export SKASK_SELFTEST_ONLY="$ONLY"
+            echo "self-test: only $ONLY"
+          fi
           # The output (app stderr, replay log, snapshots) goes under LOG_DIR,
           # so the build-log artifact below carries it too.
           bash FindAndAsk/tools/run-selftest.sh "$BUILD_DIR/Release/Skim.app" "$LOG_DIR/selftest" || true

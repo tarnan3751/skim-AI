@@ -146,7 +146,12 @@ The self-test adds about 6 minutes to a run, so it runs only when asked:
 put `[selftest]` anywhere in the message of the commit you push (the head
 commit of the push), or start the workflow by hand (Actions, "Find and Ask
 build", Run workflow) with the `selftest` box checked. Other pushes only
-build and package the app. Its output (app stderr, replay log, snapshots)
+build and package the app. To run only some scenarios, which takes about a
+minute instead of six, write `[selftest:name,name]` (for example
+`[selftest:twin-bars,resize-small-while-streaming]`): each name is matched
+as a substring of the scenario names the log prints (`Snn-name`), and the
+setup, open and close scenarios always run. A scenario that needs a page
+Claude made needs `page-one` in the list as well. Its output (app stderr, replay log, snapshots)
 is also in the `xcodebuild-log-*` artifact, under `selftest/`.
 
 Run it on a Mac (no API key, no Accessibility or Screen Recording
