@@ -77,6 +77,7 @@
 #import "SKAskRequestBuilder.h"
 #import "SKAskChunk.h"
 #import "SKAskAnswer.h"
+#import "SKAskPageSectionSplitter.h"
 
 NSString * const SKAskMessagesEndpointURLString = @"https://api.anthropic.com/v1/messages";
 NSString * const SKAskAnthropicVersion = @"2026-10-21";
@@ -148,6 +149,44 @@ static NSInteger const SKAskDetailedMaxTokens = 16000;
     @"passages remain the source for quotations. When something in your answer comes only from an "
     @"image, say in words which page it is on (for example \"the chart on page 4\"); that is the one "
     @"page reference you write yourself, since the app cannot link it.";
+}
+
++ (NSUInteger)maximumHistoryWorkPages {
+    return 3;
+}
+
++ (NSString *)workPagesPromptParagraphForMode:(SKAskWorkPagesMode)mode {
+    NSString *when;
+    if (mode == SKAskWorkPagesModeAutomatic)
+        when = @"Make a page when the reader asks for one, or when the answer clearly needs a figure, a worked "
+               @"derivation, a table or a summary sheet that would not read well in a few chat sentences. Do not "
+               @"make a page for an ordinary answer.";
+    else if (mode == SKAskWorkPagesModeWhenAsked)
+        when = @"Make a page only when the reader asks for one (a page, a sheet, a diagram, a drawing, a table, a "
+               @"worked solution written out); otherwise answer in the chat alone.";
+    else
+        return nil;
+    return [NSString stringWithFormat:
+            @"Pages: besides the chat answer you can show the reader a page, a typeset sheet that opens in the side "
+            @"pane next to the PDF. %@\n"
+            @"\n"
+            @"To make one, write this section anywhere in your reply:\n"
+            @"<skim_page title=\"Short title\">\n"
+            @"...the page...\n"
+            @"</skim_page>\n"
+            @"The reader sees the section as a page, not in the chat, so the rest of your reply must stand on its own: "
+            @"answer there as usual, keep it to a sentence or two when the page carries the detail, and mention the "
+            @"page by its title. Claims that need a citation belong in the chat part; citations inside a page are not "
+            @"shown. At most a few pages per reply.\n"
+            @"\n"
+            @"Inside a page the chat's formatting rules do not apply. Write Markdown (headings, lists and tables are "
+            @"fine); mathematics as LaTeX in $...$ and $$...$$, using only what KaTeX supports (keep inline math on "
+            @"one line, and write a literal dollar sign as \\$); drawings as fenced "
+            @"```svg blocks, each holding one complete <svg> element with a viewBox, styled with plain attributes "
+            @"such as fill and stroke. Use no scripts, no links or "
+            @"references to anything outside the page, no raster images, and no LaTeX inside SVG text (write plain "
+            @"text or Unicode there). Earlier pages you made appear in the conversation as these sections; to revise "
+            @"one, write it again in full with the same title.", when];
 }
 
 + (NSString *)systemPromptWithPageImages:(BOOL)withPageImages {
@@ -351,18 +390,43 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
     return result;
 }
 
+// An earlier answer as sent in the history. `pagesToKeep` counts down the
+// sections still allowed, newest first.
++ (NSString *)historyTextForAnswer:(SKAskAnswer *)answer pagesToKeep:(NSUInteger *)pagesToKeep {
+    NSString *raw = [answer rawText];
+    NSUInteger sections = [raw length] > 0 ? [SKAskPageSectionSplitter numberOfSectionsInString:raw] : 0;
+    if (sections == 0)
+        return [answer text]; // as before work pages existed
+    NSUInteger keep = MIN(sections, *pagesToKeep);
+    *pagesToKeep -= keep;
+    NSString *edited = [SKAskPageSectionSplitter stringByRemovingSectionsFromString:raw keepingLast:keep];
+    // a reply that was only pages: the "Made a page" line keeps the turn non-empty
+    if ([[edited stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] == 0)
+        return [answer text];
+    return edited;
+}
+
 + (NSDictionary *)requestBodyForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel pageImages:(NSArray<SKAskPageImage *> *)pageImages {
+    return [self requestBodyForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:readerPageLabel pageImages:pageImages workPagesMode:SKAskWorkPagesModeOff typesetterAvailable:NO];
+}
+
++ (NSDictionary *)requestBodyForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel pageImages:(NSArray<SKAskPageImage *> *)pageImages workPagesMode:(SKAskWorkPagesMode)workPagesMode typesetterAvailable:(BOOL)typesetterAvailable {
+    BOOL workPagesEnabled = typesetterAvailable && (workPagesMode == SKAskWorkPagesModeAutomatic || workPagesMode == SKAskWorkPagesModeWhenAsked);
     NSArray<SKAskPageImage *> *images = [self orderedPageImages:pageImages];
     NSMutableArray *messages = [NSMutableArray array];
 
     // Earlier turns, plain text, most recent last.
     NSMutableArray *turns = [NSMutableArray array];
     NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    // Newest pages first: the newest maximumHistoryWorkPages sections stay
+    // (so Claude can revise its own page), older ones are removed.
+    NSUInteger pagesToKeep = workPagesEnabled ? [self maximumHistoryWorkPages] : 0;
     for (SKAskAnswer *answer in [previousAnswers reverseObjectEnumerator]) {
         if ([turns count] >= [self maximumHistoryTurns])
             break;
         NSString *q = [[answer question] stringByTrimmingCharactersInSet:whitespace];
-        NSString *a = [[answer text] stringByTrimmingCharactersInSet:whitespace];
+        NSString *a = [self historyTextForAnswer:answer pagesToKeep:&pagesToKeep];
+        a = [a stringByTrimmingCharactersInSet:whitespace];
         if ([q length] > 0 && [a length] > 0)
             [turns insertObject:@[q, a] atIndex:0];
     }
@@ -400,9 +464,18 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
     NSMutableDictionary *body = [NSMutableDictionary dictionary];
     [body setObject:model forKey:@"model"];
     SKAskAnswerStyle style = [self answerStyleForQuestion:question];
-    [body setObject:[NSNumber numberWithInteger:[self maxTokensForStyle:style]] forKey:@"max_tokens"];
+    NSInteger maxTokens = [self maxTokensForStyle:style];
+    // a page (a derivation, an SVG drawing) can run to several thousand
+    // tokens on top of a brief chat answer and the thinking: give it the
+    // detailed ceiling, so it is not cut off (an unclosed page is dropped)
+    if (workPagesEnabled)
+        maxTokens = MAX(maxTokens, [self maxTokensForStyle:SKAskAnswerStyleDetailed]);
+    [body setObject:[NSNumber numberWithInteger:maxTokens] forKey:@"max_tokens"];
     [body setObject:@YES forKey:@"stream"];
-    [body setObject:[self systemPromptWithPageImages:[images count] > 0] forKey:@"system"];
+    NSString *system = [self systemPromptWithPageImages:[images count] > 0];
+    if (workPagesEnabled)
+        system = [NSString stringWithFormat:@"%@\n\n%@", system, [self workPagesPromptParagraphForMode:workPagesMode]];
+    [body setObject:system forKey:@"system"];
     [body setObject:messages forKey:@"messages"];
     if ([self usesAdaptiveThinkingForModel:model])
         [body setObject:@{@"type": @"adaptive", @"display": @"omitted"} forKey:@"thinking"];
@@ -421,7 +494,11 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
 }
 
 + (NSData *)requestDataForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel pageImages:(NSArray<SKAskPageImage *> *)pageImages error:(NSError **)error {
-    NSDictionary *body = [self requestBodyForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:readerPageLabel pageImages:pageImages];
+    return [self requestDataForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:readerPageLabel pageImages:pageImages workPagesMode:SKAskWorkPagesModeOff typesetterAvailable:NO error:error];
+}
+
++ (NSData *)requestDataForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel pageImages:(NSArray<SKAskPageImage *> *)pageImages workPagesMode:(SKAskWorkPagesMode)workPagesMode typesetterAvailable:(BOOL)typesetterAvailable error:(NSError **)error {
+    NSDictionary *body = [self requestBodyForQuestion:question chunks:chunks previousAnswers:previousAnswers model:model readerPageLabel:readerPageLabel pageImages:pageImages workPagesMode:workPagesMode typesetterAvailable:typesetterAvailable];
     return [NSJSONSerialization dataWithJSONObject:body options:0 error:error];
 }
 

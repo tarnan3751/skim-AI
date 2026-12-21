@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- The same policy SKAskPageTypesetter.m sends as a header, so it holds even for a response served without one. Tests/pagekit checks that the two agree. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' skim-pagekit:; style-src 'self' skim-pagekit:; font-src 'self' skim-pagekit:; img-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="color-scheme" content="light only">
+<meta name="referrer" content="no-referrer">
+<title>Claude's Page</title>
+<link rel="stylesheet" href="vendor/katex/katex.min.css">
+<link rel="stylesheet" href="page.css">
+<script src="polyfills.js"></script>
+<script src="vendor/katex/katex.min.js"></script>
+<script src="vendor/marked/marked.umd.js"></script>
+<script src="vendor/dompurify/purify.min.js"></script>
+<script src="page.js"></script>
+</head>
+<body>
+<main id="skp-page"><h1 id="skp-title"></h1><div id="skp-content"></div></main>
+</body>
+</html>

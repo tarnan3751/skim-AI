@@ -49,6 +49,10 @@
 #import "PDFSelection_SKExtensions.h"
 #import "PDFPage_SKExtensions.h"
 #import "SKImageToolTipContext.h"
+#import "SKTopBarView.h"
+#import "NSImage_SKExtensions.h"
+#import "SKAskPagesListController.h"
+#import "SKMainWindowController_AskPages.h"
 
 #define PAGE_COLUMNID      @"page"
 #define LABEL_COLUMNID     @"label"
@@ -61,7 +65,8 @@
 
 @implementation SKLeftSideViewController
 
-@synthesize tocOutlineView, thumbnailArrayController, thumbnailTableView, findArrayController, findTableView, groupedFindArrayController, groupedFindTableView;
+@synthesize tocOutlineView, thumbnailArrayController, thumbnailTableView, findArrayController, findTableView, groupedFindArrayController, groupedFindTableView, askPagesListController;
+@dynamic askPagesTableView;
 
 - (void)dealloc {
     [thumbnailTableView setDelegate:nil];
@@ -71,6 +76,7 @@
     [groupedFindTableView setDataSource:nil];
     [tocOutlineView setDelegate:nil];
     [tocOutlineView setDataSource:nil];
+    [askPagesListController setDelegate:nil];
 }
 
 - (NSString *)nibName {
@@ -84,6 +90,7 @@
     
     [button setHelp:NSLocalizedString(@"View Thumbnails", @"Tool tip message") forSegment:SKSidePaneStateThumbnail];
     [button setHelp:NSLocalizedString(@"View Table of Contents", @"Tool tip message") forSegment:SKSidePaneStateOutline];
+    [self addAskPagesSegment];
     [alternateButton setHelp:NSLocalizedString(@"Separate search results", @"Tool tip message") forSegment:SKFindPaneStateSingular];
     [alternateButton setHelp:NSLocalizedString(@"Group search results by page", @"Tool tip message") forSegment:SKFindPaneStateGrouped];
     
@@ -143,10 +150,43 @@
         [findTableView setImageToolTipLayout:SKTableImageToolTipByRow];
         [groupedFindTableView setImageToolTipLayout:SKTableImageToolTipByRow];
     }
+    
+    // Built in code rather than in LeftSideView.xib: a hand-edited nib cannot
+    // be checked without Interface Builder, and this table is styled from the
+    // thumbnail table at run time anyway.
+    askPagesListController = [[SKAskPagesListController alloc] initWithTemplateTableView:thumbnailTableView];
+    [askPagesListController setDelegate:mainController];
+}
+
+// Claude's Pages: a third segment drawn like the two from the nib. Its tag is
+// its SKLeftSidePaneState, which the nib's selectedTag binding relies on.
+- (void)addAskPagesSegment {
+    NSInteger segment = [button segmentCount];
+    [button setSegmentCount:segment + 1];
+    [button setImage:[NSImage imageNamed:SKImageNameAskPagesViewAdorn] forSegment:segment];
+    [button setImageScaling:NSImageScaleNone forSegment:segment];
+    [button setWidth:[button widthForSegment:SKSidePaneStateThumbnail] forSegment:segment];
+    [(NSSegmentedCell *)[button cell] setTag:SKSidePaneStateAskPages forSegment:segment];
+    // like -setHelp:forSegment:, without assuming the accessibility children already know the new segment
+    NSString *help = NSLocalizedString(@"View Claude's Pages", @"Tool tip message");
+    [button setToolTip:help forSegment:segment];
+    NSArray *accessibilitySegments = [NSAccessibilityUnignoredDescendant(button) accessibilityChildren];
+    if ((NSInteger)[accessibilitySegments count] > segment)
+        [[accessibilitySegments objectAtIndex:segment] setAccessibilityLabel:help];
+}
+
+- (SKTableView *)askPagesTableView {
+    return [askPagesListController tableView];
+}
+
+- (void)setTopInset:(CGFloat)topInset {
+    [super setTopInset:topInset];
+    [askPagesListController setTopInset:topInset + NSHeight([topBar frame])];
 }
 
 - (NSArray *)tableViews {
-    return [NSArray arrayWithObjects:thumbnailTableView, tocOutlineView, findTableView, groupedFindTableView, nil];
+    // the index of each pane state's table is that state; SKLeftSideFindTableIndex after them
+    return [NSArray arrayWithObjects:thumbnailTableView, tocOutlineView, [askPagesListController tableView], findTableView, groupedFindTableView, nil];
 }
 
 - (BOOL)requiresAlternateButtonForView:(NSView *)aView {

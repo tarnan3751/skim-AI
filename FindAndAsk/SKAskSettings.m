@@ -8,11 +8,17 @@
 
 #import "SKAskSettings.h"
 #import <Security/Security.h>
+#include <math.h>
 
 NSString * const SKAskModelKey = @"SKAskModel";
 NSString * const SKAskContextTokenBudgetKey = @"SKAskContextTokenBudget";
 NSString * const SKAskTestEndpointKey = @"SKAskTestEndpoint";
 NSString * const SKAskPageImagesModeKey = @"SKAskPageImagesMode";
+NSString * const SKAskWorkPagesModeKey = @"SKAskWorkPagesMode";
+NSString * const SKAskAnswerHeightFractionKey = @"SKAskAnswerHeightFraction";
+const double SKAskDefaultAnswerHeightFraction = 0.18;
+const double SKAskMinimumAnswerHeightFraction = 0.08;
+const double SKAskMaximumAnswerHeightFraction = 0.70;
 
 // Sent instead of the user's key while the self-test endpoint is in use.
 static NSString * const SKAskTestAPIKey = @"skask-self-test-key";
@@ -249,6 +255,44 @@ static NSMutableDictionary *SKAskKeychainQuery(void) {
         [[NSUserDefaults standardUserDefaults] setObject:[NSNumber numberWithInteger:mode] forKey:SKAskPageImagesModeKey];
     else
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:SKAskPageImagesModeKey];
+}
+
+#pragma mark Work pages
+
++ (SKAskWorkPagesMode)workPagesMode {
+    id value = [[NSUserDefaults standardUserDefaults] objectForKey:SKAskWorkPagesModeKey];
+    NSInteger mode = [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : SKAskWorkPagesModeAutomatic;
+    if (mode == SKAskWorkPagesModeWhenAsked || mode == SKAskWorkPagesModeOff)
+        return (SKAskWorkPagesMode)mode;
+    return SKAskWorkPagesModeAutomatic;
+}
+
++ (void)setWorkPagesMode:(SKAskWorkPagesMode)mode {
+    if (mode == SKAskWorkPagesModeWhenAsked || mode == SKAskWorkPagesModeOff)
+        [[NSUserDefaults standardUserDefaults] setObject:[NSNumber numberWithInteger:mode] forKey:SKAskWorkPagesModeKey];
+    else
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:SKAskWorkPagesModeKey];
+}
+
+#pragma mark Answer area
+
+static double SKAskClampedAnswerHeightFraction(double fraction) {
+    if (isfinite(fraction) == 0 || fraction <= 0.0)
+        return SKAskDefaultAnswerHeightFraction;
+    return MIN(MAX(fraction, SKAskMinimumAnswerHeightFraction), SKAskMaximumAnswerHeightFraction);
+}
+
++ (double)answerHeightFraction {
+    id value = [[NSUserDefaults standardUserDefaults] objectForKey:SKAskAnswerHeightFractionKey];
+    double fraction = [value respondsToSelector:@selector(doubleValue)] ? [value doubleValue] : 0.0;
+    return SKAskClampedAnswerHeightFraction(fraction);
+}
+
++ (void)setAnswerHeightFraction:(double)fraction {
+    if (isfinite(fraction) == 0 || fraction <= 0.0)
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:SKAskAnswerHeightFractionKey];
+    else
+        [[NSUserDefaults standardUserDefaults] setObject:[NSNumber numberWithDouble:SKAskClampedAnswerHeightFraction(fraction)] forKey:SKAskAnswerHeightFractionKey];
 }
 
 #pragma mark Context

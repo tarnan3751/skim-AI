@@ -7,3 +7,5 @@ FindAndAsk/SKAskAnswer.h            header
 FindAndAsk/SKAskSession.h           header
 FindAndAsk/SKAskSettings.h          header
 FindAndAsk/Tests/SKAskTestMain.m    test
+FindAndAsk/SKAskWorkPage.h          header
+FindAndAsk/SKAskPageTypesetter.h    header

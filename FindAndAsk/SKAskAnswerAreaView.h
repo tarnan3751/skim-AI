@@ -22,6 +22,26 @@ NS_ASSUME_NONNULL_BEGIN
 @interface SKAskShadowView : NSView
 @end
 
+@class SKAskResizeHandle;
+
+/// Reports drags of the resize handle. The handle never changes any size
+/// itself: the delegate turns the drag into the panel's height.
+@protocol SKAskResizeHandleDelegate <NSObject>
+- (void)resizeHandleDidBeginDragging:(SKAskResizeHandle *)handle;
+/// `distance` is how far the mouse moved since the drag began, in points;
+/// positive downward (a taller panel).
+- (void)resizeHandle:(SKAskResizeHandle *)handle didDragByDistance:(CGFloat)distance;
+- (void)resizeHandleDidEndDragging:(SKAskResizeHandle *)handle;
+- (void)resizeHandleWasDoubleClicked:(SKAskResizeHandle *)handle;
+@end
+
+/// A thin strip along the bottom edge of the answer panel with an up-down
+/// resize cursor and a small grip ("SKAskResizeHandle").
+@interface SKAskResizeHandle : NSView
+@property (nonatomic, nullable, weak) id <SKAskResizeHandleDelegate> delegate;
+@property (nonatomic, readonly, getter=isDragging) BOOL dragging;
+@end
+
 /// The answer panel: an opaque text background, a bottom separator, and a
 /// scroll view holding the transcript in a column at most 620 points wide.
 ///
@@ -33,6 +53,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) NSScrollView *scrollView;
 @property (nonatomic, readonly) SKAskAnswerTextView *textView;
 @property (nonatomic, readonly) NSTextStorage *textStorage;
+@property (nonatomic, readonly) SKAskResizeHandle *resizeHandle;
 
 /// Sets the text column's width from the scroll view's width. Returns YES if
 /// it changed (the text then needs measuring again).

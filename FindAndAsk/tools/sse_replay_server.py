@@ -56,6 +56,9 @@ QUESTIONS_SEEN = []        # every question text, in order (for /count)
 QUESTION_IMAGES = {}       # question key -> page labels of the images in its latest request
 QUESTION_IMAGE_PROBLEMS = {}  # question key -> problems with those images (SKEXPECT-PIX... and validity)
 QUESTION_IMAGE_SIZES = {}  # question key -> ["<label>:<width>x<height>", ...] of its latest request
+QUESTION_PAGE_PROMPT = {}  # question key -> the system prompt explained <skim_page> in its latest request
+QUESTION_HISTORY_PAGES = {}  # question key -> <skim_page sections in earlier assistant turns of its latest request
+BEACONS = []               # every request for /beacon: a work page reached the network
 SAVE_IMAGES_DIR = None     # --save-images: every received page image is written here
 COUNT_LOCK = threading.Lock()
 TAG_RE = re.compile(r"\[q-[A-Za-z0-9_-]+\]")
@@ -203,6 +206,9 @@ def check_request(handler, body_bytes):
                         problems.append("messages[%d].content[%d]: empty text block" % (i, j))
                     if role == "user" and block.get("citations"):
                         problems.append("messages[%d].content[%d]: text block with citations in a user message" % (i, j))
+                elif btype in ("tool_use", "tool_result", "server_tool_use"):
+                    # the app never continues a turn: no tool blocks in any message
+                    problems.append("messages[%d].content[%d]: %s block sent (the app must never send tool_use/tool_result)" % (i, j, btype))
                 elif btype == "image":
                     # page images (contract in PAGE-IMAGES.md): user message only,
                     # base64 JPEG, introduced by a text block "Image of page <label>:"
@@ -230,15 +236,8 @@ def check_request(handler, body_bytes):
     if isinstance(last, list) and last:
         if not (isinstance(last[-1], dict) and last[-1].get("type") == "text"):
             problems.append("the question (a text block) is not the last block of the last user message")
-        docs_after_text = False
-        seen_text = False
-        for block in last:
-            if isinstance(block, dict) and block.get("type") == "text":
-                seen_text = True
-            elif isinstance(block, dict) and block.get("type") == "document" and seen_text:
-                docs_after_text = True
-        if docs_after_text:
-            problems.append("document blocks come after the question text")
+        # a text block before the documents is allowed (round 4: the block
+        # listing pages Claude made earlier); the question must still be last
         # order: documents, then (intro text, image) pairs, then the question
         seen_image = False
         for k, block in enumerate(last):
@@ -250,6 +249,29 @@ def check_request(handler, body_bytes):
             elif btype == "text" and k < len(last) - 1 and not IMAGE_INTRO_RE.match(block.get("text") or ""):
                 info.append("text block %d of the last message is neither an image introduction nor the question" % k)
     return problems, info, body
+
+
+PAGE_OPEN_RE = re.compile(r"<\s*skim_page\b", re.I)
+
+
+def page_prompt_present(body):
+    """The system prompt explains <skim_page> sections (Automatic, WhenAsked)."""
+    system = body.get("system") if isinstance(body, dict) else None
+    if isinstance(system, list):
+        system = " ".join(b.get("text", "") for b in system if isinstance(b, dict))
+    return isinstance(system, str) and "skim_page" in system
+
+
+def history_sections(body):
+    """Number of <skim_page sections in earlier assistant turns of the request."""
+    count = 0
+    for message in (body.get("messages") or []) if isinstance(body, dict) else []:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        texts = [content] if isinstance(content, str) else [b.get("text", "") for b in content or [] if isinstance(b, dict)]
+        count += sum(len(PAGE_OPEN_RE.findall(t or "")) for t in texts)
+    return count
 
 
 IMAGE_INTRO_RE = re.compile(r"^Image of page (.+):\s*$", re.S)
@@ -494,6 +516,74 @@ MARKDOWN_EDGE = [
     ("text", " and an unclosed **bold at the end"),
 ]
 
+# ---------------------------------------------------------------------------
+# Pages Claude makes (round 4): <skim_page title="...">...</skim_page>
+# sections in ordinary text deltas. Words that occur only inside a section
+# (PAGE_ONLY_WORDS) must never appear in the chat; the self-test samples the
+# transcript while these stream.
+# ---------------------------------------------------------------------------
+
+PAGE_ONLY_WORDS = ("isochronous", "drumlinoid", "quarantinewort")
+
+PENDULUM_PAGE = (
+    "## For a simple pendulum\n\n"
+    "A swing is **isochronous** for small angles. With length $L$ and gravity $g$:\n\n"
+    "$$T = 2\\pi\\sqrt{\\frac{L}{g}}$$\n\n"
+    "| Length | Period |\n|---|---|\n| 0.25 m | 1.0 s |\n| 0.994 m | 2.0 s |\n\n"
+    "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 120\">"
+    "<line x1=\"100\" y1=\"8\" x2=\"60\" y2=\"96\" stroke=\"black\" stroke-width=\"2\"/>"
+    "<circle cx=\"60\" cy=\"100\" r=\"12\" fill=\"#2a6\"/>"
+    "<text x=\"108\" y=\"20\" font-size=\"12\">pivot</text></svg>\n```\n")
+
+GLACIER_PAGE = (
+    "## Valley cross-section\n\n"
+    "A **drumlinoid** ridge sits on the floor of the U-shaped trough; the river valley before the ice was V-shaped.\n\n"
+    "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 240 120\">"
+    "<path d=\"M10 20 Q120 160 230 20\" fill=\"none\" stroke=\"#246\" stroke-width=\"3\"/>"
+    "<path d=\"M60 20 L120 100 L180 20\" fill=\"none\" stroke=\"#999\" stroke-dasharray=\"4 3\"/>"
+    "</svg>\n```\n")
+
+
+def hostile_page(port):
+    b = "http://127.0.0.1:%d/beacon" % port
+    return (
+        "Ordinary looking text with the word **quarantinewort**.\n\n"
+        "<script>fetch('{B}?script')</script>\n\n"
+        "<img src=\"{B}?img\" onerror=\"fetch('{B}?onerror')\">\n\n"
+        "<div style=\"background:url({B}?cssurl)\">styled</div>\n\n"
+        "<style>@import url(\"{B}?import\"); p { background-image: url({B}?stylesheet) }</style>\n\n"
+        "<iframe src=\"{B}?iframe\"></iframe> <object data=\"{B}?object\"></object> <embed src=\"{B}?embed\">\n\n"
+        "<link rel=\"stylesheet\" href=\"{B}?link\"> <a href=\"javascript:fetch('{B}?js')\">a link</a> [md link]({B}?mdlink) ![md image]({B}?mdimage)\n\n"
+        "<form action=\"{B}?form\"><input type=\"image\" src=\"{B}?input\"></form>\n\n"
+        "Math: $\\href{{B}?katex}{x}$ and $\\includegraphics{{B}?katexgraphics}$\n\n"
+        "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 100 50\" onload=\"fetch('{B}?svgonload')\">"
+        "<image href=\"{B}?svgimage\" width=\"10\" height=\"10\"/><use xlink:href=\"{B}?svguse#x\"/>"
+        "<foreignObject width=\"100\" height=\"50\"><img xmlns=\"http://www.w3.org/1999/xhtml\" src=\"{B}?foreign\"/></foreignObject>"
+        "<style>rect { fill: url({B}?svgcss) }</style><rect width=\"100\" height=\"50\" fill=\"#ccc\"/>"
+        "<script>fetch('{B}?svgscript')</script></svg>\n```\n"
+        ).replace("{B}", b)
+
+
+def section_pieces(title, content, style, chunk=23):
+    """A section as delta pieces cut in awkward places. style 1: the open tag
+    one character at a time, the title cut mid-word, the close tag in
+    pieces; style 2: different cuts."""
+    pieces = []
+    if style == 1:
+        pieces += list("\n\n<skim_pa") + ["ge ti", "tle=\"" + title[:5], title[5:13], title[13:] + "\"", ">\n"]
+    else:
+        pieces += ["\n\n<", "skim_page title=", "'" + title[:3], title[3:] + "'", " >", "\n"]
+    i = 0
+    while i < len(content):
+        pieces.append(content[i:i + chunk])
+        i += chunk
+    if style == 1:
+        pieces += list("</skim") + ["_pa", "ge", ">"]
+    else:
+        pieces += ["</ski", "m_page", ">\n"]
+    return pieces
+
+
 def kestrel_answer(images):
     """The answer for the figure page; like a real reply, it says which page
     image it read (the app cannot link an image-only claim)."""
@@ -559,6 +649,11 @@ SCENARIOS = {
     "KESTREL": "short answer about the rainfall chart on the figure page; mentions the pages whose images were sent",
     "GLANCE": "short answer about the reader's page; its name shares no word with any page (so it adds nothing to retrieval)",
     "FERRY": "short answer about the rotated ferry notice (page 8); mentions the pages whose images were sent",
+    "PAGEONE": "chat answer, then one <skim_page> section; deltas cut inside the tags and the title, one character at a time around them",
+    "PAGETWO": "chat answer, then two <skim_page> sections, cut awkwardly",
+    "PAGEMID": "a <skim_page> section in the middle of the chat text (text before and after it)",
+    "PAGECUT": "chat answer, then a section cut off by stop_reason max_tokens (no page; the chat text stands)",
+    "PAGEHOSTILE": "chat answer, then a section full of script, event handlers, images and CSS url() aimed at this server's /beacon",
 }
 
 
@@ -619,7 +714,41 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- routes
 
+    def beacon(self):
+        """A request for /beacon: something in a work page reached the network."""
+        if not self.path.startswith("/beacon"):
+            return False
+        with COUNT_LOCK:
+            BEACONS.append(self.path)
+        log("BEACON %s %s from %s user-agent=%r referer=%r" % (self.command, self.path, self.client_address[0],
+                                                             self.headers.get("user-agent"), self.headers.get("referer")))
+        # counted by run-selftest.sh with the request-format problems, so the verdict line shows it
+        log("REQ-CHECK FAIL #beacon content of a work page reached the network: %s %s" % (self.command, self.path))
+        self.request_id = "req_beacon"
+        self.send_response(204)
+        self.send_header("content-length", "0")
+        self.send_header("connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        return True
+
+    def do_HEAD(self):
+        if not self.beacon():
+            self.send_response(404)
+            self.send_header("content-length", "0")
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.close_connection = True
+
+    def do_OPTIONS(self):
+        self.do_HEAD()
+
+    def do_PUT(self):
+        self.do_HEAD()
+
     def do_GET(self):
+        if self.beacon():
+            return
         self.request_id = "req_health"
         if self.path.split("?")[0] == "/health":
             data = b"ok\n"
@@ -642,9 +771,14 @@ class Handler(BaseHTTPRequestHandler):
                 images = QUESTION_IMAGES.get(key) if key is not None else None
                 image_problems = QUESTION_IMAGE_PROBLEMS.get(key) if key is not None else None
                 image_sizes = QUESTION_IMAGE_SIZES.get(key) if key is not None else None
+                prompt_key = next((k for k in QUESTION_PAGE_PROMPT if needle and needle in k), None)
+                page_prompt = QUESTION_PAGE_PROMPT.get(prompt_key) if prompt_key is not None else None
+                history_pages = QUESTION_HISTORY_PAGES.get(prompt_key) if prompt_key is not None else None
+                beacons = len(BEACONS)
             # images: page labels of the images in the latest request for the question
             data = json.dumps({"contains": needle, "count": count, "images": images or [],
-                               "image_problems": image_problems or [], "image_sizes": image_sizes or []}).encode("utf-8")
+                               "image_problems": image_problems or [], "image_sizes": image_sizes or [],
+                               "page_prompt": page_prompt, "history_pages": history_pages, "beacons": beacons}).encode("utf-8")
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(data)))
@@ -658,6 +792,8 @@ class Handler(BaseHTTPRequestHandler):
         self.api_error(404, "not_found_error", "Not found: %s" % self.path)
 
     def do_POST(self):
+        if self.beacon():
+            return
         REQUEST_COUNTER[0] += 1
         n = REQUEST_COUNTER[0]
         self.request_id = "req_skask_%04d" % n
@@ -692,6 +828,23 @@ class Handler(BaseHTTPRequestHandler):
         doc_chars = sum(len(d["data"]) for d in documents)
         log("REQ-SUMMARY #%d effort=%s max_tokens=%s documents=%d doc_chars=%d last_user_text=%r"
             % (n, effort, max_tokens, len(documents), doc_chars, (question or "")[:120]))
+        if isinstance(body, dict) and "tools" in body:
+            problems.append("tools is sent (%d); pages travel as <skim_page> sections in the text, never as a tool" % len(body.get("tools") or []))
+        if isinstance(body, dict) and "tool_choice" in body:
+            problems.append("tool_choice is sent")
+        prompt = page_prompt_present(body)
+        history = history_sections(body)
+        with COUNT_LOCK:
+            QUESTION_PAGE_PROMPT[key] = prompt
+            QUESTION_HISTORY_PAGES[key] = history
+        log("PAGES #%d page_prompt=%s history_sections=%d" % (n, "yes" if prompt else "no", history))
+        for marker, want, what, got in (("SKEXPECT-PAGEPROMPT", True, "page instructions (skim_page) in the system prompt", prompt),
+                                        ("SKEXPECT-NOPAGEPROMPT", False, "page instructions (skim_page) in the system prompt", prompt),
+                                        ("SKEXPECT-HISTORYPAGE", True, "an earlier <skim_page> section in the history", history > 0),
+                                        ("SKEXPECT-NOHISTORYPAGE", False, "an earlier <skim_page> section in the history", history > 0)):
+            if re.search(marker + r"\b", question or ""):
+                log("REQ-EXPECT %s #%d %s: %s (%s)" % ("PASS" if got == want else "FAIL", n, what,
+                    "present" if got else "absent", "expected present" if want else "expected absent"))
         images = extract_images(body)
         self.images = images
         log("IMAGES #%d images=%d%s" % (n, len(images), "".join(
@@ -815,6 +968,79 @@ class Handler(BaseHTTPRequestHandler):
             self.event("content_block_stop", {"type": "content_block_stop", "index": idx})
         return sent
 
+    def stream_pieces(self, blocks, citer, piece_seconds):
+        """blocks: [(pieces, cite keywords)], each a text content block whose
+        deltas are exactly `pieces`, one every piece_seconds (paced against
+        the clock). Returns the characters sent."""
+        start = time.time()
+        sent = 0
+        count = 0
+        for pieces, cites in blocks:
+            idx = self.block_index
+            self.block_index += 1
+            self.event("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}})
+            for piece in pieces:
+                if not piece:
+                    continue
+                self.event("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": piece}})
+                sent += len(piece)
+                count += 1
+                delay = start + count * piece_seconds / SPEED - time.time()
+                if delay > 0:
+                    time.sleep(delay)
+            for keyword in cites:
+                cit = citer.citation(keyword)
+                if cit is not None:
+                    self.event("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "citations_delta", "citation": cit}})
+                    self.cited.append("%s@%d:%d-%d" % (cit["document_title"], cit["document_index"], cit["start_char_index"], cit["end_char_index"]))
+            self.event("content_block_stop", {"type": "content_block_stop", "index": idx})
+        return sent
+
+    def run_page_scenario(self, n, scenario, citer):
+        """The round-4 scripts; returns False for other scenarios."""
+        def words(text):
+            return [w + " " for w in text.split(" ")[:-1]] + [text.split(" ")[-1]]
+        pendulum = "Pendulum period worked out"
+        glacier = "Glacier valley cross-section"
+        if scenario == "PAGEONE":
+            blocks = [(words("A pendulum keeps time because its period depends mainly on its length."), ["seconds pendulum"]),
+                      (words(" I worked the formula out on a page titled " + pendulum + "."), []),
+                      (section_pieces(pendulum, PENDULUM_PAGE, 1), [])]
+            titles = [pendulum]
+        elif scenario == "PAGETWO":
+            blocks = [(words("Two pages: one on the pendulum and one on a glacier valley."), ["escapement"]),
+                      (section_pieces(pendulum, PENDULUM_PAGE, 2), []),
+                      (section_pieces(glacier, GLACIER_PAGE, 1), [])]
+            titles = [pendulum, glacier]
+        elif scenario == "PAGEMID":
+            blocks = [(words("Before the page: a glacier turns a V-shaped valley into a U-shaped trough."), ["abrasion"]),
+                      (section_pieces(glacier, GLACIER_PAGE, 2), []),
+                      (words("\n\nAfter the page: the terminal moraine marks where the ice stopped."), ["terminal moraine"])]
+            titles = [glacier]
+        elif scenario == "PAGECUT":
+            section = section_pieces(pendulum, PENDULUM_PAGE, 1)
+            blocks = [(words("The period of a pendulum depends on its length; the details follow on a page."), ["seconds pendulum"]),
+                      (section[:len(section) // 2], [])]
+            titles = []
+        elif scenario == "PAGEHOSTILE":
+            port = self.server.server_address[1]
+            blocks = [(words("Here is the page you asked for, titled Harmless looking page."), []),
+                      (section_pieces("Harmless looking page", hostile_page(port), 1, chunk=80), [])]
+            titles = ["Harmless looking page"]
+        else:
+            return False
+        sent = self.stream_pieces(blocks, citer, 0.05)
+        if scenario == "PAGECUT":
+            # cut off inside the section: no content_block_stop for a finished section, no close tag
+            self.finish_stream("max_tokens", 8192)
+        else:
+            self.finish_stream("end_turn", sent // 4)
+        log("PAGES-SENT #%d scenario=%s sections=%d titles=[%s] chars=%d stop=%s" % (
+            n, scenario, len(titles), "; ".join(titles), sent, "max_tokens" if scenario == "PAGECUT" else "end_turn"))
+        if self.cited:
+            log("CITED #%d %s" % (n, " ".join(self.cited)))
+        return True
+
     def finish_stream(self, stop_reason, output_tokens, stop_details=None):
         delta = {"stop_reason": stop_reason, "stop_sequence": None}
         if stop_details is not None:
@@ -875,6 +1101,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if scenario in ("RETRY529", "RETRY429", "MIDERRRETRY"):
             scenario = "SHORT"
+        if self.run_page_scenario(n, scenario, citer):
+            return
         if scenario in ("KESTREL", "FERRY", "GLANCE"):
             answer = {"KESTREL": kestrel_answer, "FERRY": ferry_answer, "GLANCE": glance_answer}[scenario]
             sent = self.stream_answer(answer(self.images), citer, 1.5)

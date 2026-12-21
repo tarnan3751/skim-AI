@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "SKAskSettings.h" // SKAskWorkPagesMode (the enum only)
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -75,6 +76,11 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
 + (NSString *)systemPromptWithPageImages:(BOOL)withPageImages;
 /// The paragraph added for page images.
 + (NSString *)pageImagesPromptParagraph;
+/// The paragraph that lets Claude make pages (<skim_page> sections), for
+/// Automatic or WhenAsked; nil for Off.
++ (nullable NSString *)workPagesPromptParagraphForMode:(SKAskWorkPagesMode)mode;
+/// Earlier work pages kept in the history: the newest this many sections.
++ (NSUInteger)maximumHistoryWorkPages; // 3
 
 + (SKAskAnswerStyle)answerStyleForQuestion:(NSString *)question;
 + (SKAskQuestionScope)scopeForQuestion:(NSString *)question;
@@ -139,6 +145,34 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
                                       model:(NSString *)model
                             readerPageLabel:(nullable NSString *)readerPageLabel
                                  pageImages:(nullable NSArray<SKAskPageImage *> *)pageImages
+                                      error:(NSError **)error;
+
+/// With work pages (CLAUDE-PAGES.md). Pages are enabled when `workPagesMode`
+/// is not Off and `typesetterAvailable` (the typesetter is Mac-only, so the
+/// caller passes +[SKAskPageTypesetter isAvailable]). Enabled: the system
+/// prompt gains +workPagesPromptParagraphForMode:. History: an earlier answer
+/// is sent as Claude wrote it (its rawText) with only the newest
+/// +maximumHistoryWorkPages sections of the conversation kept and older ones
+/// removed; with pages disabled, all are removed. An answer without sections
+/// is sent as its `text`, as before. No `tools` are ever sent. Disabled and
+/// no sections in the conversation: exactly the body of the method above.
++ (NSDictionary<NSString *, id> *)requestBodyForQuestion:(NSString *)question
+                                                  chunks:(NSArray<SKAskChunk *> *)chunks
+                                         previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers
+                                                   model:(NSString *)model
+                                         readerPageLabel:(nullable NSString *)readerPageLabel
+                                              pageImages:(nullable NSArray<SKAskPageImage *> *)pageImages
+                                           workPagesMode:(SKAskWorkPagesMode)workPagesMode
+                                     typesetterAvailable:(BOOL)typesetterAvailable;
+
++ (nullable NSData *)requestDataForQuestion:(NSString *)question
+                                     chunks:(NSArray<SKAskChunk *> *)chunks
+                            previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers
+                                      model:(NSString *)model
+                            readerPageLabel:(nullable NSString *)readerPageLabel
+                                 pageImages:(nullable NSArray<SKAskPageImage *> *)pageImages
+                              workPagesMode:(SKAskWorkPagesMode)workPagesMode
+                        typesetterAvailable:(BOOL)typesetterAvailable
                                       error:(NSError **)error;
 
 /// The same, serialized as UTF-8 JSON.

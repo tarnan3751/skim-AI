@@ -41,7 +41,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class SKOutlineView, SKTableView;
+@class SKOutlineView, SKTableView, SKAskPagesListController;
+
+// -tableViews holds the thumbnails, the outline and Claude's Pages at the
+// index of their SKLeftSidePaneState, then the two find tables from here on.
+#define SKLeftSideFindTableIndex 3
 
 @interface SKLeftSideViewController : SKSideViewController {
     SKOutlineView *tocOutlineView;
@@ -54,6 +58,8 @@ NS_ASSUME_NONNULL_BEGIN
     
     NSArrayController *groupedFindArrayController;
     SKTableView *groupedFindTableView;
+    
+    SKAskPagesListController *askPagesListController;
 }
 
 @property (nonatomic, nullable, strong) IBOutlet NSArrayController *findArrayController;
@@ -63,6 +69,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, nullable, strong) IBOutlet SKTableView *thumbnailTableView;
 @property (nonatomic, nullable, strong) IBOutlet SKTableView *findTableView;
 @property (nonatomic, nullable, strong) IBOutlet SKTableView *groupedFindTableView;
+
+/// Claude's Pages, the third segment; built in code when the view loads.
+@property (nonatomic, nullable, readonly) SKAskPagesListController *askPagesListController;
+@property (nonatomic, nullable, readonly) SKTableView *askPagesTableView;
 
 @end
 

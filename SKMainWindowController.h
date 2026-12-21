@@ -49,7 +49,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef NS_ENUM(NSInteger, SKLeftSidePaneState) {
     SKSidePaneStateThumbnail,
-    SKSidePaneStateOutline
+    SKSidePaneStateOutline,
+    // Claude's Pages (Find and Ask); lives only as long as the window
+    SKSidePaneStateAskPages
 };
 
 typedef NS_ENUM(NSInteger, SKRightSidePaneState) {
@@ -74,6 +76,7 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
 @class SKSecondaryPDFView, SKPresentationView, SKStatusBar, SKFindController, SKFieldEditor, SKOverviewView, SKSideWindow;
 @class SKLeftSideViewController, SKRightSideViewController, SKMainToolbarController, SKMainTouchBarController, SKNoteToolbarController, SKProgressController, SKNoteTypeSheetController, SKSnapshotWindowController, SKTransitionController;
 @class SKPresentationNotesAuxiliary;
+@class SKAskPageOverlayView;
 
 @interface SKMainWindowController : NSWindowController <SKSnapshotWindowControllerDelegate, SKThumbnailDelegate, SKFindControllerDelegate, SKFindAskControllerDelegate, SKPDFViewDelegate, SKPDFDocumentDelegate, NSTouchBarDelegate, NSCollectionViewDataSource> {
     NSSplitViewController               *splitViewController;
@@ -106,6 +109,9 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
     SKFindAskController                 *findAskController;
     NSViewController                    *pendingTopBarController;
     NSLayoutConstraint                  *findBarTopConstraint;
+    
+    SKAskPageOverlayView                *askPageOverlay;
+    NSArray<NSLayoutConstraint *>       *askPageOverlayBarConstraints;
     
     SKFieldEditor                       *fieldEditor;
     
@@ -168,9 +174,9 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
     NSArray<NSDictionary<NSString *, id> *> *placeholderWidgetProperties;
 
     struct _mwcFlags {
-        unsigned int leftSidePaneState:1;
+        unsigned int leftSidePaneState:2;
         unsigned int rightSidePaneState:1;
-        unsigned int savedLeftSidePaneState:1;
+        unsigned int savedLeftSidePaneState:2;
         unsigned int findPaneState:1;
         unsigned int caseInsensitiveSearch:1;
         unsigned int wholeWordSearch:1;
@@ -199,6 +205,8 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
         unsigned int needsCleanup:1;
         unsigned int thumbnailsNeedUpdateAfterPresentaton:1;
         unsigned int thumbnailsUpdatedDuringPresentaton:1;
+        unsigned int askOpenedLeftSidePane:1;
+        unsigned int isChangingLeftSidePaneForAsk:1;
     } mwcFlags;
 }
 

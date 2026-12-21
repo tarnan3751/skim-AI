@@ -11,7 +11,8 @@
 //
 //  Views carry NSUserInterfaceItemIdentifiers for the self-test: SKAskBar
 //  (the view), SKAskStrip, SKAskQuestionField, SKAskSpinner, SKAskAskButton,
-//  SKAskOptionsButton, SKAskDoneButton, SKAskAnswerArea (hidden with height
+//  SKAskOptionsButton, SKAskDoneButton, SKAskResizeHandle (the answer
+//  panel's bottom edge), SKAskAnswerArea (hidden with height
 //  0 when empty) and SKAskAnswerTextView.
 //
 //  An answer keeps streaming while the bar is hidden. Only Stop, Esc while
@@ -23,7 +24,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class PDFDocument, SKAskCitation;
+@class PDFDocument, SKAskCitation, SKAskSession, SKAskWorkPage;
 @protocol SKFindAskControllerDelegate;
 
 @interface SKFindAskController : NSViewController
@@ -34,6 +35,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)init NS_UNAVAILABLE;
 
 @property (nonatomic, nullable, weak) id <SKFindAskControllerDelegate> delegate;
+
+/// The conversation's session, for the pages pane (its workPages and
+/// SKAskSessionWorkPagesDidChangeNotification). Never nil; the same object
+/// for the controller's life.
+@property (nonatomic, readonly) SKAskSession *session;
 
 /// The document questions are about. Setting a different document cancels
 /// work in flight and clears the conversation.
@@ -99,6 +105,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// The zero-based index of the page the reader is on, or NSNotFound. Asked
 /// right before each question is sent.
 - (NSUInteger)currentPageIndexForFindAskController:(SKFindAskController *)controller;
+/// Show a page Claude made over the PDF (a "Claude made:" link was clicked).
+/// Never called for a page that is still being typeset; a Failed page is
+/// passed too, so its text can be shown.
+- (void)findAskController:(SKFindAskController *)controller showWorkPage:(SKAskWorkPage *)page;
 @end
 
 NS_ASSUME_NONNULL_END

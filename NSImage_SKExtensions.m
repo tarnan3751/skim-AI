@@ -186,6 +186,7 @@ NSImageName const SKImageNameNoteViewAdorn = @"NoteViewAdorn";
 NSImageName const SKImageNameSnapshotViewAdorn = @"SnapshotViewAdorn";
 NSImageName const SKImageNameFindViewAdorn = @"FindViewAdorn";
 NSImageName const SKImageNameGroupedFindViewAdorn = @"GroupedFindViewAdorn";
+NSImageName const SKImageNameAskPagesViewAdorn = @"AskPagesViewAdorn";
 NSImageName const SKImageNameTextToolAdorn = @"TextToolAdorn";
 NSImageName const SKImageNameInkToolAdorn = @"InkToolAdorn";
 
@@ -1538,7 +1539,36 @@ APPLY_NOTE_TYPES(DECLARE_NOTE_FUNCTIONS);
         [path setLineWidth:2.0];
         [path stroke];
     );
-    
+
+    // Claude's Pages: a dog-eared page with a small sparkle beside it, in the
+    // same 1 point strokes on the half point grid as the icons above
+    MAKE_IMAGE(SKImageNameAskPagesViewAdorn, YES, 25.0, 14.0,
+        [[NSColor blackColor] setStroke];
+        [[NSColor blackColor] setFill];
+        NSBezierPath *path = [NSBezierPath bezierPath];
+        [path moveToPoint:NSMakePoint(5.5, 1.5)];
+        [path lineToPoint:NSMakePoint(12.5, 1.5)];
+        [path lineToPoint:NSMakePoint(12.5, 9.5)];
+        [path lineToPoint:NSMakePoint(9.5, 12.5)];
+        [path lineToPoint:NSMakePoint(5.5, 12.5)];
+        [path closePath];
+        [path moveToPoint:NSMakePoint(9.5, 12.5)];
+        [path lineToPoint:NSMakePoint(9.5, 9.5)];
+        [path lineToPoint:NSMakePoint(12.5, 9.5)];
+        [path stroke];
+        path = [NSBezierPath bezierPath];
+        [path moveToPoint:NSMakePoint(16.5, 7.5)];
+        [path lineToPoint:NSMakePoint(17.25, 5.25)];
+        [path lineToPoint:NSMakePoint(19.5, 4.5)];
+        [path lineToPoint:NSMakePoint(17.25, 3.75)];
+        [path lineToPoint:NSMakePoint(16.5, 1.5)];
+        [path lineToPoint:NSMakePoint(15.75, 3.75)];
+        [path lineToPoint:NSMakePoint(13.5, 4.5)];
+        [path lineToPoint:NSMakePoint(15.75, 5.25)];
+        [path closePath];
+        [path fill];
+    );
+
     MAKE_IMAGE(SKImageNameTextToolAdorn, YES, 12.0, 12.0,
         NSFont *font = [NSFont fontWithName:@"Helvetica" size:11.0] ?: [NSFont systemFontOfSize:11.0];
         NSGlyph glyph = [font glyphWithName:@"A"];

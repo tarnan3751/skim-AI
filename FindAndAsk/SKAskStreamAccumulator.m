@@ -11,6 +11,8 @@
 #import "SKAskChunk.h"
 #import "SKAskCitationMapper.h"
 #import "SKAskErrors.h"
+#import "SKAskPageSectionSplitter.h"
+#import "SKAskWorkPage.h"
 
 /// One content block of the streamed message.
 @interface SKAskStreamBlock : NSObject
@@ -37,7 +39,9 @@ static id SKAskObjectOfClass(id object, Class aClass) {
 
 @implementation SKAskStreamAccumulator {
     NSArray<SKAskChunk *> *_documentChunks;
-    NSMutableString *_mutableText;
+    NSMutableString *_mutableText;      // the reply as written (raw); block ranges are in this
+    SKAskPageSectionSplitter *_splitter; // when splitting work pages: visible text and sections
+    BOOL _textAppended;
     NSMutableDictionary<NSNumber *, SKAskStreamBlock *> *_blocksByIndex;
     NSMutableArray<SKAskStreamBlock *> *_textBlocks; // in text order
     NSString *_stopReason;
@@ -46,7 +50,7 @@ static id SKAskObjectOfClass(id object, Class aClass) {
     BOOL _finished;
 }
 
-@synthesize finished = _finished, stopReason = _stopReason, streamError = _streamError, imagePageIndexes = _imagePageIndexes, imagePageLabels = _imagePageLabels;
+@synthesize finished = _finished, stopReason = _stopReason, streamError = _streamError, imagePageIndexes = _imagePageIndexes, imagePageLabels = _imagePageLabels, splitsWorkPages = _splitsWorkPages, workPages = _workPages;
 
 - (instancetype)initWithDocumentChunks:(NSArray<SKAskChunk *> *)documentChunks {
     self = [super init];
@@ -60,7 +64,31 @@ static id SKAskObjectOfClass(id object, Class aClass) {
 }
 
 - (NSString *)text {
+    return _splitter ? [_splitter visibleText] : [_mutableText copy];
+}
+
+- (NSString *)rawText {
     return [_mutableText copy];
+}
+
+- (void)setSplitsWorkPages:(BOOL)flag {
+    // only before any text: the splitter must see the reply from its start
+    if ([_mutableText length] > 0)
+        return;
+    _splitsWorkPages = flag;
+    _splitter = flag ? [[SKAskPageSectionSplitter alloc] init] : nil;
+}
+
+- (NSArray<SKAskPageSection *> *)pageSections {
+    return _splitter ? [_splitter sections] : @[];
+}
+
+- (BOOL)isInPageSection {
+    return [_splitter isInSection];
+}
+
+- (NSUInteger)hiddenTextLength {
+    return [_splitter hiddenLength];
 }
 
 - (BOOL)isTruncated {
@@ -105,6 +133,8 @@ static id SKAskObjectOfClass(id object, Class aClass) {
         [block setStart:[_mutableText length]];
     }
     [_mutableText appendString:string];
+    [_splitter appendString:string];
+    _textAppended = YES;
     [block setLength:[block length] + length];
     return YES;
 }
@@ -122,6 +152,25 @@ static id SKAskObjectOfClass(id object, Class aClass) {
 #pragma mark Events
 
 - (BOOL)handleEventNamed:(NSString *)eventName data:(NSString *)data {
+    if (_splitter == nil)
+        return [self handleRawEventNamed:eventName data:data];
+    // With work pages, text inside a section changes nothing the chat shows:
+    // report a change only when the visible text, the citations, the
+    // sections or the open-section state changed, so a long page does not
+    // cause a snapshot per delta.
+    NSUInteger visibleLength = [[_splitter visibleText] length], sectionCount = [[_splitter allSections] count];
+    BOOL inSection = [_splitter isInSection];
+    _textAppended = NO;
+    BOOL changed = [self handleRawEventNamed:eventName data:data];
+    if (_finished)
+        [_splitter finishTruncated:[self isTruncated]];
+    BOOL visibleChanged = [[_splitter visibleText] length] != visibleLength || [[_splitter allSections] count] != sectionCount || [_splitter isInSection] != inSection;
+    if (visibleChanged)
+        return YES;
+    return changed && _textAppended == NO; // a citation arrived
+}
+
+- (BOOL)handleRawEventNamed:(NSString *)eventName data:(NSString *)data {
     if (_streamError || _finished)
         return NO;
 
@@ -232,10 +281,28 @@ static id SKAskObjectOfClass(id object, Class aClass) {
 
 - (NSArray<SKAskCitation *> *)citationsForText:(NSString *)text {
     NSMutableArray *result = [NSMutableArray array];
+    NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
     for (SKAskStreamBlock *block in _textBlocks) {
         if ([[block citations] count] == 0)
             continue;
-        NSRange answerRange = [self answerRangeForBlock:block inText:text];
+        NSRange answerRange;
+        if (_splitter) {
+            // raw block range -> visible text: a block inside a section has
+            // nothing visible and its citations are dropped; one straddling a
+            // section edge is clipped to its visible part
+            NSRange visible = [_splitter visibleRangeForRawRange:NSMakeRange([block start], [block length])];
+            NSUInteger start = MIN(visible.location, [text length]), end = MIN(NSMaxRange(visible), [text length]);
+            NSUInteger trimmedStart = start, trimmedEnd = end;
+            while (trimmedStart < trimmedEnd && [whitespace characterIsMember:[text characterAtIndex:trimmedStart]])
+                trimmedStart++;
+            while (trimmedEnd > trimmedStart && [whitespace characterIsMember:[text characterAtIndex:trimmedEnd - 1]])
+                trimmedEnd--;
+            if (trimmedEnd == trimmedStart)
+                continue;
+            answerRange = NSMakeRange(trimmedStart, trimmedEnd - trimmedStart);
+        } else {
+            answerRange = [self answerRangeForBlock:block inText:text];
+        }
         for (SKAskCitation *citation in [block citations]) {
             [result addObject:[[SKAskCitation alloc] initWithAnswerRange:answerRange
                                                                pageIndex:[citation pageIndex]
@@ -248,8 +315,12 @@ static id SKAskObjectOfClass(id object, Class aClass) {
 }
 
 - (SKAskAnswer *)answerForQuestion:(NSString *)question complete:(BOOL)complete {
-    NSString *text = [_mutableText copy];
-    return [[SKAskAnswer alloc] initWithQuestion:question text:text citations:[self citationsForText:text] complete:complete imagePageIndexes:_imagePageIndexes imagePageLabels:_imagePageLabels];
+    NSString *text = [self text];
+    return [[SKAskAnswer alloc] initWithQuestion:question text:text citations:[self citationsForText:text] complete:complete imagePageIndexes:_imagePageIndexes imagePageLabels:_imagePageLabels workPages:_workPages rawText:[_mutableText copy]];
+}
+
+- (BOOL)hasVisibleText {
+    return [[[self text] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] > 0;
 }
 
 - (NSError *)completionError {
@@ -259,14 +330,30 @@ static id SKAskObjectOfClass(id object, Class aClass) {
         return [SKAskErrors refusalErrorWithExplanation:_refusalExplanation];
     if (_finished == NO)
         return [SKAskErrors incompleteResponseError];
-    if ([[_mutableText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] == 0)
+    if ([self hasVisibleText] == NO && [[self pageSections] count] == 0)
         return [SKAskErrors emptyAnswerError];
     return nil;
 }
 
 - (SKAskAnswer *)finalAnswerForQuestion:(NSString *)question {
-    NSString *text = [_mutableText copy];
+    [_splitter finishTruncated:[self isTruncated]];
+    NSString *text = [self text];
     NSArray *citations = [self citationsForText:text];
+    if ([self hasVisibleText] == NO && [[self pageSections] count] > 0) {
+        // pages but no chat text: say what was made, so the chat is never empty
+        NSMutableArray *lines = [NSMutableArray array];
+        NSArray<SKAskPageSection *> *sections = [self pageSections];
+        NSUInteger i;
+        for (i = 0; i < [sections count]; i++) {
+            NSString *title = i < [_workPages count] ? [[_workPages objectAtIndex:i] title] : [[sections objectAtIndex:i] title];
+            if ([title length] == 0)
+                title = [NSString stringWithFormat:NSLocalizedString(@"Page %lu", @"Find and Ask: title of a page Claude made without one"), (unsigned long)(i + 1)];
+            [lines addObject:[NSString stringWithFormat:NSLocalizedString(@"Made a page: %@", @"Find and Ask: chat text when Claude made a page and wrote nothing else; argument is the page title"), title]];
+        }
+        // the visible text was empty or whitespace: replacing it keeps nothing shown from changing
+        text = [lines componentsJoinedByString:@"\n"];
+        citations = @[];
+    }
     if ([self isTruncated]) {
         NSString *note = NSLocalizedString(@"The answer was cut short because it reached the length limit.", @"Find and Ask note appended to a truncated answer");
         // Appended only, never trimming, so the streamed text stays a prefix
@@ -288,7 +375,7 @@ static id SKAskObjectOfClass(id object, Class aClass) {
         }
         [safeCitations addObject:citation];
     }
-    return [[SKAskAnswer alloc] initWithQuestion:question text:text citations:safeCitations complete:YES imagePageIndexes:_imagePageIndexes imagePageLabels:_imagePageLabels];
+    return [[SKAskAnswer alloc] initWithQuestion:question text:text citations:safeCitations complete:YES imagePageIndexes:_imagePageIndexes imagePageLabels:_imagePageLabels workPages:_workPages rawText:[_mutableText copy]];
 }
 
 @end

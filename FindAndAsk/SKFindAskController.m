@@ -14,6 +14,8 @@
 #import "SKAskErrors.h"
 #import "SKAskMarkdown.h"
 #import "SKAskAnswerAreaView.h"
+#import "SKAskWorkPage.h"
+#import "SKAskPageTypesetter.h"
 #import "SKTopBarView.h"
 #import "SKSearchFieldCell.h"
 #import "NSMenu_SKExtensions.h"
@@ -32,17 +34,23 @@
 #define COMFORTABLE_FIELD_WIDTH 120.0
 
 #define SHADOW_HEIGHT       4.0
-// The answer panel is at most this fraction of the content view's height...
-#define MAX_ANSWER_FRACTION 0.45
-// ...and never reaches past its bottom. Both limits, and the wanted height,
-// are below NSLayoutPriorityWindowSizeStayPut (500): nothing about the answer
-// panel may ever resize the window or the views of the window around it.
+// The panel's height is min(text height, cap); the cap is
+// +[SKAskSettings answerHeightFraction] of the content view's height, which
+// the user drags. It is computed here and written as the constant of one
+// constraint at 490, below NSLayoutPriorityWindowSizeStayPut (500): nothing
+// about the answer panel may ever resize the window or the views around it.
+// Two backstops, neither of which can ask for height: required
+// height <= SKAskMaximumAnswerHeightFraction x content height, and
+// "ends above the content view's bottom" at 495.
 #define ANSWER_HEIGHT_PRIORITY 490.0
 #define ANSWER_FITS_PRIORITY   495.0
+// the cap always leaves at least this much of the PDF visible below the panel
+#define MIN_PDF_ROOM        64.0
 // At most this many renderings of a streaming answer per second
 #define RENDER_INTERVAL     (1.0 / 30.0)
 #define MAX_TOOLTIP_LENGTH  300
 #define PAGE_IMAGES_MODE_TAG_BASE 100
+#define WORK_PAGES_MODE_TAG_BASE  200
 
 #define BODY_FONT_SIZE      13.0
 #define LINE_SPACING        2.0
@@ -144,20 +152,22 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 @property (nonatomic) BOOL stopped;
 // a failed attempt (API key problem) or a note that the next question replaces
 @property (nonatomic) BOOL replaceable;
-// where it is in the transcript, once frozen
+// where it is in the transcript, and which entries of linkTargets its links use, once frozen
 @property (nonatomic) NSRange transcriptRange;
+@property (nonatomic) NSRange linkRange;
 @end
 
 @implementation SKAskBarExchange
-@synthesize question, answer, errorMessage, errorSuggestion, notice, retryable, stopped, replaceable, transcriptRange;
+@synthesize question, answer, errorMessage, errorSuggestion, notice, retryable, stopped, replaceable, transcriptRange, linkRange;
 @end
 
 #pragma mark -
 
-@interface SKFindAskController () <SKAskSessionDelegate, NSSearchFieldDelegate, NSTextViewDelegate, NSAlertDelegate>
+@interface SKFindAskController () <SKAskSessionDelegate, NSSearchFieldDelegate, NSTextViewDelegate, NSAlertDelegate, SKAskResizeHandleDelegate>
 - (IBAction)askOrStop:(id)sender;
 - (IBAction)selectModel:(id)sender;
 - (IBAction)selectPageImagesMode:(id)sender;
+- (IBAction)selectWorkPagesMode:(id)sender;
 - (IBAction)showAPIKeySheet:(id)sender;
 - (IBAction)newConversation:(id)sender;
 - (IBAction)copyAnswer:(id)sender;
@@ -170,6 +180,8 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 - (void)answerClipViewFrameDidChange:(NSNotification *)notification;
 - (void)answerClipViewBoundsDidChange:(NSNotification *)notification;
 - (void)stripFrameDidChange:(NSNotification *)notification;
+- (void)contentViewFrameDidChange:(NSNotification *)notification;
+- (void)workPagesDidChange:(NSNotification *)notification;
 @end
 
 // The view tree (all Auto Layout except the text view, the scroll view's document view):
@@ -221,6 +233,10 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     NSAttributedString *renderedExchange;
     NSMutableArray *linkTargets;
     NSUInteger frozenLinkCount;
+    // while a finished exchange is rendered again: where its links go in linkTargets
+    NSUInteger linkCursor;
+    NSUInteger linkCursorEnd;
+    BOOL linkCursorOverflowed;
 
     // questions of this conversation, for Up and Down in the field
     NSMutableArray<NSString *> *questionHistory;
@@ -246,9 +262,18 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     BOOL isScrollingAnswer;
     BOOL isRemovingBar;
     BOOL keySheetIsOpen;
+
+    // dragging the resize handle
+    __weak NSView *observedSuperview;
+    CGFloat lastTextHeight;
+    CGFloat dragStartHeight;
+    CGFloat dragStartCap;
+    double dragFraction;
+    BOOL isDraggingHeight;
+    BOOL didDragHeight;
 }
 
-@synthesize delegate;
+@synthesize delegate, session;
 @dynamic PDFDocument, topConstraint, height, stripView, answerView, questionField;
 
 - (instancetype)initWithPDFDocument:(PDFDocument *)document {
@@ -256,6 +281,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if (self) {
         session = [[SKAskSession alloc] initWithPDFDocument:document];
         [session setDelegate:self];
+        // pages finish typesetting after their answer: their footer links follow
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(workPagesDidChange:) name:SKAskSessionWorkPagesDidChangeNotification object:session];
+        linkCursor = NSNotFound;
         frozenExchanges = [[NSMutableArray alloc] init];
         linkTargets = [[NSMutableArray alloc] init];
         questionHistory = [[NSMutableArray alloc] init];
@@ -406,6 +434,22 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         [item setIndentationLevel:1];
         [item setToolTip:[modeInfo objectAtIndex:2]];
     }
+    // only where pages can be typeset (macOS 11 and later)
+    if ([SKAskPageTypesetter isAvailable]) {
+        [menu addItem:[NSMenuItem separatorItem]];
+        [menu addItemWithTitle:NSLocalizedString(@"Claude’s Pages", @"Menu item title") action:NULL target:nil];
+        NSArray<NSArray *> *workPagesModes = @[
+            @[@(SKAskWorkPagesModeAutomatic), NSLocalizedString(@"Automatic", @"Menu item title"), NSLocalizedString(@"Claude makes a page when you ask for one, or when a diagram or a worked derivation helps", @"Tool tip message")],
+            @[@(SKAskWorkPagesModeWhenAsked), NSLocalizedString(@"Only When Asked", @"Menu item title"), NSLocalizedString(@"Claude makes a page only when you ask for one", @"Tool tip message")],
+            @[@(SKAskWorkPagesModeOff), NSLocalizedString(@"Off", @"Menu item title"), NSLocalizedString(@"Answers stay in the chat", @"Tool tip message")]];
+        for (NSArray *modeInfo in workPagesModes) {
+            NSNumber *mode = [modeInfo objectAtIndex:0];
+            NSMenuItem *item = [menu addItemWithTitle:[modeInfo objectAtIndex:1] action:@selector(selectWorkPagesMode:) target:self tag:WORK_PAGES_MODE_TAG_BASE + [mode integerValue]];
+            [item setRepresentedObject:mode];
+            [item setIndentationLevel:1];
+            [item setToolTip:[modeInfo objectAtIndex:2]];
+        }
+    }
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:NSLocalizedString(@"Set API Key…", @"Menu item title") action:@selector(showAPIKeySheet:) target:self];
     return menu;
@@ -503,6 +547,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     [textView setLinkTextAttributes:@{NSForegroundColorAttributeName: [NSColor linkColor], NSCursorAttributeName: [NSCursor pointingHandCursor]}];
     [textView setDelegate:self];
     [textView setAccessibilityLabel:NSLocalizedString(@"answer", @"Accessibility description")];
+    [[answerArea resizeHandle] setDelegate:self];
     [view addSubview:answerArea];
 
     shadowView = [[SKAskShadowView alloc] initWithFrame:NSMakeRect(0.0, 0.0, NSWidth(frame), SHADOW_HEIGHT)];
@@ -699,10 +744,18 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         NSLayoutConstraint *fitsConstraint = [[superview bottomAnchor] constraintGreaterThanOrEqualToAnchor:[shadowView bottomAnchor]];
         [fitsConstraint setPriority:ANSWER_FITS_PRIORITY];
         superviewConstraints = @[
-            [[answerArea heightAnchor] constraintLessThanOrEqualToAnchor:[superview heightAnchor] multiplier:MAX_ANSWER_FRACTION],
+            [[answerArea heightAnchor] constraintLessThanOrEqualToAnchor:[superview heightAnchor] multiplier:SKAskMaximumAnswerHeightFraction],
             fitsConstraint];
         [NSLayoutConstraint activateConstraints:superviewConstraints];
     }
+
+    // the cap is a fraction of the content view's height, so it follows window resizes
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    if (observedSuperview)
+        [nc removeObserver:self name:NSViewFrameDidChangeNotification object:observedSuperview];
+    observedSuperview = superview;
+    if (superview)
+        [nc addObserver:self selector:@selector(contentViewFrameDidChange:) name:NSViewFrameDidChangeNotification object:superview];
 
     isRemovingBar = NO;
     lastMeasuredWidth = -1.0;
@@ -736,6 +789,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     // From here on the panel keeps its height: it slides away with the strip.
     // An answer in flight keeps streaming into the transcript.
     isRemovingBar = YES;
+    isDraggingHeight = NO;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledAnswerAreaUpdate) object:nil];
     answerAreaUpdateScheduled = NO;
     historyIndex = NSNotFound;
@@ -774,6 +828,12 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     id mode = [sender respondsToSelector:@selector(representedObject)] ? [sender representedObject] : nil;
     if ([mode isKindOfClass:[NSNumber class]])
         [SKAskSettings setPageImagesMode:(SKAskPageImagesMode)[mode integerValue]];
+}
+
+- (IBAction)selectWorkPagesMode:(id)sender {
+    id mode = [sender respondsToSelector:@selector(representedObject)] ? [sender representedObject] : nil;
+    if ([mode isKindOfClass:[NSNumber class]])
+        [SKAskSettings setWorkPagesMode:(SKAskWorkPagesMode)[mode integerValue]];
 }
 
 - (IBAction)selectModel:(id)sender {
@@ -839,6 +899,11 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if (action == @selector(selectPageImagesMode:)) {
         id mode = [menuItem representedObject];
         BOOL isCurrent = [mode isKindOfClass:[NSNumber class]] && [mode integerValue] == (NSInteger)[SKAskSettings pageImagesMode];
+        [menuItem setState:isCurrent ? NSControlStateValueOn : NSControlStateValueOff];
+        return YES;
+    } else if (action == @selector(selectWorkPagesMode:)) {
+        id mode = [menuItem representedObject];
+        BOOL isCurrent = [mode isKindOfClass:[NSNumber class]] && [mode integerValue] == (NSInteger)[SKAskSettings workPagesMode];
         [menuItem setState:isCurrent ? NSControlStateValueOn : NSControlStateValueOff];
         return YES;
     } else if (action == @selector(selectModel:)) {
@@ -957,6 +1022,8 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     NSUInteger length = [[answerArea textStorage] length];
     if (currentExchange) {
         [currentExchange setTranscriptRange:NSMakeRange(MIN(frozenLength, length), length - MIN(frozenLength, length))];
+        NSUInteger linkCount = [linkTargets count];
+        [currentExchange setLinkRange:NSMakeRange(MIN(frozenLinkCount, linkCount), linkCount - MIN(frozenLinkCount, linkCount))];
         [frozenExchanges addObject:currentExchange];
     }
     frozenLength = length;
@@ -1165,8 +1232,20 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
 // A link to a citation (revealed when clicked) or a question (asked again).
 - (NSString *)linkForTarget:(id)target {
-    [linkTargets addObject:target];
-    return [NSString stringWithFormat:@"%@%lu", SKAskLinkPrefix, (unsigned long)([linkTargets count] - 1)];
+    NSUInteger i;
+    if (linkCursor == NSNotFound) {
+        [linkTargets addObject:target];
+        i = [linkTargets count] - 1;
+    } else if (linkCursor < linkCursorEnd && linkCursor < [linkTargets count]) {
+        // rendering a finished exchange again: its links keep their numbers
+        i = linkCursor++;
+        [linkTargets replaceObjectAtIndex:i withObject:target];
+    } else {
+        // more links than before; never expected, see -renderFrozenExchangeAgain:
+        linkCursorOverflowed = YES;
+        i = NSNotFound;
+    }
+    return [NSString stringWithFormat:@"%@%lu", SKAskLinkPrefix, (unsigned long)i];
 }
 
 - (NSString *)toolTipForCitation:(SKAskCitation *)citation {
@@ -1320,6 +1399,32 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     return sources;
 }
 
+// "Claude made: Title, Title", each a link that shows the page over the PDF.
+// A page still being typeset is not a link yet, but takes its link number
+// already, so the exchange's links keep their numbers when it is ready.
+- (NSAttributedString *)workPagesLineForAnswer:(SKAskAnswer *)answer attributes:(NSDictionary *)attributes forCopying:(BOOL)forCopying {
+    NSArray<SKAskWorkPage *> *pages = [answer workPages];
+    if ([pages count] == 0)
+        return nil;
+    NSMutableAttributedString *line = [[NSMutableAttributedString alloc] initWithString:NSLocalizedString(@"Claude made:", @"Label before the list of pages Claude made") attributes:attributes];
+    BOOL first = YES;
+    for (SKAskWorkPage *page in pages) {
+        [line appendAttributedString:[[NSAttributedString alloc] initWithString:first ? @" " : @", " attributes:attributes]];
+        first = NO;
+        NSMutableDictionary *titleAttributes = [attributes mutableCopy];
+        NSString *title = [page title];
+        if (forCopying == NO) {
+            NSString *link = [self linkForTarget:page];
+            if ([page state] == SKAskWorkPageStatePending)
+                title = [NSString stringWithFormat:NSLocalizedString(@"%@ (typesetting…)", @"Title of a page Claude made that is not ready yet"), title];
+            else
+                [titleAttributes setObject:link forKey:NSLinkAttributeName];
+        }
+        [line appendAttributedString:[[NSAttributedString alloc] initWithString:title attributes:titleAttributes]];
+    }
+    return line;
+}
+
 // "Pages shown to Claude: p. 3, p. 4", each page a link that goes to the page
 // (a citation without a passage reveals just its page).
 - (NSAttributedString *)imagePagesLineForAnswer:(SKAskAnswer *)answer attributes:(NSDictionary *)attributes forCopying:(BOOL)forCopying {
@@ -1353,7 +1458,10 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         case SKAskSessionStateWaiting:
             return retryStatus ?: NSLocalizedString(@"Thinking…", @"Status message");
         case SKAskSessionStateStreaming:
-            return [[[currentExchange answer] text] length] > 0 ? nil : NSLocalizedString(@"Thinking…", @"Status message");
+            // "Making a page…" shows under the answer instead
+            if ([[[currentExchange answer] text] length] > 0 || [session isMakingWorkPage])
+                return nil;
+            return NSLocalizedString(@"Thinking…", @"Status message");
         case SKAskSessionStateIdle:
         default:
             if (awaitingAnswer == NO && [session isIndexing])
@@ -1413,10 +1521,18 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if ([answer isComplete] && [[answer citations] count] > 0)
         appendParagraph([self sourcesForCitations:[answer citations] attributes:secondaryAttributes forCopying:NO]);
 
+    NSAttributedString *workPagesLine = [self workPagesLineForAnswer:answer attributes:secondaryAttributes forCopying:NO];
+    if (workPagesLine)
+        appendParagraph(workPagesLine);
+
     // from the first snapshot on, so it is there while the answer streams
     NSAttributedString *imagePagesLine = [self imagePagesLineForAnswer:answer attributes:secondaryAttributes forCopying:NO];
     if (imagePagesLine)
         appendParagraph(imagePagesLine);
+
+    // last, so the text above it is not rendered again when it comes and goes
+    if (exchange == currentExchange && awaitingAnswer && [session isMakingWorkPage])
+        appendParagraph([[NSAttributedString alloc] initWithString:NSLocalizedString(@"Making a page…", @"Status message") attributes:secondaryAttributes]);
 
     if ([[exchange errorMessage] length] > 0) {
         if ([exchange notice]) {
@@ -1451,6 +1567,11 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if ([answer isComplete] && [[answer citations] count] > 0) {
         [result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:attributes]];
         [result appendAttributedString:[self sourcesForCitations:[answer citations] attributes:attributes forCopying:YES]];
+    }
+    NSAttributedString *workPagesLine = [self workPagesLineForAnswer:answer attributes:attributes forCopying:YES];
+    if (workPagesLine) {
+        [result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:attributes]];
+        [result appendAttributedString:workPagesLine];
     }
     NSAttributedString *imagePagesLine = [self imagePagesLineForAnswer:answer attributes:attributes forCopying:YES];
     if (imagePagesLine) {
@@ -1531,11 +1652,97 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     [self updateAnswerArea];
 }
 
+// A finished exchange whose pages changed state (typesetting finished after
+// the answer did): replace its text in place. Its links keep their numbers
+// (linkRange), and everything after it moves by the change in length.
+- (void)renderFrozenExchangeAgain:(SKAskBarExchange *)exchange {
+    NSTextStorage *textStorage = [answerArea textStorage];
+    NSRange range = [exchange transcriptRange];
+    NSRange linkRange = [exchange linkRange];
+    if (NSMaxRange(range) > frozenLength || frozenLength > [textStorage length] || NSMaxRange(linkRange) > [linkTargets count])
+        return;
+
+    linkCursor = linkRange.location;
+    linkCursorEnd = NSMaxRange(linkRange);
+    linkCursorOverflowed = NO;
+    NSAttributedString *attrString = [self attributedStringForExchange:exchange isFirst:range.location == 0];
+    BOOL linksMatch = linkCursorOverflowed == NO && linkCursor == linkCursorEnd;
+    linkCursor = NSNotFound;
+    if (linksMatch == NO)
+        return;
+
+    NSUInteger prefixLength = SKAskCommonPrefixLength([textStorage attributedSubstringFromRange:range], attrString);
+    if (prefixLength == range.length && prefixLength == [attrString length])
+        return;
+    [textStorage beginEditing];
+    [textStorage replaceCharactersInRange:NSMakeRange(range.location + prefixLength, range.length - prefixLength) withAttributedString:[attrString attributedSubstringFromRange:NSMakeRange(prefixLength, [attrString length] - prefixLength)]];
+    [textStorage endEditing];
+
+    NSInteger delta = (NSInteger)[attrString length] - (NSInteger)range.length;
+    [exchange setTranscriptRange:NSMakeRange(range.location, [attrString length])];
+    for (SKAskBarExchange *later in frozenExchanges) {
+        NSRange laterRange = [later transcriptRange];
+        if (later != exchange && laterRange.location >= NSMaxRange(range))
+            [later setTranscriptRange:NSMakeRange((NSUInteger)((NSInteger)laterRange.location + delta), laterRange.length)];
+    }
+    frozenLength = (NSUInteger)((NSInteger)frozenLength + delta);
+    [self updateAnswerArea];
+}
+
+- (void)workPagesDidChange:(NSNotification *)notification {
+    if ([self isViewLoaded] == NO)
+        return;
+    SKAskWorkPage *page = [[notification userInfo] objectForKey:SKAskSessionWorkPageKey];
+    if (page == nil)
+        return;
+    if (currentExchange) {
+        if ([[[currentExchange answer] workPages] containsObject:page] || awaitingAnswer)
+            [self setNeedsRender];
+        if ([[[currentExchange answer] workPages] containsObject:page])
+            return;
+    }
+    for (SKAskBarExchange *exchange in frozenExchanges) {
+        if ([[[exchange answer] workPages] indexOfObjectIdenticalTo:page] != NSNotFound) {
+            [self renderFrozenExchangeAgain:exchange];
+            break;
+        }
+    }
+}
+
 #pragma mark Answer panel height and scrolling
 
-// The one place that sets the panel's height: the constant of one constraint,
-// set directly (never animated), to the height of all of the text. The
-// constraints added in -didAddFindAskBar cap it.
+// The largest cap there is room for: a fraction of the content view, and
+// never so tall that the PDF below has less than MIN_PDF_ROOM.
+- (CGFloat)maximumAnswerHeight {
+    NSView *superview = [[self view] superview];
+    if (superview == nil)
+        return 0.0;
+    NSRect bounds = [superview bounds];
+    NSRect areaRect = [superview convertRect:[answerArea frame] fromView:[answerArea superview]];
+    // from the panel's top edge to the content view's bottom edge
+    CGFloat below = [superview isFlipped] ? NSMaxY(bounds) - NSMinY(areaRect) : NSMaxY(areaRect) - NSMinY(bounds);
+    CGFloat room = below - SHADOW_HEIGHT - MIN_PDF_ROOM;
+    return floor(MAX(0.0, MIN(SKAskMaximumAnswerHeightFraction * NSHeight(bounds), room)));
+}
+
+- (CGFloat)minimumAnswerHeight {
+    NSView *superview = [[self view] superview];
+    return MIN(ceil(SKAskMinimumAnswerHeightFraction * NSHeight([superview bounds])), [self maximumAnswerHeight]);
+}
+
+// The cap for a fraction of the content view's height, clamped.
+- (CGFloat)answerHeightCapForFraction:(double)fraction {
+    NSView *superview = [[self view] superview];
+    CGFloat cap = round(fraction * NSHeight([superview bounds]));
+    return MAX([self minimumAnswerHeight], MIN(cap, [self maximumAnswerHeight]));
+}
+
+- (CGFloat)answerHeightCap {
+    return [self answerHeightCapForFraction:isDraggingHeight ? dragFraction : [SKAskSettings answerHeightFraction]];
+}
+
+// The one place that sets the panel's height: the constant of one
+// constraint, set directly (never animated), to min(text height, cap).
 - (void)updateAnswerArea {
     if ([self isViewLoaded] == NO)
         return;
@@ -1554,8 +1761,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if (hasText && NSWidth([[answerArea scrollView] frame]) < 1.0)
         [[self view] layoutSubtreeIfNeeded];
 
-    CGFloat height = hasText ? [answerArea layOutTextAndReturnFittingHeight] : 0.0;
+    lastTextHeight = hasText ? [answerArea layOutTextAndReturnFittingHeight] : 0.0;
     lastMeasuredWidth = NSWidth([textView frame]);
+    CGFloat height = MIN(lastTextHeight, [self answerHeightCap]);
     if (fabs(height - [answerHeightConstraint constant]) >= 0.5) {
         [answerHeightConstraint setConstant:height];
         // Scrolling to the end needs the panel's new height; without this the
@@ -1586,6 +1794,63 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
 - (void)scheduledAnswerAreaUpdate {
     answerAreaUpdateScheduled = NO;
+    [self updateAnswerArea];
+}
+
+// The window (or the split view) changed the content view's height: the cap
+// is a fraction of it.
+- (void)contentViewFrameDidChange:(NSNotification *)notification {
+    [self setNeedsAnswerAreaUpdate];
+}
+
+#pragma mark SKAskResizeHandleDelegate
+
+// A drag only changes the fraction the cap is computed from; -updateAnswerArea
+// stays the only writer of the height constraint. Mouse-up saves it.
+- (void)resizeHandleDidBeginDragging:(SKAskResizeHandle *)handle {
+    if ([[[self view] superview] bounds].size.height < 1.0)
+        return;
+    isDraggingHeight = YES;
+    didDragHeight = NO;
+    dragStartHeight = [answerHeightConstraint constant];
+    dragStartCap = [self answerHeightCap];
+    dragFraction = [SKAskSettings answerHeightFraction];
+}
+
+- (void)resizeHandle:(SKAskResizeHandle *)handle didDragByDistance:(CGFloat)distance {
+    if (isDraggingHeight == NO || isRemovingBar)
+        return;
+    CGFloat contentHeight = NSHeight([[[self view] superview] bounds]);
+    if (contentHeight < 1.0)
+        return;
+    CGFloat minHeight = [self minimumAnswerHeight];
+    CGFloat maxHeight = [self maximumAnswerHeight];
+    CGFloat cap = MAX(minHeight, MIN(dragStartHeight + distance, maxHeight));
+    // Taller than the text there is nothing more to show: the panel stops at
+    // the text, and the cap stays what it was (or the text's height, if the
+    // cap was shorter), so a short answer does not shrink the saved height.
+    if (cap >= lastTextHeight)
+        cap = MAX(minHeight, MIN(MAX(dragStartCap, lastTextHeight), maxHeight));
+    dragFraction = cap / contentHeight;
+    didDragHeight = YES;
+    [self updateAnswerArea];
+}
+
+- (void)resizeHandleDidEndDragging:(SKAskResizeHandle *)handle {
+    if (isDraggingHeight == NO)
+        return;
+    isDraggingHeight = NO;
+    if (didDragHeight)
+        [SKAskSettings setAnswerHeightFraction:dragFraction];
+    didDragHeight = NO;
+    [self updateAnswerArea];
+}
+
+- (void)resizeHandleWasDoubleClicked:(SKAskResizeHandle *)handle {
+    isDraggingHeight = NO;
+    didDragHeight = NO;
+    // 0 means the standard height
+    [SKAskSettings setAnswerHeightFraction:0.0];
     [self updateAnswerArea];
 }
 
@@ -1704,10 +1969,15 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if (i < 0 || (NSUInteger)i >= [linkTargets count])
         return YES;
     id target = [linkTargets objectAtIndex:(NSUInteger)i];
-    if ([target isKindOfClass:[NSString class]])
+    if ([target isKindOfClass:[NSString class]]) {
         [self askQuestion:target];
-    else
+    } else if ([target isKindOfClass:[SKAskWorkPage class]]) {
+        // a Failed page opens too: the overlay shows its text
+        if ([(SKAskWorkPage *)target state] != SKAskWorkPageStatePending && [delegate respondsToSelector:@selector(findAskController:showWorkPage:)])
+            [delegate findAskController:self showWorkPage:target];
+    } else if ([target isKindOfClass:[SKAskCitation class]]) {
         [delegate findAskController:self revealCitation:target];
+    }
     return YES;
 }
 

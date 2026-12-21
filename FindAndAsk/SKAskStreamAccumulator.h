@@ -10,7 +10,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class SKAskChunk, SKAskAnswer;
+@class SKAskChunk, SKAskAnswer, SKAskPageSection, SKAskWorkPage;
 
 /// Builds an answer from the events of one streaming Messages API response
 /// (https://platform.claude.com/docs/en/build-with-claude/streaming).
@@ -32,7 +32,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// What can change for text already shown: Markdown that was incomplete at
 /// the end of the previous snapshot (an unclosed `**`), and the answerRange
 /// of the citations of the last, still streaming block (it grows).
-/// Citations of closed blocks never change.
+/// Citations of closed blocks never change. One exception, with work
+/// pages: a reply whose visible text is empty or only whitespace gets
+/// "Made a page: <title>" as its final text.
 ///
 /// **answerRange.** The API attaches citations to a whole text block: the
 /// block is the claim and the citations are its sources. So a citation's
@@ -56,7 +58,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// citations changed (time for a new snapshot).
 - (BOOL)handleEventNamed:(NSString *)eventName data:(NSString *)data;
 
-/// Answer text so far.
+/// Answer text so far (visible text when splitting work pages).
 @property (nonatomic, readonly, copy) NSString *text;
 /// `message_stop` arrived.
 @property (nonatomic, readonly, getter=isFinished) BOOL finished;
@@ -72,6 +74,28 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) NSArray<NSNumber *> *imagePageIndexes;
 @property (nonatomic, copy, nullable) NSArray<NSString *> *imagePageLabels;
 
+/// Split <skim_page> sections out of the reply (SKAskPageSectionSplitter).
+/// Set before the first event; ignored once text has arrived. When YES:
+/// `text`, snapshots, the final answer and every citation range are in
+/// visible-text coordinates (outside the sections; citations inside a
+/// section are dropped, straddling ones clipped); `rawText` keeps the reply
+/// as written; the snapshot text still only grows. When NO, everything is
+/// exactly as before work pages existed.
+@property (nonatomic) BOOL splitsWorkPages;
+/// The reply as written (equal to `text` when not splitting).
+@property (nonatomic, readonly, copy) NSString *rawText;
+/// Usable sections closed so far (at most SKAskMaximumWorkPagesPerAnswer).
+/// At message_stop an unclosed section becomes one unless the reply was
+/// truncated.
+@property (nonatomic, readonly, copy) NSArray<SKAskPageSection *> *pageSections;
+/// A section is open in the stream.
+@property (nonatomic, readonly, getter=isInPageSection) BOOL inPageSection;
+/// Raw characters hidden from the chat so far (for logging).
+@property (nonatomic, readonly) NSUInteger hiddenTextLength;
+/// The work pages made from `pageSections`, set by the session; copied onto
+/// every snapshot and the final answer.
+@property (nonatomic, copy, nullable) NSArray<SKAskWorkPage *> *workPages;
+
 /// A snapshot of the answer so far.
 - (SKAskAnswer *)answerForQuestion:(NSString *)question complete:(BOOL)complete;
 
@@ -82,7 +106,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSError *)completionError;
 
 /// The complete answer. A truncated answer gets a short localized note
-/// appended to its text, so the user knows it was cut off.
+/// appended to its text, so the user knows it was cut off. An answer with
+/// pages and no chat text gets "Made a page: <title>" lines instead.
+/// A reply that has pages but no text is not an empty answer.
 - (SKAskAnswer *)finalAnswerForQuestion:(NSString *)question;
 
 @end

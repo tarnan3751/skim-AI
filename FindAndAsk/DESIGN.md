@@ -171,12 +171,19 @@ SKAskContainerView "SKAskBar"         Auto Layout; pinned at the top by SKMainWi
   during a slide is remembered and applied afterwards.
 - Only the strip takes space from the PDF. The answer area overlays the PDF,
   so the PDF does not re-layout while text streams. It grows downward with
-  the answer up to 45% of the content height, then scrolls.
+  the answer up to a cap, then scrolls. The cap is a fraction of the content
+  height (`+[SKAskSettings answerHeightFraction]`, default 0.18, kept between
+  0.08 and 0.70 and always leaving the PDF 64 pt). The strip on the panel's
+  bottom edge (`SKAskResizeHandle`) drags the cap; mouse-up saves it,
+  double-click goes back to the default. Dragging past the end of the text
+  stops at the text.
 - **Nothing in the bar may be able to resize the window.** A window only
   holds its size at layout priority 500, so every constraint that involves
   the answer height is either satisfiable at height 0 or has a priority below
   490. The answer height is one constraint (priority 490), written directly
-  from the measured text height and never animated. (The first version set
+  from the measured text height and never animated; `-updateAnswerArea` is
+  its only writer, and the resize handle only changes the fraction that
+  method reads. (The first version set
   that height at priority 750 next to a required "at most 45% of the content
   height": Auto Layout satisfied both by growing the window on every streamed
   line.)
@@ -191,7 +198,8 @@ SKAskContainerView "SKAskBar"         Auto Layout; pinned at the top by SKMainWi
   is there when the bar comes back. A stopped answer keeps its text and
   offers "Ask Again".
 - The options pull-down (and the field's magnifier menu) offer Copy Answer,
-  New Conversation, the model choice and "Set API Key…".
+  New Conversation, the model choice, Page Images, Claude's Pages and
+  "Set API Key…".
 - A reload of the same file keeps the transcript; a different document
   clears it.
 - The key lives in the login Keychain: generic password, service
@@ -199,7 +207,59 @@ SKAskContainerView "SKAskBar"         Auto Layout; pinned at the top by SKMainWi
 - The views carry `NSUserInterfaceItemIdentifier`s (`SKAskBar`, `SKAskStrip`,
   `SKAskQuestionField`, `SKAskSpinner`, `SKAskAskButton`,
   `SKAskOptionsButton`, `SKAskDoneButton`, `SKAskAnswerArea`,
-  `SKAskAnswerTextView`) that the self-test relies on.
+  `SKAskAnswerTextView`, `SKAskResizeHandle`) that the self-test relies on.
+
+### Claude's Pages
+
+Claude can show the reader a page of its own: a diagram, a worked
+derivation, a table. In code it is a *work page* (`SKAskWorkPage`); do not
+confuse it with page images, which are document pages sent *to* Claude.
+
+- **No tool.** A page is a `<skim_page title="…">…</skim_page>` section in
+  the ordinary text of the reply; the system prompt explains the format
+  (Markdown, LaTeX math in `$…$`/`$$…$$`, drawings in ```` ```svg ````
+  fences). A client tool was the first design and was dropped: on Sonnet 5.5
+  and Opus 5.5 prose written before a tool call can come back as a
+  progress-update `thinking` block, which is empty under
+  `display: "omitted"`, so the chat answer and its citations would vanish.
+  The request therefore uses no API feature that page images did not.
+- `SKAskPageSectionSplitter` (pure, incremental) splits the streamed text.
+  Everything the bar sees (`SKAskAnswer.text`, citation ranges, Copy Answer)
+  is the visible text; `SKAskAnswer.rawText` keeps the reply as written and
+  is used only for the history, where the newest three sections stay so
+  Claude can revise a page. A partial tag is never shown. A section left
+  open at a normal end is a page; one cut off by `max_tokens` is not.
+- The session makes the work page the moment its section closes (so it is
+  typeset while the rest of the answer streams), keeps every page of the
+  conversation in `workPages`, and posts
+  `SKAskSessionWorkPagesDidChangeNotification` when one is added, becomes
+  Ready or Failed, or the list is cleared.
+- `SKAskPageTypesetter` turns the content into PDF data with a hidden
+  WKWebView and the bundled `PageKit` (KaTeX, marked, DOMPurify; folder
+  reference copied to `Resources/PageKit`). **The content is hostile by
+  default**: it is model output, and the model has read an arbitrary PDF.
+  It goes in as data, is sanitized, and runs under a strict
+  Content-Security-Policy on a private URL scheme with every other load
+  refused; `Tests/pagekit/run_pagekit_tests.py` (headless Chrome) and the
+  self-test's `/beacon` check hold that line. Needs macOS 11; without it no
+  page instructions are sent at all.
+- Nothing is written to disk: a page is `NSData` that lives as long as the
+  conversation. The overlay's "Save as PDF…" panel is the one exception.
+- Modes (`SKAskWorkPagesMode`): Automatic, Only When Asked, Off. Off with no
+  pages in the conversation gives byte-for-byte the earlier request.
+- The left side pane has a third tab, built in code in
+  `SKLeftSideViewController` (`SKSidePaneStateAskPages`; the find tables
+  moved to `SKLeftSideFindTableIndex`), listing the pages
+  (`SKAskPagesListController`). A new page selects the tab and its row; it
+  does not open by itself.
+- A page opens in `SKAskPageOverlayView`, on top of the PDF and under the
+  bars, inside the window (`SKMainWindowController_AskPages`). It follows
+  Skim's Overview: Esc or the close button dismisses it, and so does going
+  somewhere in the document (a citation, a thumbnail, an outline item, a
+  search result), Overview, full screen, presentation and closing the chat.
+- Showing the ask bar opens the left pane if it is closed; removing the bar
+  closes it again only if the bar opened it and the reader has not toggled
+  it since.
 
 ## Tests
 
@@ -247,6 +307,8 @@ framework NaturalLanguage weak
 - `pure`: also compiled into the command-line test binary.
 - `test`: command-line test binary only.
 - `framework X [weak]`: a system framework the app target must link.
+- `resource` (a directory, no other tag): copied whole into the app's
+  Resources as a folder reference.
 
 `tools/add_to_xcodeproj.py` adds the listed files to `Skim.xcodeproj`, and the
 test Makefile builds from the same lists.
@@ -259,4 +321,8 @@ test Makefile builds from the same lists.
   that is only a picture is found when the reader is on it, when it is the
   top match, or when its caption matches the question.
 - There is no way yet to ask about the selected text.
+- Claude's pages are drawn and typeset, not computed: a plot is a sketch.
+  They are not kept after the window closes.
+- A typeset page is one continuous PDF page (612 pt wide, as tall as its
+  content), which suits the screen better than a printer.
 - The new strings are English only.

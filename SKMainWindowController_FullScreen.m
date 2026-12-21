@@ -43,6 +43,7 @@
 #import "SKFullScreenWindow.h"
 #import "SKSideViewController.h"
 #import "SKLeftSideViewController.h"
+#import "SKMainWindowController_AskPages.h"
 #import "SKRightSideViewController.h"
 #import "SKApplication.h"
 #import "SKTableView.h"
@@ -212,6 +213,8 @@ static CGFloat fullScreenToolbarOffset = 0.0;
 - (void)enterPresentation {
     if ([self canEnterPresentation] == NO)
         return;
+    
+    [self hideAskWorkPageAnimating:NO];
     
     if ([[[self window] tabbedWindows] count] > 1) {
         NSWindowTabGroup *tabGroup = [[self window] tabGroup];
@@ -585,6 +588,7 @@ static inline void saveFullScreenToolbarOffset(NSWindow *window) {
 
 - (void)windowWillEnterFullScreen:(NSWindow *)window {
     mwcFlags.isSwitchingFullScreen = 1;
+    [self hideAskWorkPageAnimating:NO];
     if ([[pdfView document] isLocked] == NO || [savedNormalSetup count] == 0)
         [savedNormalSetup setDictionary:[pdfView displaySettings]];
     NSString *frameString = NSStringFromRect([[self window] frame]);

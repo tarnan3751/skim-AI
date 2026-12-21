@@ -125,6 +125,7 @@ if [ -z "$VERDICT" ]; then
         -SKAskSelfTestPDF "$OUT/selftest.pdf" \
         -SKAskSelfTestTimeout "$APP_TIMEOUT" \
         -SKAskPageImagesMode 0 \
+        -SKAskWorkPagesMode 0 \
         ${ONLY_ARGS[@]+"${ONLY_ARGS[@]}"} \
         -SUEnableAutomaticChecks NO -SUHasLaunchedBefore YES -SUAutomaticallyUpdate NO -SUSendProfileInfo NO \
         -SKLastVersionLaunched 99999 -SKReopenLastOpenFiles 0 \
@@ -220,6 +221,10 @@ section "Page images (what the replay server received, and the self-test's check
 grep -aE ' IMAGES #| REQ-EXPECT (PASS|FAIL) #[0-9]+ page images' "$REPLAY_LOG" || echo "(no IMAGES lines)"
 grep -aE '^SKASK-SELFTEST t=[0-9.]+ (PIX|MODE) ' "$SELFTEST_LINES" || echo "(no PIX/MODE lines)"
 
+section "Claude's pages (replay server and self-test)"
+grep -aE ' PAGES #| PAGES-SENT #| BEACON | REQ-EXPECT (PASS|FAIL) #[0-9]+ (page instructions|an earlier)' "$REPLAY_LOG" || echo "(no page lines from the replay server)"
+grep -aE '^SKASK-SELFTEST t=[0-9.]+ (PAGES|WORKPAGE|OVERLAY|PANE|HEIGHT|FRACTION) ' "$SELFTEST_LINES" || echo "(no page lines from the self-test)"
+
 section "Auto Layout conflicts"
 CONFLICTS=$(grep -ac 'Unable to simultaneously satisfy constraints' "$APP_ERR" 2>/dev/null || true)
 CONFLICTS=${CONFLICTS:-0}
@@ -298,8 +303,13 @@ done
 # at most about 500 KB of images in all (about 680 KB of base64): the real
 # screen capture first, then the page images, then the in-app snapshots
 BUDGET=500000
-for F in "$OUT"/snapshots/99-*.jpg "$OUT"/sent/*.jpg "$OUT"/snapshots/[0-8]*.jpg "$OUT"/snapshots/*.png; do
+PRINTED=" "
+for F in "$OUT"/snapshots/99-*.jpg "$OUT"/snapshots/*-work-page-*.jpg "$OUT"/snapshots/*-window-with-overlay.jpg \
+         "$OUT"/sent/*.jpg "$OUT"/snapshots/[0-9]*.jpg "$OUT"/snapshots/*.png; do
     [ -f "$F" ] || continue
+    # the first two globs repeat files of the later ones: print each once
+    case "$PRINTED" in *" $F "*) continue ;; esac
+    PRINTED="$PRINTED$F "
     SIZE=$(wc -c < "$F" | tr -d ' ')
     if [ "$SIZE" -gt "$BUDGET" ]; then
         echo "(skipping $(basename "$F"): $SIZE bytes, $BUDGET bytes of the budget left; the file is in the build-log artifact)"
@@ -332,6 +342,11 @@ fi
 FAILS=$(grep -acE '^SKASK-SELFTEST t=[0-9.]+ FAIL ' "$SELFTEST_LINES" 2>/dev/null || true)
 REQFAILS=$(grep -acE 'REQ-(CHECK|EXPECT) FAIL' "$REPLAY_LOG" 2>/dev/null || true)
 REQUESTS=$(grep -ac ' REQUEST #' "$REPLAY_LOG" 2>/dev/null || true)
+BEACONS=$(grep -ac ' BEACON ' "$REPLAY_LOG" 2>/dev/null || true)
 echo
-echo "SKASK SELFTEST VERDICT: $VERDICT; FAIL lines=${FAILS:-0}; autolayout conflicts=$CONFLICTS (unified log $OSLOG_CONFLICTS); requests=${REQUESTS:-0} request-format problems=${REQFAILS:-0}; app exit=$APP_STATUS"
+# a work page that reached the network is the one failure that must not be missed
+if [ "${BEACONS:-0}" != "0" ]; then
+    VERDICT="BEACON LEAK: ${BEACONS} request(s) for /beacon reached the replay server; $VERDICT"
+fi
+echo "SKASK SELFTEST VERDICT: $VERDICT; FAIL lines=${FAILS:-0}; autolayout conflicts=$CONFLICTS (unified log $OSLOG_CONFLICTS); requests=${REQUESTS:-0} request-format problems=${REQFAILS:-0}; beacons=${BEACONS:-0}; app exit=$APP_STATUS"
 exit 0

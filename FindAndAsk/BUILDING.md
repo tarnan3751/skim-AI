@@ -121,14 +121,28 @@ to run it.
 
 CI runs an in-app self-test of the Find and Ask bar after building
 (step "Self-test" in the workflow). It drives the real bar of the built app
-through about 48 scenarios (short and long answers, follow-ups, Esc, Done,
-swapping with the find bar, window resizing, citations, API errors and
-retries, key events and menu commands, page images) against a local replay of the
+through about 58 scenarios (short and long answers, the height cap and its
+drag handle, follow-ups, Esc, Done, swapping with the find bar, window
+resizing, citations, API errors and retries, key events and menu commands,
+page images, the side pane following the bar, Claude's pages in the tab and
+in the overlay) against a local replay of the
 Messages API, and prints to the job log what the bar did. The step never
 fails the job; its last line is `SKASK SELFTEST VERDICT: ...` (it starts
 with `ALL SCENARIOS PASSED` when every scenario passed).
 
-The self-test adds about 4 minutes to a run, so it runs only when asked:
+A page Claude makes is hostile until proven otherwise, so one scenario
+typesets a page that tries to reach the replay server's `/beacon` path in
+two dozen ways; a single request there puts `BEACON LEAK` at the front of
+the verdict line. Markers in a question tell the server what to expect of
+the request: `SKEXPECT-PAGEPROMPT` / `SKEXPECT-NOPAGEPROMPT` (page
+instructions in the system prompt) and `SKEXPECT-HISTORYPAGE` /
+`SKEXPECT-NOHISTORYPAGE` (an earlier page still in the history), next to
+the older `SKEXPECT-BRIEF`/`DEEP` and `SKEXPECT-PIX…` ones.
+
+The page typesetter's web side has its own test, which needs only Chrome
+and Python Playwright: `python3 FindAndAsk/Tests/pagekit/run_pagekit_tests.py`.
+
+The self-test adds about 6 minutes to a run, so it runs only when asked:
 put `[selftest]` anywhere in the message of the commit you push (the head
 commit of the push), or start the workflow by hand (Actions, "Find and Ask
 build", Run workflow) with the `selftest` box checked. Other pushes only
@@ -136,7 +150,7 @@ build and package the app. Its output (app stderr, replay log, snapshots)
 is also in the `xcodebuild-log-*` artifact, under `selftest/`.
 
 Run it on a Mac (no API key, no Accessibility or Screen Recording
-permission needed; a Skim window appears for about four minutes):
+permission needed; a Skim window appears for about six minutes):
 
 ```sh
 bash FindAndAsk/tools/run-selftest.sh build/ci/Release/Skim.app build/selftest

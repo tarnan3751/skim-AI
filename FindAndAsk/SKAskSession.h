@@ -10,7 +10,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class PDFDocument, SKAskAnswer, SKAskSession;
+@class PDFDocument, SKAskAnswer, SKAskSession, SKAskWorkPage;
+
+/// Posted on the main thread when a work page is added, becomes Ready or
+/// Failed, or the list is cleared. object: the session.
+extern NSNotificationName const SKAskSessionWorkPagesDidChangeNotification;
+/// userInfo key: the SKAskWorkPage added or changed (absent when cleared).
+extern NSString * const SKAskSessionWorkPageKey;
 
 /// The life of one question: Idle -> [Indexing] -> Retrieving -> Waiting ->
 /// [Streaming] -> Idle. Indexing only when the question has to wait for the
@@ -117,6 +123,15 @@ typedef NS_ERROR_ENUM(SKAskErrorDomain, SKAskErrorCode) {
 /// Finished answers of this conversation, oldest first. Earlier turns are sent
 /// back to the model so follow-up questions work.
 @property (nonatomic, readonly, copy) NSArray<SKAskAnswer *> *answers;
+
+/// Every page of the conversation, oldest first. Cleared by -resetConversation
+/// and by setting a different PDFDocument; kept by
+/// -replacePDFDocumentKeepingConversation:. A page made before its question
+/// failed or was cancelled stays (it was already announced).
+@property (nonatomic, readonly, copy) NSArray<SKAskWorkPage *> *workPages;
+/// YES while a <skim_page> section is open in the stream (the bar says
+/// "Making a page…"). -askSessionDidChangeState: is sent when it flips.
+@property (nonatomic, readonly, getter=isMakingWorkPage) BOOL makingWorkPage;
 
 /// The zero-based index of the page the reader is looking at, or NSNotFound
 /// (the default) when unknown. A hint, read when -ask: is called: set it

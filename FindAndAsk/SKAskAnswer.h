@@ -10,6 +10,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@class SKAskWorkPage;
+
 /// A passage of the document that supports part of an answer. Immutable.
 @interface SKAskCitation : NSObject
 
@@ -48,7 +50,25 @@ NS_ASSUME_NONNULL_BEGIN
                        citations:(NSArray<SKAskCitation *> *)citations
                         complete:(BOOL)complete
                 imagePageIndexes:(nullable NSArray<NSNumber *> *)imagePageIndexes
-                 imagePageLabels:(nullable NSArray<NSString *> *)imagePageLabels NS_DESIGNATED_INITIALIZER;
+                 imagePageLabels:(nullable NSArray<NSString *> *)imagePageLabels;
+/// The full initializer: also the work pages Claude made for this answer.
+- (instancetype)initWithQuestion:(NSString *)question
+                            text:(NSString *)text
+                       citations:(NSArray<SKAskCitation *> *)citations
+                        complete:(BOOL)complete
+                imagePageIndexes:(nullable NSArray<NSNumber *> *)imagePageIndexes
+                 imagePageLabels:(nullable NSArray<NSString *> *)imagePageLabels
+                       workPages:(nullable NSArray<SKAskWorkPage *> *)workPages;
+/// The designated initializer. `rawText`: the reply as Claude wrote it,
+/// <skim_page> sections included; nil when it is the same as `text`.
+- (instancetype)initWithQuestion:(NSString *)question
+                            text:(NSString *)text
+                       citations:(NSArray<SKAskCitation *> *)citations
+                        complete:(BOOL)complete
+                imagePageIndexes:(nullable NSArray<NSNumber *> *)imagePageIndexes
+                 imagePageLabels:(nullable NSArray<NSString *> *)imagePageLabels
+                       workPages:(nullable NSArray<SKAskWorkPage *> *)workPages
+                         rawText:(nullable NSString *)rawText NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
 @property (nonatomic, readonly, copy) NSString *question;
@@ -64,6 +84,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly, copy) NSArray<NSNumber *> *imagePageIndexes;
 /// The display labels of those pages, same order and count.
 @property (nonatomic, readonly, copy) NSArray<NSString *> *imagePageLabels;
+/// The pages Claude made for this answer, in the order made. Empty when none.
+@property (nonatomic, readonly, copy) NSArray<SKAskWorkPage *> *workPages;
+/// The reply as Claude wrote it, with its <skim_page> sections (and without
+/// the "cut short" note or the "Made a page" line, which the app adds to
+/// `text`). Used for the conversation history only; show `text`.
+@property (nonatomic, readonly, copy) NSString *rawText;
 
 @end
 

@@ -6,3 +6,10 @@ FindAndAsk/SKAskAnswerAreaView.m      source
 FindAndAsk/SKAskMarkdown.h            header
 FindAndAsk/SKAskMarkdown.m            source pure
 FindAndAsk/Tests/SKAskMarkdownTests.m test
+# round 4: the Claude's Pages tab and the overlay on the PDF
+FindAndAsk/SKAskPagesListController.h        header
+FindAndAsk/SKAskPagesListController.m        source
+FindAndAsk/SKAskPageOverlayView.h            header
+FindAndAsk/SKAskPageOverlayView.m            source
+FindAndAsk/SKMainWindowController_AskPages.h header
+FindAndAsk/SKMainWindowController_AskPages.m source

@@ -12,7 +12,10 @@ and order, so the diff stays minimal:
   * a PBXBuildFile in the Skim application target's Sources phase for every
     `source` file (`test`-only files are never added);
   * for `framework Name [weak]` lines, the SDK framework in the app target's
-    Frameworks phase (Weak attribute if requested) unless already linked.
+    Frameworks phase (Weak attribute if requested) unless already linked;
+  * for every `resource` path (a directory), a folder reference in the group
+    and a PBXBuildFile in the app target's Resources phase, so the whole
+    directory is copied into the app's Resources under its own name.
 
 Object ids are deterministic (SHA-1 of a role + path), checked against every
 id already in the file. Running it again changes nothing; running it after
@@ -92,7 +95,7 @@ def read_manifests(manifest_dir):
                     frameworks[name] = frameworks.get(name, False) or len(words) == 3
                     continue
                 path, tags = words[0], set(words[1:])
-                unknown = tags - {"header", "source", "pure", "test"}
+                unknown = tags - {"header", "source", "pure", "test", "resource"}
                 if unknown:
                     raise ProjectError("%s: unknown tag(s) %s" % (where, ", ".join(sorted(unknown))))
                 if not tags:
@@ -105,6 +108,8 @@ def project_files(files):
     """Files that go into the Xcode project: (path, is_source) sorted by name."""
     result = []
     for path, tags in files.items():
+        if "resource" in tags:
+            continue  # see resource_folders
         if not ({"header", "source"} & tags):
             if "pure" in tags and "test" not in tags:
                 print("warning: %s is tagged pure but not source: it will not be in the app" % path,
@@ -120,6 +125,23 @@ def project_files(files):
             raise ProjectError("%s is tagged source but is not a compilable file" % path)
         result.append((path, is_source))
     result.sort(key=lambda item: (os.path.basename(item[0]).lower(), item[0]))
+    return result
+
+
+def resource_folders(files):
+    """Directories copied whole into the app's Resources: paths sorted by name."""
+    result = []
+    for path, tags in files.items():
+        if "resource" not in tags:
+            continue
+        if tags != {"resource"}:
+            raise ProjectError("%s: 'resource' cannot be combined with other tags" % path)
+        if not path.startswith(GROUP_PATH + "/"):
+            raise ProjectError("%s is outside %s/" % (path, GROUP_PATH))
+        if not os.path.isdir(os.path.join(REPO_ROOT, path)):
+            raise ProjectError("%s is tagged resource but is not a directory" % path)
+        result.append(path.rstrip("/"))
+    result.sort(key=lambda item: (os.path.basename(item).lower(), item))
     return result
 
 
@@ -432,6 +454,40 @@ class Editor:
                 self.append_to_phase(sources_phase, bf, "%s in Sources" % name)
                 self.changes.append("compile %s in the Skim app target" % path)
 
+    def add_resources(self, folders, group_id, resources_phase):
+        group_children = self.objects[group_id].get("children", [])
+        for path in folders:
+            rel = path[len(GROUP_PATH) + 1:]
+            name = os.path.basename(rel)
+            ref = None
+            for child in group_children:
+                o = self.objects.get(child, {})
+                if o.get("isa") == "PBXFileReference" and o.get("path") == rel:
+                    ref = child
+                    break
+            if ref is None:
+                ref, _ = self.make_id("fileref", path,
+                                      lambda o: o.get("isa") == "PBXFileReference" and o.get("path") == rel)
+                # a folder reference: Xcode copies the directory as it is
+                fields = "isa = PBXFileReference; lastKnownFileType = folder; "
+                if rel != name:
+                    fields += "name = %s; " % quote(name)
+                fields += "path = %s; sourceTree = \"<group>\"; " % quote(rel)
+                insert_object_sorted(self.lines, "PBXFileReference", ref,
+                                     ["\t\t%s /* %s */ = {%s};" % (ref, name, fields)])
+                self.objects[ref] = {"isa": "PBXFileReference", "path": rel, "name": name}
+                self.add_child_sorted(group_id, ref, name)
+                self.changes.append("add folder reference %s" % path)
+            if self.build_file_for(resources_phase, ref) is None:
+                bf, _ = self.make_id("buildfile-resources", path,
+                                     lambda o, r=ref: o.get("isa") == "PBXBuildFile" and o.get("fileRef") == r)
+                insert_object_sorted(self.lines, "PBXBuildFile", bf, [
+                    "\t\t%s /* %s in Resources */ = {isa = PBXBuildFile; fileRef = %s /* %s */; };"
+                    % (bf, name, ref, name)])
+                self.objects[bf] = {"isa": "PBXBuildFile", "fileRef": ref}
+                self.append_to_phase(resources_phase, bf, "%s in Resources" % name)
+                self.changes.append("copy %s into the Skim app's Resources" % path)
+
     def framework_refs(self, fname):
         out = []
         for oid, o in self.objects.items():
@@ -540,7 +596,7 @@ def dangling_ids(text, objects):
     return set(ID_RE.findall(stripped)) - set(objects)
 
 
-def validate(original, new_text, files, frameworks, path_for_pbxproj=None):
+def validate(original, new_text, files, frameworks, path_for_pbxproj=None, resources=()):
     check_balance(new_text)
     root = parse_plist(new_text)
     objects = root["objects"]
@@ -570,6 +626,17 @@ def validate(original, new_text, files, frameworks, path_for_pbxproj=None):
             raise ProjectError("%s not in group" % path)
         if is_source != (in_group[rel] in compiled):
             raise ProjectError("%s: Sources membership is wrong" % path)
+    if resources:
+        res_phase = ed.phase(target, "PBXResourcesBuildPhase")
+        copied = {objects[bf]["fileRef"] for bf in objects[res_phase]["files"]}
+        for path in resources:
+            rel = path[len(GROUP_PATH) + 1:]
+            if rel not in in_group:
+                raise ProjectError("%s not in group" % path)
+            if in_group[rel] not in copied:
+                raise ProjectError("%s is not in the app's Resources phase" % path)
+            if in_group[rel] in compiled:
+                raise ProjectError("%s must not be in the Sources phase" % path)
     # no other target compiles our files
     for tid in objects[root["rootObject"]]["targets"]:
         if tid == target:
@@ -642,6 +709,7 @@ def main():
             original = f.read()
         files_tags, frameworks = read_manifests(args.manifests)
         files = project_files(files_tags)
+        resources = resource_folders(files_tags)
 
         ed = Editor(original)
         target = ed.app_target()
@@ -650,9 +718,10 @@ def main():
         if not args.quiet:
             print("app target: %s (%s), Sources phase %s, Frameworks phase %s"
                   % (target, ed.objects[target].get("name"), sources, fw_phase))
-        if files or frameworks:
+        if files or frameworks or resources:
             group = ed.ensure_group()
             ed.add_files(files, group, sources)
+            ed.add_resources(resources, group, ed.phase(target, "PBXResourcesBuildPhase"))
             ed.add_frameworks(frameworks, fw_phase)
         new_text = ed.text()
 
@@ -661,7 +730,7 @@ def main():
             return 0
         for c in ed.changes:
             print(("would " if args.check else "") + c)
-        report = validate(original, new_text, files, frameworks)
+        report = validate(original, new_text, files, frameworks, resources=resources)
         if not args.quiet:
             for line in report:
                 print("validated: " + line)

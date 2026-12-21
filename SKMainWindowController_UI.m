@@ -40,6 +40,7 @@
 #import "SKMainWindowController_FullScreen.h"
 #import "SKMainWindowController_Actions.h"
 #import "SKLeftSideViewController.h"
+#import "SKMainWindowController_AskPages.h"
 #import "SKRightSideViewController.h"
 #import "SKMainToolbarController.h"
 #import "SKPDFView.h"
@@ -523,6 +524,8 @@
     if ([tv isEqual:leftSideController.thumbnailTableView]) {
         if (mwcFlags.updatingThumbnailSelection == 0) {
             NSInteger row = [leftSideController.thumbnailTableView selectedRow];
+            // picking a page of the document leaves Claude's page
+            [self hideAskWorkPageAnimating:NO];
             if ([self interactionMode] == SKPresentationMode) {
                 if (row != -1)
                     [presentationView setPage:[[pdfView document] pageAtIndex:row]];
@@ -544,6 +547,7 @@
     } else if ([tv isEqual:leftSideController.findTableView] ||
                [tv isEqual:leftSideController.groupedFindTableView]) {
         if (mwcFlags.updatingFindResults == 0) {
+            [self hideAskWorkPageAnimating:NO];
             searchResultIndex = 0;
             [self updateSearchResultHighlights];
             
@@ -1860,7 +1864,7 @@
         return [self interactionMode] != SKPresentationMode;
     } else if (action == @selector(changeLeftSidePaneState:)) {
         [menuItem setState:(SKLeftSidePaneState)mwcFlags.leftSidePaneState != (SKLeftSidePaneState)[menuItem tag] ? NSControlStateValueOff : [self displaysFindPane] == NO ? NSControlStateValueOn : NSControlStateValueMixed];
-        return (SKLeftSidePaneState)[menuItem tag] == SKSidePaneStateThumbnail || [[pdfView document] outlineRoot];
+        return (SKLeftSidePaneState)[menuItem tag] != SKSidePaneStateOutline || [[pdfView document] outlineRoot];
     } else if (action == @selector(changeRightSidePaneState:)) {
         [menuItem setState:mwcFlags.rightSidePaneState == (SKRightSidePaneState)[menuItem tag] ? NSControlStateValueOn : NSControlStateValueOff];
         return [self interactionMode] != SKPresentationMode;

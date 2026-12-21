@@ -22,6 +22,12 @@
 #import "SKAskClaudeClient.h"
 #import "SKAskPageImagePolicy.h"
 #import "SKAskPageRenderer.h"
+#import "SKAskPageSectionSplitter.h"
+#import "SKAskPageTypesetter.h"
+#import "SKAskWorkPage.h"
+
+NSNotificationName const SKAskSessionWorkPagesDidChangeNotification = @"SKAskSessionWorkPagesDidChangeNotification";
+NSString * const SKAskSessionWorkPageKey = @"SKAskSessionWorkPage";
 
 // Page images of one request, raw JPEG bytes (about 1.33 times that in the
 // base64 body). Six 1400-pixel pages are normally 1 to 3 MB; this only stops
@@ -110,6 +116,12 @@ static NSString *SKAskErrorSummary(NSError *error) {
     BOOL _deliveredUpdate;           // the delegate has seen part of this answer
     NSArray<NSNumber *> *_imagePageIndexes; // page images sent with this question (kept for retries)
     NSArray<NSString *> *_imagePageLabels;
+    BOOL _workPagesEnabled;          // this question's request lets Claude make pages
+    NSMutableArray<SKAskWorkPage *> *_answerWorkPages; // pages of the question in flight
+    BOOL _makingWorkPage;
+
+    NSMutableArray<SKAskWorkPage *> *_workPages;      // the whole conversation's
+    NSUInteger _workPageCount;                         // numbers pages, 1-based
     SKAskClaudeClient *_client;
     SKAskStreamAccumulator *_accumulator;
 
@@ -118,13 +130,15 @@ static NSString *SKAskErrorSummary(NSError *error) {
     NSUInteger _currentPageIndex;
 }
 
-@synthesize delegate = _delegate, state = _state, currentPageIndex = _currentPageIndex;
+@synthesize delegate = _delegate, state = _state, currentPageIndex = _currentPageIndex, makingWorkPage = _makingWorkPage;
 
 - (instancetype)initWithPDFDocument:(PDFDocument *)document {
     self = [super init];
     if (self) {
         _document = document;
         _answers = [[NSMutableArray alloc] init];
+        _workPages = [[NSMutableArray alloc] init];
+        _answerWorkPages = [[NSMutableArray alloc] init];
         _state = SKAskSessionStateIdle;
         _currentPageIndex = NSNotFound;
         _questionPageIndex = NSNotFound;
@@ -153,6 +167,7 @@ static NSString *SKAskErrorSummary(NSError *error) {
     [_answers removeAllObjects];
     _document = document;
     _currentPageIndex = NSNotFound;
+    [self removeAllWorkPages];
     [self setState:SKAskSessionStateIdle];
 }
 
@@ -170,6 +185,10 @@ static NSString *SKAskErrorSummary(NSError *error) {
 
 - (NSArray<SKAskAnswer *> *)answers {
     return [_answers copy];
+}
+
+- (NSArray<SKAskWorkPage *> *)workPages {
+    return [_workPages copy];
 }
 
 - (BOOL)isIndexing {
@@ -255,6 +274,7 @@ static NSString *SKAskErrorSummary(NSError *error) {
     NSAssert([NSThread isMainThread], @"SKAskSession is main thread only");
     [self cancelQuestion];
     [_answers removeAllObjects];
+    [self removeAllWorkPages];
     [self setState:SKAskSessionStateIdle];
 }
 
@@ -274,6 +294,10 @@ static NSString *SKAskErrorSummary(NSError *error) {
     _deliveredUpdate = NO;
     _imagePageIndexes = nil;
     _imagePageLabels = nil;
+    _workPagesEnabled = NO;
+    [_answerWorkPages removeAllObjects];
+    // callers set the state and so tell the delegate
+    _makingWorkPage = NO;
     [_client cancel];
     _client = nil;
     _accumulator = nil;
@@ -499,7 +523,9 @@ static NSString *SKAskErrorSummary(NSError *error) {
         return;
     NSString *model = [SKAskSettings model];
     NSError *error = nil;
-    NSData *body = [SKAskRequestBuilder requestDataForQuestion:question chunks:documentChunks previousAnswers:_answers model:model readerPageLabel:pageLabel pageImages:images error:&error];
+    SKAskWorkPagesMode workPagesMode = [SKAskSettings workPagesMode];
+    BOOL typesetterAvailable = workPagesMode != SKAskWorkPagesModeOff && [SKAskPageTypesetter isAvailable];
+    NSData *body = [SKAskRequestBuilder requestDataForQuestion:question chunks:documentChunks previousAnswers:_answers model:model readerPageLabel:pageLabel pageImages:images workPagesMode:workPagesMode typesetterAvailable:typesetterAvailable error:&error];
     if (body == nil) {
         [self failWithError:[SKAskErrors errorWithCode:SKAskErrorAPI
                                            description:NSLocalizedString(@"The question could not be sent.", @"Find and Ask error description")
@@ -522,6 +548,8 @@ static NSString *SKAskErrorSummary(NSError *error) {
     SKAskSessionLog(@"request body: model %@, %lu bytes", model, (unsigned long)[body length]);
     _imagePageIndexes = [indexes copy];
     _imagePageLabels = [labels copy];
+    _workPagesEnabled = typesetterAvailable && workPagesMode != SKAskWorkPagesModeOff;
+    SKAskSessionLog(@"work pages %@", _workPagesEnabled ? (workPagesMode == SKAskWorkPagesModeWhenAsked ? @"when asked" : @"automatic") : @"off");
     _requestBody = body;
     _documentChunks = documentChunks;
     [self startAttemptForGeneration:generation];
@@ -540,6 +568,8 @@ static NSString *SKAskErrorSummary(NSError *error) {
     _accumulator = [[SKAskStreamAccumulator alloc] initWithDocumentChunks:_documentChunks];
     [_accumulator setImagePageIndexes:_imagePageIndexes];
     [_accumulator setImagePageLabels:_imagePageLabels];
+    [_accumulator setSplitsWorkPages:_workPagesEnabled];
+    [_accumulator setWorkPages:_answerWorkPages];
     _client = [[SKAskClaudeClient alloc] init];
     SKAskClaudeClient *client = _client;
     [self setState:SKAskSessionStateWaiting];
@@ -573,6 +603,11 @@ static NSString *SKAskErrorSummary(NSError *error) {
         [self handleFailure:streamError generation:generation];
         return;
     }
+    if (_workPagesEnabled) {
+        [self updateWorkPagesForGeneration:generation];
+        if (generation != _generation)
+            return; // an observer or the delegate asked, cancelled or reset
+    }
     if (changed == NO)
         return;
 
@@ -605,8 +640,15 @@ static NSString *SKAskErrorSummary(NSError *error) {
         return;
     }
 
+    if (_workPagesEnabled) {
+        [self updateWorkPagesForGeneration:generation];
+        if (generation != _generation)
+            return;
+    }
     SKAskAnswer *answer = [_accumulator finalAnswerForQuestion:_currentQuestion];
     SKAskSessionLog(@"finished: %lu characters, %lu citations, stop %@", (unsigned long)[[answer text] length], (unsigned long)[[answer citations] count], [_accumulator stopReason]);
+    if (_workPagesEnabled)
+        SKAskSessionLog(@"work pages in reply: %lu, visible %lu characters, hidden %lu characters", (unsigned long)[[answer workPages] count], (unsigned long)[[answer text] length], (unsigned long)[_accumulator hiddenTextLength]);
     [_answers addObject:answer];
     [self cancelQuestion]; // clears the client and accumulator, bumps the generation
     NSUInteger after = _generation;
@@ -650,6 +692,70 @@ static NSString *SKAskErrorSummary(NSError *error) {
         if (strongSelf && generation == strongSelf->_generation && strongSelf->_client == nil)
             [strongSelf startAttemptForGeneration:generation];
     });
+}
+
+#pragma mark Work pages
+
+- (void)postWorkPagesDidChange:(SKAskWorkPage *)page {
+    NSDictionary *userInfo = page ? [NSDictionary dictionaryWithObject:page forKey:SKAskSessionWorkPageKey] : nil;
+    [[NSNotificationCenter defaultCenter] postNotificationName:SKAskSessionWorkPagesDidChangeNotification object:self userInfo:userInfo];
+}
+
+- (void)removeAllWorkPages {
+    _workPageCount = 0;
+    if ([_workPages count] == 0)
+        return;
+    [_workPages removeAllObjects];
+    SKAskSessionLog(@"work pages cleared");
+    [self postWorkPagesDidChange:nil];
+}
+
+- (void)setMakingWorkPage:(BOOL)flag {
+    if (_makingWorkPage == flag)
+        return;
+    _makingWorkPage = flag;
+    id <SKAskSessionDelegate> delegate = [self delegate];
+    if ([delegate respondsToSelector:@selector(askSessionDidChangeState:)])
+        [delegate askSessionDidChangeState:self];
+}
+
+// Pages for the sections closed since the last call; then the open-section
+// state. Each page is announced and typeset at once, while the rest of the
+// reply still streams. Every notification and delegate call can re-enter
+// the session, so the generation is checked after each.
+- (void)updateWorkPagesForGeneration:(NSUInteger)generation {
+    NSArray<SKAskPageSection *> *sections = [_accumulator pageSections];
+    while ([_answerWorkPages count] < [sections count]) {
+        SKAskPageSection *section = [sections objectAtIndex:[_answerWorkPages count]];
+        SKAskWorkPage *page = [[SKAskWorkPage alloc] initWithNumber:++_workPageCount title:[section title] ?: @"" content:[section content] question:_currentQuestion ?: @""];
+        [_answerWorkPages addObject:page];
+        [_workPages addObject:page];
+        [_accumulator setWorkPages:_answerWorkPages];
+        SKAskSessionLog(@"work page %lu made: title %lu characters, content %lu characters", (unsigned long)[page number], (unsigned long)[[page title] length], (unsigned long)[[page content] length]);
+        [self typesetWorkPage:page];
+        [self postWorkPagesDidChange:page];
+        if (generation != _generation)
+            return;
+    }
+    [self setMakingWorkPage:[_accumulator isInPageSection]];
+}
+
+- (void)typesetWorkPage:(SKAskWorkPage *)page {
+    __weak SKAskSession *weakSelf = self;
+    NSDate *start = [NSDate date];
+    [SKAskPageTypesetter typesetTitle:[page title] content:[page content] completionHandler:^(NSData *PDFData, NSError *error) {
+        if ([PDFData length] > 0)
+            [page markReadyWithPDFData:PDFData];
+        else
+            [page markFailedWithError:error];
+        SKAskSessionLog(@"work page %lu %@ in %.2f s (%lu bytes)%@", (unsigned long)[page number],
+                        [page state] == SKAskWorkPageStateReady ? @"ready" : @"failed", -[start timeIntervalSinceNow],
+                        (unsigned long)[[page PDFData] length], error ? [@" error " stringByAppendingString:SKAskErrorSummary(error)] : @"");
+        SKAskSession *strongSelf = weakSelf;
+        // a page of a conversation that was reset since is nobody's business
+        if (strongSelf && [strongSelf->_workPages containsObject:page])
+            [strongSelf postWorkPagesDidChange:page];
+    }];
 }
 
 @end

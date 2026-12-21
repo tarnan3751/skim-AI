@@ -1,0 +1,327 @@
+//
+//  SKMainWindowController_AskPages.m
+//  Skim - Find and Ask
+//
+//  Part of the Find and Ask addition to Skim. Distributed under the same
+//  BSD license as Skim; see the LICENSE file.
+//
+
+#import "SKMainWindowController_AskPages.h"
+#import <Quartz/Quartz.h>
+#import "SKLeftSideViewController.h"
+#import "SKFindAskController.h"
+#import "SKFindController.h"
+#import "SKAskSession.h"
+#import "SKAskWorkPage.h"
+#import "NSView_SKExtensions.h"
+#import "NSWindow_SKExtensions.h"
+
+#define OVERLAY_FADE_DURATION 0.25
+// Keeps the overlay's top below the title bar and the bars over the PDF:
+// below 490 (the bar's answer height) and 500 (the window holding its size),
+// so it can move the overlay but never the window.
+#define OVERLAY_BELOW_BARS_PRIORITY 480.0
+
+// SKFindAskController's answer panel (SKAskAnswerArea), also while it is
+// hidden with height 0, when -answerView is nil
+static NSString * const SKAskAnswerAreaIdentifier = @"SKAskAnswerArea";
+
+static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier) {
+    if ([[view identifier] isEqualToString:identifier])
+        return view;
+    for (NSView *subview in [view subviews]) {
+        NSView *found = SKAskDescendantWithIdentifier(subview, identifier);
+        if (found)
+            return found;
+    }
+    return nil;
+}
+
+@implementation SKMainWindowController (SKAskPages)
+
+@dynamic displayedAskWorkPage;
+
+#pragma mark Helpers
+
+- (NSArray<SKAskWorkPage *> *)askWorkPages {
+    return findAskController ? [[findAskController session] workPages] : @[];
+}
+
+- (BOOL)isFindAskBarVisible {
+    return findAskController && [findAskController isViewLoaded] && [[findAskController view] window] != nil;
+}
+
+- (NSSplitViewItem *)leftSidePaneItem {
+    return [[splitViewController splitViewItems] firstObject];
+}
+
+- (BOOL)mayAnimateAroundBar {
+    return mwcFlags.isAnimatingFindBar == 0 && pendingTopBarController == nil;
+}
+
+// Our own opening and closing, told apart from the reader's in -askPagesLeftSidePaneDidShowOrHide
+- (void)setLeftSidePaneCollapsedForAsk:(BOOL)collapsed animate:(BOOL)animate {
+    NSSplitViewItem *item = [self leftSidePaneItem];
+    if (item == nil || [item isCollapsed] == collapsed)
+        return;
+    mwcFlags.isChangingLeftSidePaneForAsk = 1;
+    if (animate && [NSView shouldShowSlideAnimation])
+        [[item animator] setCollapsed:collapsed];
+    else
+        [item setCollapsed:collapsed];
+    mwcFlags.isChangingLeftSidePaneForAsk = 0;
+}
+
+// Opens a closed pane; if the chat is showing, closing the chat closes it again.
+- (void)openLeftSidePaneForAskAnimate:(BOOL)animate {
+    if ([self interactionMode] == SKPresentationMode || [[self leftSidePaneItem] isCollapsed] == NO)
+        return;
+    [self setLeftSidePaneCollapsedForAsk:NO animate:animate && [self mayAnimateAroundBar] && [self hasOverview] == NO];
+    if ([self isFindAskBarVisible])
+        mwcFlags.askOpenedLeftSidePane = 1;
+}
+
+// Shows the tab, unless the find pane has the pane for search results: then
+// the tab comes back when the search is cleared, as the other tabs do.
+- (void)showAskPagesTabUnlessSearching {
+    if ([self displaysFindPane]) {
+        [self willChangeValueForKey:@"leftSidePaneState"];
+        mwcFlags.leftSidePaneState = SKSidePaneStateAskPages;
+        [self didChangeValueForKey:@"leftSidePaneState"];
+    } else {
+        [self setLeftSidePaneState:SKSidePaneStateAskPages];
+    }
+}
+
+#pragma mark API
+
+- (void)selectAskPagesTab {
+    if ([self interactionMode] == SKPresentationMode)
+        return;
+    [self openLeftSidePaneForAskAnimate:YES];
+    [self setLeftSidePaneState:SKSidePaneStateAskPages];
+}
+
+- (SKAskWorkPage *)displayedAskWorkPage {
+    return [askPageOverlay superview] ? [askPageOverlay page] : nil;
+}
+
+- (void)showAskWorkPage:(SKAskWorkPage *)page {
+    if (page == nil)
+        return;
+    if ([self interactionMode] == SKPresentationMode) {
+        NSBeep();
+        return;
+    }
+    if ([self hasOverview]) {
+        [self hideOverviewWithCompletionHandler:^{
+            [self showAskWorkPage:page];
+        }];
+        return;
+    }
+
+    if (askPageOverlay == nil) {
+        askPageOverlay = [[SKAskPageOverlayView alloc] initWithFrame:[[pdfSplitViewController view] frame]];
+        [askPageOverlay setTranslatesAutoresizingMaskIntoConstraints:NO];
+        [askPageOverlay setDelegate:self];
+    }
+    [askPageOverlay setPage:page];
+
+    if ([askPageOverlay superview] == nil) {
+        NSView *pdfArea = [pdfSplitViewController view];
+        NSView *hostView = [pdfArea superview];
+        NSView *barView = nil;
+        if ([self isFindAskBarVisible] && [[findAskController view] superview] == hostView)
+            barView = [findAskController view];
+        else if ([findController isViewLoaded] && [[findController view] superview] == hostView)
+            barView = [findController view];
+
+        if ([NSView shouldShowFadeAnimation] && [self mayAnimateAroundBar]) {
+            CATransition *transition = [CATransition animation];
+            [transition setDuration:OVERLAY_FADE_DURATION];
+            [transition setTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionDefault]];
+            [[hostView layer] addAnimation:transition forKey:@"askPageOverlay"];
+        }
+
+        [askPageOverlay setFrame:[pdfArea frame]];
+        // under the bars, whose answer panel and buttons stay on top and usable
+        if (barView)
+            [hostView addSubview:askPageOverlay positioned:NSWindowBelow relativeTo:barView];
+        else
+            [hostView addSubview:askPageOverlay positioned:NSWindowAbove relativeTo:pdfArea];
+
+        // Left, right and bottom are the PDF area's. The top is the PDF area's
+        // too, except where the title bar or a bar covers the PDF (a full size
+        // content view, the answer panel): there the bar constraints hold it lower.
+        NSLayoutConstraint *atTopConstraint = [[askPageOverlay topAnchor] constraintEqualToAnchor:[pdfArea topAnchor]];
+        [atTopConstraint setPriority:NSLayoutPriorityDefaultLow];
+        [NSLayoutConstraint activateConstraints:@[
+            [[askPageOverlay leadingAnchor] constraintEqualToAnchor:[pdfArea leadingAnchor]],
+            [[pdfArea trailingAnchor] constraintEqualToAnchor:[askPageOverlay trailingAnchor]],
+            [[pdfArea bottomAnchor] constraintEqualToAnchor:[askPageOverlay bottomAnchor]],
+            [[askPageOverlay topAnchor] constraintGreaterThanOrEqualToAnchor:[pdfArea topAnchor]],
+            atTopConstraint]];
+        [self askPagesTopBarsDidChange];
+        [[self window] recalculateKeyViewLoop];
+    }
+
+    [[self window] makeFirstResponder:[askPageOverlay preferredFirstResponder]];
+
+    [leftSideController.askPagesListController selectPage:page];
+    if ([self leftSidePaneIsOpen])
+        [self showAskPagesTabUnlessSearching];
+}
+
+- (void)hideAskWorkPage {
+    [self hideAskWorkPageAnimating:YES];
+}
+
+- (void)hideAskWorkPageAnimating:(BOOL)animate {
+    NSView *hostView = [askPageOverlay superview];
+    if (hostView == nil)
+        return;
+    NSWindow *window = [self window];
+    BOOL hadFocus = [window firstResponderIsDescendantOf:askPageOverlay];
+
+    if (animate && [NSView shouldShowFadeAnimation] && [self mayAnimateAroundBar]) {
+        CATransition *transition = [CATransition animation];
+        [transition setDuration:OVERLAY_FADE_DURATION];
+        [transition setTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionDefault]];
+        [[hostView layer] addAnimation:transition forKey:@"askPageOverlay"];
+    }
+
+    if (askPageOverlayBarConstraints) {
+        [NSLayoutConstraint deactivateConstraints:askPageOverlayBarConstraints];
+        askPageOverlayBarConstraints = nil;
+    }
+    [askPageOverlay removeFromSuperview];
+    // let go of the typeset document; the page itself stays in the list
+    [askPageOverlay setPage:nil];
+    if (hadFocus)
+        [window makeFirstResponder:pdfView];
+    [window recalculateKeyViewLoop];
+}
+
+#pragma mark Hooks for SKMainWindowController
+
+- (void)askPagesDidCreateFindAskController {
+    SKAskSession *session = [findAskController session];
+    if (session == nil)
+        return;
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleAskWorkPagesDidChangeNotification:) name:SKAskSessionWorkPagesDidChangeNotification object:session];
+    [leftSideController.askPagesListController setPages:[session workPages]];
+}
+
+- (void)askPagesFindAskBarWillShow {
+    if ([self interactionMode] == SKPresentationMode)
+        return;
+    if ([[self leftSidePaneItem] isCollapsed]) {
+        // without animation: the bar is about to slide in, and one animation at a time
+        [self setLeftSidePaneCollapsedForAsk:NO animate:NO];
+        mwcFlags.askOpenedLeftSidePane = 1;
+    } else {
+        // the reader's pane: closing the chat leaves it alone
+        mwcFlags.askOpenedLeftSidePane = 0;
+    }
+}
+
+- (void)askPagesFindAskBarDidHideAllowingAnimation:(BOOL)allowAnimation {
+    // the shortcut was pressed during the slide out: the bar comes right back
+    if (pendingTopBarController == findAskController)
+        return;
+    if (mwcFlags.askOpenedLeftSidePane == 0)
+        return;
+    mwcFlags.askOpenedLeftSidePane = 0;
+    if ([self interactionMode] == SKPresentationMode)
+        return;
+    [self setLeftSidePaneCollapsedForAsk:YES animate:allowAnimation && [self mayAnimateAroundBar] && [self hasOverview] == NO];
+}
+
+- (void)askPagesTopBarsDidChange {
+    if (askPageOverlayBarConstraints) {
+        [NSLayoutConstraint deactivateConstraints:askPageOverlayBarConstraints];
+        askPageOverlayBarConstraints = nil;
+    }
+    if ([askPageOverlay superview] == nil)
+        return;
+
+    NSMutableArray<NSLayoutYAxisAnchor *> *anchors = [NSMutableArray array];
+    // with a full size content view the PDF area starts under the title bar
+    id contentLayoutGuide = [[self window] contentLayoutGuide];
+    if (contentLayoutGuide)
+        [anchors addObject:[contentLayoutGuide topAnchor]];
+    if ([self isFindAskBarVisible]) {
+        [anchors addObject:[[findAskController stripView] bottomAnchor]];
+        NSView *answerArea = SKAskDescendantWithIdentifier([findAskController view], SKAskAnswerAreaIdentifier);
+        if (answerArea)
+            [anchors addObject:[answerArea bottomAnchor]];
+    }
+    if ([findController isViewLoaded] && [[findController view] window])
+        [anchors addObject:[[findController view] bottomAnchor]];
+
+    NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray array];
+    for (NSLayoutYAxisAnchor *anchor in anchors) {
+        NSLayoutConstraint *constraint = [[askPageOverlay topAnchor] constraintGreaterThanOrEqualToAnchor:anchor];
+        [constraint setPriority:OVERLAY_BELOW_BARS_PRIORITY];
+        [constraints addObject:constraint];
+    }
+    [NSLayoutConstraint activateConstraints:constraints];
+    askPageOverlayBarConstraints = constraints;
+}
+
+- (void)askPagesLeftSidePaneDidShowOrHide {
+    if (mwcFlags.isChangingLeftSidePaneForAsk)
+        return;
+    // the reader (or full screen) closed the pane: it is no longer ours to close
+    if ([[self leftSidePaneItem] isCollapsed])
+        mwcFlags.askOpenedLeftSidePane = 0;
+}
+
+#pragma mark Notifications
+
+- (void)handleAskWorkPagesDidChangeNotification:(NSNotification *)notification {
+    SKAskPagesListController *listController = leftSideController.askPagesListController;
+    SKAskWorkPage *page = [[notification userInfo] objectForKey:SKAskSessionWorkPageKey];
+    NSArray<SKAskWorkPage *> *pages = [self askWorkPages];
+    BOOL isNew = page && [[listController pages] indexOfObjectIdenticalTo:page] == NSNotFound && [pages indexOfObjectIdenticalTo:page] != NSNotFound;
+
+    [listController setPages:pages];
+    if (page && isNew == NO)
+        [listController pageDidChange:page];
+
+    SKAskWorkPage *displayedPage = [self displayedAskWorkPage];
+    if (displayedPage) {
+        if ([pages indexOfObjectIdenticalTo:displayedPage] == NSNotFound)
+            [self hideAskWorkPageAnimating:NO];
+        else if (displayedPage == page)
+            [askPageOverlay setPage:page];
+    }
+
+    // a new page is shown in the list, not opened: the reader may be reading the answer
+    if (isNew && [self interactionMode] != SKPresentationMode) {
+        if ([self isFindAskBarVisible])
+            [self openLeftSidePaneForAskAnimate:YES];
+        [self showAskPagesTabUnlessSearching];
+        [listController selectPage:page];
+    }
+}
+
+#pragma mark SKAskPagesListControllerDelegate
+
+- (void)askPagesListController:(SKAskPagesListController *)controller activatePage:(SKAskWorkPage *)page {
+    [self showAskWorkPage:page];
+}
+
+#pragma mark SKAskPageOverlayViewDelegate
+
+- (void)askPageOverlayViewDidClose:(SKAskPageOverlayView *)overlayView {
+    [self hideAskWorkPageAnimating:YES];
+}
+
+#pragma mark SKFindAskControllerDelegate
+
+- (void)findAskController:(SKFindAskController *)controller showWorkPage:(SKAskWorkPage *)page {
+    [self showAskWorkPage:page];
+}
+
+@end

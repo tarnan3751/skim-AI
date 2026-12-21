@@ -182,6 +182,7 @@ extern NSImageName const SKImageNameNoteViewAdorn;
 extern NSImageName const SKImageNameSnapshotViewAdorn;
 extern NSImageName const SKImageNameFindViewAdorn;
 extern NSImageName const SKImageNameGroupedFindViewAdorn;
+extern NSImageName const SKImageNameAskPagesViewAdorn;
 extern NSImageName const SKImageNameTextToolAdorn;
 extern NSImageName const SKImageNameInkToolAdorn;
 

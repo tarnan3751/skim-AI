@@ -39,6 +39,7 @@
 #import "SKMainWindowController_Actions.h"
 #import "SKMainWindowController_FullScreen.h"
 #import "SKLeftSideViewController.h"
+#import "SKMainWindowController_AskPages.h"
 #import "SKRightSideViewController.h"
 #import "SKMainToolbarController.h"
 #import <Quartz/Quartz.h>
@@ -241,6 +242,7 @@
 }
 
 - (void)goToSelectedOutlineItem:(id)sender {
+    [self hideAskWorkPageAnimating:NO];
     PDFOutline *outlineItem = [leftSideController.tocOutlineView itemAtRow:[leftSideController.tocOutlineView selectedRow]];
     mwcFlags.updatingOutlineSelection = 1;
     if ([outlineItem action])
@@ -868,7 +870,7 @@
             [pdfDoc beginFindString:[sender stringValue] withOptions:options];
         }
         if ([self displaysFindPane] == NO)
-            [leftSideController displayTableAtIndex:2 + mwcFlags.findPaneState animate:YES];
+            [leftSideController displayTableAtIndex:SKLeftSideFindTableIndex + mwcFlags.findPaneState animate:YES];
         
         NSPasteboard *findPboard = [NSPasteboard pasteboardWithName:NSPasteboardNameFind];
         [findPboard clearContents];
@@ -1334,6 +1336,8 @@
 - (void)cancelOperation:(id)sender {
     if ([self hasOverview])
         [self hideOverviewAnimating:YES];
+    else if ([self displayedAskWorkPage])
+        [self hideAskWorkPage];
     else if ([self canExitPresentation])
         [self exitPresentation];
     else if ([self canExitFullscreen])

@@ -84,6 +84,79 @@
 
 @end
 
+#pragma mark - SKAskResizeHandle
+
+#define RESIZE_HANDLE_HEIGHT 6.0
+#define GRIP_WIDTH           36.0
+#define GRIP_HEIGHT          3.0
+
+@implementation SKAskResizeHandle {
+    CGFloat dragStartY;
+    BOOL dragging;
+}
+
+@synthesize delegate, dragging;
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        [self setAccessibilityElement:YES];
+        [self setAccessibilityRole:NSAccessibilitySplitterRole];
+        [self setAccessibilityLabel:NSLocalizedString(@"answer height", @"Accessibility description")];
+        [self setToolTip:NSLocalizedString(@"Drag to make the answer taller or shorter. Double-click for the standard height.", @"Tool tip message")];
+    }
+    return self;
+}
+
+// A transparent view in a full size content window could otherwise let a
+// drag move the window; this drag only ever changes the panel's height.
+- (BOOL)mouseDownCanMoveWindow {
+    return NO;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    return YES;
+}
+
+- (void)resetCursorRects {
+    [self addCursorRect:[self bounds] cursor:[NSCursor resizeUpDownCursor]];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect bounds = [self bounds];
+    NSRect grip = NSMakeRect(floor(NSMidX(bounds) - 0.5 * GRIP_WIDTH), floor(NSMidY(bounds) - 0.5 * GRIP_HEIGHT), GRIP_WIDTH, GRIP_HEIGHT);
+    [[NSColor tertiaryLabelColor] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:grip xRadius:0.5 * GRIP_HEIGHT yRadius:0.5 * GRIP_HEIGHT] fill];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    if ([event clickCount] == 2) {
+        dragging = NO;
+        [delegate resizeHandleWasDoubleClicked:self];
+        return;
+    }
+    dragStartY = [event locationInWindow].y;
+    dragging = NO;
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (dragging == NO) {
+        dragging = YES;
+        [delegate resizeHandleDidBeginDragging:self];
+    }
+    // window coordinates grow upward, so moving the mouse down makes the panel taller
+    [delegate resizeHandle:self didDragByDistance:dragStartY - [event locationInWindow].y];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    if (dragging) {
+        dragging = NO;
+        [delegate resizeHandleDidEndDragging:self];
+    }
+}
+
+@end
+
 #pragma mark - SKAskAnswerAreaView
 
 @implementation SKAskAnswerAreaView {
@@ -92,9 +165,10 @@
     NSScrollView *scrollView;
     SKAskAnswerTextView *textView;
     NSTextStorage *textStorage;
+    SKAskResizeHandle *resizeHandle;
 }
 
-@synthesize scrollView, textView, textStorage;
+@synthesize scrollView, textView, textStorage, resizeHandle;
 @dynamic scrolledToBottom;
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
@@ -177,6 +251,17 @@
         [constraints addObject:[[self trailingAnchor] constraintEqualToAnchor:[separatorView trailingAnchor]]];
         [constraints addObject:[[self bottomAnchor] constraintEqualToAnchor:[separatorView bottomAnchor]]];
         [constraints addObject:[[separatorView heightAnchor] constraintEqualToConstant:SEPARATOR_WIDTH]];
+
+        // on top of everything, over the separator; like the separator it has
+        // no top constraint, so a panel shorter than it is still satisfiable
+        resizeHandle = [[SKAskResizeHandle alloc] initWithFrame:NSMakeRect(0.0, 0.0, NSWidth(bounds), RESIZE_HANDLE_HEIGHT)];
+        [resizeHandle setTranslatesAutoresizingMaskIntoConstraints:NO];
+        [resizeHandle setIdentifier:@"SKAskResizeHandle"];
+        [self addSubview:resizeHandle];
+        [constraints addObject:[[resizeHandle leadingAnchor] constraintEqualToAnchor:[self leadingAnchor]]];
+        [constraints addObject:[[self trailingAnchor] constraintEqualToAnchor:[resizeHandle trailingAnchor]]];
+        [constraints addObject:[[self bottomAnchor] constraintEqualToAnchor:[resizeHandle bottomAnchor]]];
+        [constraints addObject:[[resizeHandle heightAnchor] constraintEqualToConstant:RESIZE_HANDLE_HEIGHT]];
         [NSLayoutConstraint activateConstraints:constraints];
     }
     return self;

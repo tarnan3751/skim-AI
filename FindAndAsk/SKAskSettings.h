@@ -23,6 +23,20 @@ typedef NS_ENUM(NSInteger, SKAskPageImagesMode) {
 };
 extern NSString * const SKAskPageImagesModeKey;   // NSNumber in user defaults, @"SKAskPageImagesMode"
 
+/// Whether Claude may make pages (the show_page tool, see SKAskWorkPage).
+typedef NS_ENUM(NSInteger, SKAskWorkPagesMode) {
+    SKAskWorkPagesModeAutomatic = 0,   // when asked, or when the answer clearly needs a figure or a worked derivation
+    SKAskWorkPagesModeWhenAsked,       // only when the reader asks for one
+    SKAskWorkPagesModeOff              // Claude is not told about pages and earlier pages are taken out of the history: the request is exactly the round-3 request
+};
+extern NSString * const SKAskWorkPagesModeKey;          // @"SKAskWorkPagesMode"
+
+/// The answer area's height cap, as a fraction of the content height.
+extern NSString * const SKAskAnswerHeightFractionKey;   // @"SKAskAnswerHeightFraction"
+extern const double SKAskDefaultAnswerHeightFraction;   // 0.18
+extern const double SKAskMinimumAnswerHeightFraction;   // 0.08
+extern const double SKAskMaximumAnswerHeightFraction;   // 0.70
+
 /// Posted on the main thread when the stored API key is added, changed or removed.
 extern NSNotificationName const SKAskAPIKeyDidChangeNotification;
 
@@ -49,6 +63,13 @@ extern NSNotificationName const SKAskAPIKeyDidChangeNotification;
 /// Automatic when unset or out of range.
 + (SKAskPageImagesMode)pageImagesMode;
 + (void)setPageImagesMode:(SKAskPageImagesMode)mode;
+
+/// Automatic when unset or out of range.
++ (SKAskWorkPagesMode)workPagesMode;
++ (void)setWorkPagesMode:(SKAskWorkPagesMode)mode;
+
++ (double)answerHeightFraction;                         // default when unset; always clamped
++ (void)setAnswerHeightFraction:(double)fraction;       // clamped; pass 0 to go back to the default
 
 /// Tokens of document text to send with each question.
 + (NSUInteger)contextTokenBudget;

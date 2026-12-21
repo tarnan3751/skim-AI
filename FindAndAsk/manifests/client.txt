@@ -28,3 +28,13 @@ FindAndAsk/Tests/SKAskStreamAccumulatorTests.m  test
 FindAndAsk/Tests/SKAskStreamErrorTests.m        test
 FindAndAsk/Tests/SKAskRetryPolicyTests.m        test
 FindAndAsk/Tests/SKAskPageImageTests.m          test
+# round 4: pages Claude makes
+FindAndAsk/SKAskWorkPage.m                       source pure
+FindAndAsk/SKAskPageSectionSplitter.h            header
+FindAndAsk/SKAskPageSectionSplitter.m            source pure
+FindAndAsk/Tests/SKAskPageSectionSplitterTests.m test
+FindAndAsk/Tests/SKAskWorkPagesTests.m           test
+FindAndAsk/SKAskPageTypesetter.m                 source
+# the web bundle the typesetter renders with (KaTeX, marked, DOMPurify): copied whole into Resources/PageKit
+FindAndAsk/PageKit                               resource
+framework WebKit

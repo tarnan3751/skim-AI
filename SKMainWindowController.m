@@ -108,6 +108,7 @@
 #import "SKBookmark.h"
 #import "SKApplication.h"
 #import "SKAskAnswer.h"
+#import "SKMainWindowController_AskPages.h"
 
 #define MULTIPLICATION_SIGN_CHARACTER (unichar)0x00d7
 
@@ -310,6 +311,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     [findController setDelegate:nil];
     [findAskController setDelegate:nil];
     [findAskController invalidate];
+    [askPageOverlay setDelegate:nil];
     [pdfView setDelegate:nil]; // this cleans up the pdfview
     [[pdfView document] setDelegate:nil];
     [noteTypeSheetController setDelegate:nil];
@@ -890,7 +892,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     }
     
     // handle the case as above where the outline has disappeared in a reload situation
-    if (nil == outlineRoot)
+    if (nil == outlineRoot && mwcFlags.leftSidePaneState != SKSidePaneStateAskPages)
         [self setLeftSidePaneState:SKSidePaneStateThumbnail];
 
     [leftSideController.button setEnabled:outlineRoot != nil forSegment:SKSidePaneStateOutline];
@@ -1371,13 +1373,13 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     if (mwcFlags.findPaneState != newFindPaneState) {
         mwcFlags.findPaneState = newFindPaneState;
         
-        [leftSideController displayTableAtIndex:2 + mwcFlags.findPaneState];
+        [leftSideController displayTableAtIndex:SKLeftSideFindTableIndex + mwcFlags.findPaneState];
         searchResultIndex = 0;
         [self updateSearchResultHighlights];
         
     } else if ([self displaysFindPane] == NO) {
         
-        [leftSideController displayTableAtIndex:2 + mwcFlags.findPaneState];
+        [leftSideController displayTableAtIndex:SKLeftSideFindTableIndex + mwcFlags.findPaneState];
     }
 }
 
@@ -1645,6 +1647,8 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     if ([overviewView window])
         return;
     
+    [self hideAskWorkPageAnimating:NO];
+    
     if (overviewView == nil) {
         overviewView  = [[SKOverviewView alloc] init];
         NSScrollView *scrollView = [[NSScrollView alloc] init];
@@ -1795,6 +1799,8 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
         return YES;
     }
     
+    [self hideAskWorkPageAnimating:NO];
+    
     PDFSelection *sel = [pdfView currentSelection];
     NSUInteger pageIndex = [[pdfView currentPage] pageIndex];
     NSInteger options = 0;
@@ -1858,6 +1864,10 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     if (contentView == nil)
         return NO;
     
+    // closing the chat closes its page; not animated, the bar is about to move
+    if (isAskBar)
+        [self hideAskWorkPageAnimating:NO];
+    
     if ([window firstResponderIsDescendantOf:findBar])
         [window makeFirstResponder:pdfView];
     
@@ -1865,6 +1875,9 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
         if (isAskBar)
             [findAskController willRemoveFindAskBarAnimating:NO];
         [findBar removeFromSuperview];
+        [self askPagesTopBarsDidChange];
+        if (isAskBar)
+            [self askPagesFindAskBarDidHideAllowingAnimation:NO];
         return YES;
     }
     
@@ -1893,6 +1906,9 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
                 [window recalculateKeyViewLoop];
                 
                 mwcFlags.isAnimatingFindBar = NO;
+                [self askPagesTopBarsDidChange];
+                if (isAskBar)
+                    [self askPagesFindAskBarDidHideAllowingAnimation:YES];
                 [self showPendingTopBarController];
             }];
     } else {
@@ -1902,6 +1918,9 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
         [findBarTopConstraint setActive:YES];
         [contentView layoutSubtreeIfNeeded];
         [window recalculateKeyViewLoop];
+        [self askPagesTopBarsDidChange];
+        if (isAskBar)
+            [self askPagesFindAskBarDidHideAllowingAnimation:YES];
     }
     
     return YES;
@@ -1934,6 +1953,10 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
                 return;
         }
         
+        // the chat brings the contents pane, where Claude's Pages are
+        if (isAskBar)
+            [self askPagesFindAskBarWillShow];
+        
         BOOL animate = swapping == NO && [NSView shouldShowSlideAnimation];
         CGFloat barHeight = [self heightOfTopBarController:barController];
         NSLayoutConstraint *barTopConstraint = isAskBar ? [findAskController topConstraint] : [findController topConstraint];
@@ -1953,6 +1976,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
             [[[[pdfSplitViewController view] topAnchor] constraintEqualToAnchor:[barBottomView bottomAnchor]] setActive:YES];
         }
         findBarTopConstraint = [constraints objectAtIndex:2];
+        [self askPagesTopBarsDidChange];
         [centerContentView layoutSubtreeIfNeeded];
         
         if (isAskBar)
@@ -2022,6 +2046,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     if (findAskController == nil) {
         findAskController = [[SKFindAskController alloc] initWithPDFDocument:[pdfView document]];
         [findAskController setDelegate:self];
+        [self askPagesDidCreateFindAskController];
     }
     
     [self showTopBarController:findAskController];
@@ -2044,6 +2069,9 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
         }];
         return;
     }
+    
+    // the reader goes back to the document; the reveal below happens under the fade
+    [self hideAskWorkPageAnimating:YES];
     
     PDFDocument *pdfDoc = [pdfView document];
     NSUInteger pageIndex = [citation pageIndex];
@@ -2899,6 +2927,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
                 [[self window] makeFirstResponder:pdfView];
         } else if ([item viewController] == leftSideController) {
             [toolbarController leftSidePaneDidShowOrHide:[item isCollapsed] == NO];
+            [self askPagesLeftSidePaneDidShowOrHide];
         } else if ([item viewController] == rightSideController) {
             [toolbarController rightSidePaneDidShowOrHide:[item isCollapsed] == NO];
         }
