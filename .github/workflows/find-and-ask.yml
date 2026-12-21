@@ -88,11 +88,18 @@ jobs:
             exit $status
           fi
           grep -cE ': warning: ' "$LOG" | sed 's/^/warnings: /' || true
+          echo "---------- warnings in Find and Ask code ----------"
+          grep -E ': warning: ' "$LOG" \
+            | grep -E '(/FindAndAsk/|[Ff]indAsk|TopBarController|SKAsk)' \
+            | sed "s#$GITHUB_WORKSPACE/##" | sort -u | head -150 || true
 
       - name: Make the "Skim (Find and Ask)" app
         id: app
         run: |
-          APP=$(sh FindAndAsk/tools/make-fork-build.sh "$BUILD_DIR/Release/Skim.app" | tail -1)
+          set -o pipefail
+          sh FindAndAsk/tools/make-fork-build.sh "$BUILD_DIR/Release/Skim.app" 2>&1 | tee "$LOG_DIR/fork-build.log"
+          APP=$(tail -1 "$LOG_DIR/fork-build.log")
+          test -d "$APP"
           echo "path=$APP" >> "$GITHUB_OUTPUT"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist"

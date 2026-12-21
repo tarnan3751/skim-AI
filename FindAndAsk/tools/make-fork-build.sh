@@ -15,9 +15,11 @@
 #    - Sparkle: SUFeedURL removed and SUEnableAutomaticChecks = NO, so the
 #      app never checks the official feed or replaces itself with official
 #      Skim;
-#    - the modified bundles are re-signed ad hoc, keeping their entitlements,
-#      flags and hardened-runtime setting; nested frameworks keep the
-#      signatures Xcode gave them;
+#    - everything is re-signed ad hoc from the inside out (frameworks, the
+#      Spotlight importer, plug-ins, extensions, tools, then the app), keeping
+#      each item's entitlements, flags and hardened-runtime setting. The
+#      nested items need it too: the build strips the frameworks' headers
+#      after Xcode signed them, which breaks their seals;
 #    - the bundle is renamed "Skim (Find and Ask).app" so dragging it to
 #      /Applications does not replace an installed official Skim.app.
 #
@@ -42,8 +44,14 @@ set_key() { # plist key type value
     fi
 }
 
-resign() { # bundle
+resign() { # bundle; does nothing if it does not exist
+    [ -e "$1" ] || return 0
     codesign --force --sign - --preserve-metadata=entitlements,flags,runtime "$1"
+}
+
+resign_tool() { # executable identifier; does nothing if it does not exist
+    [ -e "$1" ] || return 0
+    codesign --force --sign - --preserve-metadata=entitlements,flags,runtime -i "$2" "$1"
 }
 
 INFO="$APP/Contents/Info.plist"
@@ -53,6 +61,34 @@ set_key "$INFO" CFBundleIdentifier string "$BUNDLE_ID"
 set_key "$INFO" CFBundleDisplayName string "$DISPLAY_NAME"
 "$PB" -c "Delete :SUFeedURL" "$INFO" 2>/dev/null || true
 set_key "$INFO" SUEnableAutomaticChecks bool false
+
+CONTENTS="$APP/Contents"
+
+# Nested code first, innermost first (the order of Skim's own codesign_skim.sh).
+for FRAMEWORK in "$CONTENTS"/Frameworks/*.framework; do
+    [ -d "$FRAMEWORK" ] || continue
+    CURRENT="$FRAMEWORK/Versions/Current"
+    for XPC in "$CURRENT"/XPCServices/*.xpc; do
+        resign "$XPC"
+    done
+    resign_tool "$CURRENT/Autoupdate" org.sparkle-project.Sparkle.Autoupdate
+    resign "$CURRENT/Updater.app"
+    resign "$FRAMEWORK"
+done
+
+IMPORTER="$CONTENTS/Library/Spotlight/SkimImporter.mdimporter"
+for FRAMEWORK in "$IMPORTER"/Contents/Frameworks/*.framework; do
+    resign "$FRAMEWORK"
+done
+resign "$IMPORTER"
+resign "$CONTENTS/Library/QuickLook/Skim.qlgenerator"
+
+for PLUGIN in "$CONTENTS"/PlugIns/*.plugin; do
+    resign "$PLUGIN"
+done
+
+resign_tool "$CONTENTS/SharedSupport/skimnotes" net.sourceforge.skim-app.tool.skimnotes
+resign_tool "$CONTENTS/SharedSupport/skimpdf" net.sourceforge.skim-app.tool.skimpdf
 
 # App extensions: ids must start with the containing app's id.
 for EXT in "$APP"/Contents/PlugIns/*.appex; do
