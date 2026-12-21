@@ -157,8 +157,8 @@ them under the answer as links.
 
 ```
 SKAskContainerView "SKAskBar"         Auto Layout; pinned at the top by SKMainWindowController
-├─ SKTopBarView "SKAskStrip"          fixed 36 high, like FindBar.xib
-│     field, spinner, Ask/Stop, options pull-down, Done
+├─ SKTopBarView "SKAskStrip"          the Find bar's own strip, loaded from FindBar.xib
+│     status label (+ small spinner), field "Ask", one-segment ask/stop, Done
 ├─ SKAskAnswerAreaView "SKAskAnswerArea"   sibling below the strip; hidden when empty
 │     scroll view with the transcript text view, bottom separator
 └─ shadow view                        4 points, ignores clicks
@@ -197,17 +197,29 @@ SKAskContainerView "SKAskBar"         Auto Layout; pinned at the top by SKMainWi
 - Hiding or swapping the bar does not stop an answer; it keeps streaming and
   is there when the bar comes back. A stopped answer keeps its text and
   offers "Ask Again".
-- The options pull-down (and the field's magnifier menu) offer Copy Answer,
-  New Conversation, the model choice, Page Images, Claude's Pages and
-  "Set API Key…".
+- The strip is a twin of the Find bar, not a look-alike: the controller
+  loads `FindBar.xib` with a private owner, takes its `SKTopBarView` and
+  re-points the controls, so classes, sizes, fonts, margins and the
+  localized "Done" are Find's own and stay so. The field says "Ask"; Find's
+  previous/next control is cut to one segment that asks (up arrow) or stops
+  (square) and is kept exactly as wide as Find's, so the field and Done sit
+  where Find's do; Find's "Not found" label is the short status
+  ("Reading…", "Searching…", "Thinking…", "Answering…", "Making a page…"),
+  shown and hidden as Find does it. Flipping between Cmd-F and Shift-Cmd-F
+  should change only the contents of the bar.
+- The field's magnifier menu (its `searchMenuTemplate`, where Find keeps
+  "Ignore Case") offers Copy Answer, New Conversation, the model choice,
+  Page Images, Claude's Pages and "Set API Key…". There is no separate
+  options button.
 - A reload of the same file keeps the transcript; a different document
   clears it.
 - The key lives in the login Keychain: generic password, service
   "Skim Find and Ask", account "Anthropic API Key" (`SKAskSettings`).
 - The views carry `NSUserInterfaceItemIdentifier`s (`SKAskBar`, `SKAskStrip`,
-  `SKAskQuestionField`, `SKAskSpinner`, `SKAskAskButton`,
-  `SKAskOptionsButton`, `SKAskDoneButton`, `SKAskAnswerArea`,
-  `SKAskAnswerTextView`, `SKAskResizeHandle`) that the self-test relies on.
+  `SKAskQuestionField`, `SKAskStatusLabel`, `SKAskSpinner`,
+  `SKAskAskButton` (the ask/stop control), `SKAskDoneButton`,
+  `SKAskAnswerArea`, `SKAskAnswerTextView`, `SKAskResizeHandle`) that the
+  self-test relies on.
 
 ### Claude's Pages
 
@@ -247,11 +259,26 @@ confuse it with page images, which are document pages sent *to* Claude.
   conversation. The overlay's "Save as PDF…" panel is the one exception.
 - Modes (`SKAskWorkPagesMode`): Automatic, Only When Asked, Off. Off with no
   pages in the conversation gives byte-for-byte the earlier request.
-- The left side pane has a third tab, built in code in
-  `SKLeftSideViewController` (`SKSidePaneStateAskPages`; the find tables
-  moved to `SKLeftSideFindTableIndex`), listing the pages
-  (`SKAskPagesListController`). A new page selects the tab and its row; it
-  does not open by itself.
+- The left side pane gets a third tab (`SKSidePaneStateAskPages`, built in
+  code in `SKLeftSideViewController`; the find tables moved to
+  `SKLeftSideFindTableIndex`). It shows the document's real thumbnail table
+  with Claude's pages pinned above it (`SKAskPagesListController`'s section,
+  `SKAskPagesPinnedSection`, laid over the top of the thumbnail scroll view,
+  whose top inset grows by the section's height; at most 45% of the pane,
+  then the section scrolls on its own). So the reader scrolls the document
+  and clicks back and forth: a thumbnail closes an open page and goes to
+  that page, a Claude row opens its page. The segment exists only while
+  pages exist: it appears with the first page and goes with New
+  Conversation, and the pane state can never point at a segment that is not
+  there. Leaving the tab for the thumbnails or the outline removes the
+  pinned rows and closes an open page. A new page selects the tab and its
+  row; it does not open by itself.
+- On macOS 26 the left pane is a plain split view item, not a sidebar item:
+  the system draws a sidebar item as a floating rounded panel set in from
+  the window, which put the pane's top bar 9 pt lower than the Find/Ask
+  strip beside it. Flush, the pane's top bar and the strip are one unbroken
+  band under the toolbar (same edges, same height, same style). Earlier
+  systems keep the sidebar item.
 - A page opens in `SKAskPageOverlayView`, on top of the PDF and under the
   bars, inside the window (`SKMainWindowController_AskPages`). It follows
   Skim's Overview: Esc or the close button dismisses it, and so does going

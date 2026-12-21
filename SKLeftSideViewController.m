@@ -63,6 +63,14 @@
 
 #define SKRecentsAutosaveName @"SKRecentPDFSearches"
 
+#define SKThumbnailTableIdentifier @"SKThumbnailTable"
+
+// The pinned section of Claude's pages: at most this share of the pane, then
+// it scrolls on its own; its height is wished for below 490 (the bar's) and
+// 500 (the window holding its size).
+#define ASK_PAGES_SECTION_MAX_FRACTION 0.45
+#define ASK_PAGES_SECTION_HEIGHT_PRIORITY 480.0
+
 @implementation SKLeftSideViewController
 
 @synthesize tocOutlineView, thumbnailArrayController, thumbnailTableView, findArrayController, findTableView, groupedFindArrayController, groupedFindTableView, askPagesListController;
@@ -77,6 +85,9 @@
     [tocOutlineView setDelegate:nil];
     [tocOutlineView setDataSource:nil];
     [askPagesListController setDelegate:nil];
+    [askPagesListController setContentHeightDidChangeHandler:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
 }
 
 - (NSString *)nibName {
@@ -90,7 +101,6 @@
     
     [button setHelp:NSLocalizedString(@"View Thumbnails", @"Tool tip message") forSegment:SKSidePaneStateThumbnail];
     [button setHelp:NSLocalizedString(@"View Table of Contents", @"Tool tip message") forSegment:SKSidePaneStateOutline];
-    [self addAskPagesSegment];
     [alternateButton setHelp:NSLocalizedString(@"Separate search results", @"Tool tip message") forSegment:SKFindPaneStateSingular];
     [alternateButton setHelp:NSLocalizedString(@"Group search results by page", @"Tool tip message") forSegment:SKFindPaneStateGrouped];
     
@@ -151,17 +161,45 @@
         [groupedFindTableView setImageToolTipLayout:SKTableImageToolTipByRow];
     }
     
+    // so the self-test can tell it from the pinned list above it
+    [thumbnailTableView setIdentifier:SKThumbnailTableIdentifier];
+    // a click on the selected thumbnail still leaves an open Claude page for the document
+    [thumbnailTableView setTarget:mainController];
+    [thumbnailTableView setAction:@selector(askPagesThumbnailTableClicked:)];
+    
     // Built in code rather than in LeftSideView.xib: a hand-edited nib cannot
     // be checked without Interface Builder, and this table is styled from the
     // thumbnail table at run time anyway.
     askPagesListController = [[SKAskPagesListController alloc] initWithTemplateTableView:thumbnailTableView];
     [askPagesListController setDelegate:mainController];
+    __weak SKLeftSideViewController *weakSelf = self;
+    [askPagesListController setContentHeightDidChangeHandler:^{
+        [weakSelf scheduleAskPagesSectionUpdate];
+    }];
+    NSView *sectionView = [askPagesListController sectionView];
+    [sectionView setPostsFrameChangedNotifications:YES];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(askPagesSectionFrameDidChange:) name:NSViewFrameDidChangeNotification object:sectionView];
+    // Required but satisfiable at height 0, so the section can never ask the
+    // pane, and so the window, for room; its content height is only wished for.
+    askPagesSectionHeightConstraint = [[sectionView heightAnchor] constraintEqualToConstant:0.0];
+    [askPagesSectionHeightConstraint setPriority:ASK_PAGES_SECTION_HEIGHT_PRIORITY];
+    [askPagesSectionHeightConstraint setActive:YES];
 }
 
-// Claude's Pages: a third segment drawn like the two from the nib. Its tag is
-// its SKLeftSidePaneState, which the nib's selectedTag binding relies on.
-- (void)addAskPagesSegment {
-    NSInteger segment = [button segmentCount];
+- (BOOL)showsAskPagesSegment {
+    return [button segmentCount] > SKSidePaneStateAskPages;
+}
+
+// A third segment drawn like the two from the nib. Its tag is its
+// SKLeftSidePaneState, which the nib's selectedTag binding relies on.
+- (void)setShowsAskPagesSegment:(BOOL)flag {
+    if (flag == [self showsAskPagesSegment])
+        return;
+    if (flag == NO) {
+        [button setSegmentCount:SKSidePaneStateAskPages];
+        return;
+    }
+    NSInteger segment = SKSidePaneStateAskPages;
     [button setSegmentCount:segment + 1];
     [button setImage:[NSImage imageNamed:SKImageNameAskPagesViewAdorn] forSegment:segment];
     [button setImageScaling:NSImageScaleNone forSegment:segment];
@@ -179,14 +217,104 @@
     return [askPagesListController tableView];
 }
 
-- (void)setTopInset:(CGFloat)topInset {
-    [super setTopInset:topInset];
-    [askPagesListController setTopInset:topInset + NSHeight([topBar frame])];
+- (NSArray *)tableViews {
+    // The thumbnails twice: the third tab shows the real thumbnail table, so
+    // everything about it works as in the first. The pinned list is not here:
+    // the top inset Skim gives these tables is not for it.
+    return [NSArray arrayWithObjects:thumbnailTableView, tocOutlineView, thumbnailTableView, findTableView, groupedFindTableView, nil];
 }
 
-- (NSArray *)tableViews {
-    // the index of each pane state's table is that state; SKLeftSideFindTableIndex after them
-    return [NSArray arrayWithObjects:thumbnailTableView, tocOutlineView, [askPagesListController tableView], findTableView, groupedFindTableView, nil];
+#pragma mark Claude's pages section
+
+- (void)displayTableAtIndex:(NSUInteger)idx animate:(BOOL)animate {
+    [super displayTableAtIndex:idx animate:animate];
+    [self setShowsAskPagesSection:idx == SKSidePaneStateAskPages];
+}
+
+- (void)setTopInset:(CGFloat)topInset {
+    [super setTopInset:topInset];
+    // what the superclass gave every table (title bar and top bar); the section adds to the thumbnails' share
+    thumbnailBaseTopInset = topInset + NSHeight([topBar frame]);
+    [self updateThumbnailInsetForAskPagesSection];
+}
+
+- (void)setShowsAskPagesSection:(BOOL)show {
+    NSView *sectionView = [askPagesListController sectionView];
+    NSScrollView *thumbnailScrollView = [thumbnailTableView enclosingScrollView];
+    NSView *containerView = [thumbnailScrollView superview];
+    if (sectionView == nil)
+        return;
+    if (show && containerView && [sectionView superview] != containerView) {
+        [sectionView removeFromSuperview];
+        [containerView addSubview:sectionView positioned:NSWindowAbove relativeTo:thumbnailScrollView];
+        // right under the pane's top bar, across the thumbnails, which scroll under it
+        askPagesSectionConstraints = @[
+            [[sectionView leadingAnchor] constraintEqualToAnchor:[thumbnailScrollView leadingAnchor]],
+            [[thumbnailScrollView trailingAnchor] constraintEqualToAnchor:[sectionView trailingAnchor]],
+            [[sectionView topAnchor] constraintEqualToAnchor:[topBar bottomAnchor]],
+            [[sectionView heightAnchor] constraintLessThanOrEqualToAnchor:[sideView heightAnchor] multiplier:ASK_PAGES_SECTION_MAX_FRACTION]];
+        [NSLayoutConstraint activateConstraints:askPagesSectionConstraints];
+        [self updateAskPagesSectionHeight];
+        // its real height, before the thumbnails' inset is taken from it
+        [containerView layoutSubtreeIfNeeded];
+    } else if (show == NO && [sectionView superview]) {
+        [NSLayoutConstraint deactivateConstraints:askPagesSectionConstraints];
+        askPagesSectionConstraints = nil;
+        [sectionView removeFromSuperview];
+    }
+    [self updateThumbnailInsetForAskPagesSection];
+}
+
+- (void)updateAskPagesSectionHeight {
+    CGFloat contentHeight = [askPagesListController contentHeight];
+    [askPagesSectionHeightConstraint setConstant:contentHeight > 0.0 ? contentHeight + SKAskPagesSectionHairlineHeight : 0.0];
+}
+
+// The list reports changes from inside layout passes; constraints and insets
+// change after them.
+- (void)scheduleAskPagesSectionUpdate {
+    if (askPagesSectionUpdateScheduled)
+        return;
+    askPagesSectionUpdateScheduled = YES;
+    [self performSelector:@selector(scheduledAskPagesSectionUpdate) withObject:nil afterDelay:0.0 inModes:@[NSRunLoopCommonModes]];
+}
+
+- (void)scheduledAskPagesSectionUpdate {
+    askPagesSectionUpdateScheduled = NO;
+    [self updateAskPagesSectionHeight];
+}
+
+- (void)askPagesSectionFrameDidChange:(NSNotification *)notification {
+    if (askPagesSectionUpdateScheduled == NO) {
+        // also deferred: the frame changes inside a layout pass
+        [self performSelector:@selector(updateThumbnailInsetForAskPagesSection) withObject:nil afterDelay:0.0 inModes:@[NSRunLoopCommonModes]];
+    }
+}
+
+// Like the top bar, the section lies over the thumbnails: their top inset
+// grows by its height, so the first thumbnail is fully visible at the top.
+- (void)updateThumbnailInsetForAskPagesSection {
+    NSScrollView *scrollView = [thumbnailTableView enclosingScrollView];
+    NSView *sectionView = [askPagesListController sectionView];
+    if (scrollView == nil)
+        return;
+    CGFloat extra = [sectionView superview] ? NSHeight([sectionView frame]) : 0.0;
+    NSEdgeInsets insets = [scrollView contentInsets];
+    CGFloat newTop = thumbnailBaseTopInset + extra;
+    if (fabs(insets.top - newTop) < 0.5)
+        return;
+    NSClipView *clipView = [scrollView contentView];
+    // was it scrolled to the top? then it stays there, with the first row in view
+    BOOL wasAtTop = NSMinY([clipView bounds]) <= -insets.top + 1.0;
+    insets.top = newTop;
+    [scrollView setAutomaticallyAdjustsContentInsets:NO];
+    [scrollView setContentInsets:insets];
+    if (wasAtTop && [clipView isFlipped]) {
+        NSPoint origin = [clipView bounds].origin;
+        origin.y = -newTop;
+        [clipView scrollToPoint:origin];
+        [scrollView reflectScrolledClipView:clipView];
+    }
 }
 
 - (BOOL)requiresAlternateButtonForView:(NSView *)aView {

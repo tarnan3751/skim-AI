@@ -31,7 +31,6 @@
 #define CELL_MARGIN         2.0
 #define TITLE_SPACING       1.0
 #define TITLE_INSET         2.0
-#define EMPTY_LABEL_MARGIN  8.0
 #define WARNING_SIZE        16.0
 
 // Not "page": SKMainWindowController sizes every column with that identifier
@@ -41,9 +40,11 @@ static NSString * const SKAskPageCellIdentifier = @"SKAskPageCell";
 
 // Identifiers the self-test finds the views by
 static NSString * const SKAskPagesTableIdentifier = @"SKAskPagesTable";
-static NSString * const SKAskPagesEmptyLabelIdentifier = @"SKAskPagesEmptyLabel";
+static NSString * const SKAskPagesPinnedSectionIdentifier = @"SKAskPagesPinnedSection";
 
 static char SKAskPagesListDefaultsObservationContext;
+
+const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 
 #pragma mark -
 
@@ -184,10 +185,9 @@ static char SKAskPagesListDefaultsObservationContext;
 @end
 
 @implementation SKAskPagesListController {
+    NSView *sectionView;
     NSScrollView *scrollView;
     SKAskPagesTableView *tableView;
-    NSTextField *emptyLabel;
-    NSLayoutConstraint *emptyLabelCenterYConstraint;
     NSArray<SKAskWorkPage *> *pages;
     // thumbnails by page (identity), dropped when the page changes or goes
     NSMapTable<SKAskWorkPage *, NSImage *> *thumbnails;
@@ -196,8 +196,8 @@ static char SKAskPagesListDefaultsObservationContext;
     BOOL updatingSelection;
 }
 
-@synthesize scrollView, delegate;
-@dynamic tableView, pages, selectedPage;
+@synthesize sectionView, scrollView, delegate, contentHeightDidChangeHandler;
+@dynamic tableView, pages, selectedPage, contentHeight;
 
 - (instancetype)initWithTemplateTableView:(NSTableView *)templateTableView {
     self = [super init];
@@ -257,27 +257,46 @@ static char SKAskPagesListDefaultsObservationContext;
         // the side pane pins it with constraints, like the scroll views from the nib
         [scrollView setTranslatesAutoresizingMaskIntoConstraints:NO];
 
-        emptyLabel = [NSTextField labelWithString:NSLocalizedString(@"Pages Claude makes appear here.", @"Empty state of the Claude's Pages tab")];
-        [emptyLabel setTranslatesAutoresizingMaskIntoConstraints:NO];
-        [emptyLabel setIdentifier:SKAskPagesEmptyLabelIdentifier];
-        [emptyLabel setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
-        [emptyLabel setTextColor:[NSColor secondaryLabelColor]];
-        [emptyLabel setAlignment:NSTextAlignmentCenter];
-        [[emptyLabel cell] setLineBreakMode:NSLineBreakByTruncatingTail];
-        [emptyLabel setToolTip:[emptyLabel stringValue]];
-        // a narrow pane truncates the label; it never asks the pane for room
-        [emptyLabel setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [emptyLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [emptyLabel setContentHuggingPriority:480.0 forOrientation:NSLayoutConstraintOrientationVertical];
-        [emptyLabel setContentCompressionResistancePriority:480.0 forOrientation:NSLayoutConstraintOrientationVertical];
-        [scrollView addSubview:emptyLabel];
-        emptyLabelCenterYConstraint = [[emptyLabel centerYAnchor] constraintEqualToAnchor:[scrollView centerYAnchor]];
+        // Its insets are its own: it sits below the pane's top bar, never under it.
+        [scrollView setAutomaticallyAdjustsContentInsets:NO];
+        [scrollView setContentInsets:NSEdgeInsetsMake(0.0, 0.0, 0.0, 0.0)];
+        
+        // The pinned section: the list over a hairline. Before macOS 26 the
+        // pane is a vibrant sidebar whose tables draw no background, so the
+        // section gets the sidebar material itself, or the thumbnails
+        // scrolling under it would show through.
+        sectionView = [[NSView alloc] initWithFrame:frame];
+        [sectionView setTranslatesAutoresizingMaskIntoConstraints:NO];
+        [sectionView setIdentifier:SKAskPagesPinnedSectionIdentifier];
+        if (@available(macOS 26.0, *)) {
+        } else {
+            NSVisualEffectView *backgroundView = [[NSVisualEffectView alloc] initWithFrame:frame];
+            [backgroundView setTranslatesAutoresizingMaskIntoConstraints:NO];
+            [backgroundView setMaterial:NSVisualEffectMaterialSidebar];
+            [backgroundView setBlendingMode:NSVisualEffectBlendingModeBehindWindow];
+            [backgroundView setState:NSVisualEffectStateFollowsWindowActiveState];
+            [sectionView addSubview:backgroundView];
+            [NSLayoutConstraint activateConstraints:@[
+                [[backgroundView leadingAnchor] constraintEqualToAnchor:[sectionView leadingAnchor]],
+                [[sectionView trailingAnchor] constraintEqualToAnchor:[backgroundView trailingAnchor]],
+                [[backgroundView topAnchor] constraintEqualToAnchor:[sectionView topAnchor]],
+                [[sectionView bottomAnchor] constraintEqualToAnchor:[backgroundView bottomAnchor]]]];
+        }
+        [sectionView addSubview:scrollView];
+        NSBox *hairline = [[NSBox alloc] initWithFrame:NSMakeRect(0.0, 0.0, NSWidth(frame), 1.0)];
+        [hairline setTranslatesAutoresizingMaskIntoConstraints:NO];
+        [hairline setBoxType:NSBoxSeparator];
+        [sectionView addSubview:hairline];
         [NSLayoutConstraint activateConstraints:@[
-            [[emptyLabel centerXAnchor] constraintEqualToAnchor:[scrollView centerXAnchor]],
-            emptyLabelCenterYConstraint,
-            [[emptyLabel leadingAnchor] constraintGreaterThanOrEqualToAnchor:[scrollView leadingAnchor] constant:EMPTY_LABEL_MARGIN],
-            [[scrollView trailingAnchor] constraintGreaterThanOrEqualToAnchor:[emptyLabel trailingAnchor] constant:EMPTY_LABEL_MARGIN]]];
-
+            [[scrollView leadingAnchor] constraintEqualToAnchor:[sectionView leadingAnchor]],
+            [[sectionView trailingAnchor] constraintEqualToAnchor:[scrollView trailingAnchor]],
+            [[scrollView topAnchor] constraintEqualToAnchor:[sectionView topAnchor]],
+            [[hairline topAnchor] constraintEqualToAnchor:[scrollView bottomAnchor]],
+            [[hairline leadingAnchor] constraintEqualToAnchor:[sectionView leadingAnchor]],
+            [[sectionView trailingAnchor] constraintEqualToAnchor:[hairline trailingAnchor]],
+            [[hairline heightAnchor] constraintEqualToConstant:SKAskPagesSectionHairlineHeight],
+            [[sectionView bottomAnchor] constraintEqualToAnchor:[hairline bottomAnchor]]]];
+        
         [[NSUserDefaults standardUserDefaults] addObserver:self forKeyPath:SKThumbnailSizeKey options:0 context:&SKAskPagesListDefaultsObservationContext];
     }
     return self;
@@ -329,7 +348,17 @@ static char SKAskPagesListDefaultsObservationContext;
     else
         [tableView deselectAll:nil];
     updatingSelection = NO;
-    [emptyLabel setHidden:[pages count] > 0];
+    [self contentHeightDidChange];
+}
+
+- (CGFloat)contentHeight {
+    NSInteger count = [tableView numberOfRows];
+    return count > 0 ? ceil(NSMaxY([tableView rectOfRow:count - 1])) : 0.0;
+}
+
+- (void)contentHeightDidChange {
+    if (contentHeightDidChangeHandler)
+        contentHeightDidChangeHandler();
 }
 
 - (void)pageDidChange:(SKAskWorkPage *)page {
@@ -346,6 +375,7 @@ static char SKAskPagesListDefaultsObservationContext;
     [tableView noteHeightOfRowsWithIndexesChanged:rows];
     [NSAnimationContext endGrouping];
     updatingSelection = NO;
+    [self contentHeightDidChange];
 }
 
 - (SKAskWorkPage *)selectedPage {
@@ -363,10 +393,6 @@ static char SKAskPagesListDefaultsObservationContext;
         [tableView scrollRowToVisible:row];
     }
     updatingSelection = NO;
-}
-
-- (void)setTopInset:(CGFloat)topInset {
-    [emptyLabelCenterYConstraint setConstant:round(0.5 * topInset)];
 }
 
 - (void)activatePageAtRow:(NSInteger)row {
@@ -488,6 +514,7 @@ static char SKAskPagesListDefaultsObservationContext;
     [[NSAnimationContext currentContext] setDuration:0.0];
     [tableView noteHeightOfRowsChanged];
     [NSAnimationContext endGrouping];
+    [self contentHeightDidChange];
 }
 
 @end

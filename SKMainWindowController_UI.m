@@ -1864,7 +1864,9 @@
         return [self interactionMode] != SKPresentationMode;
     } else if (action == @selector(changeLeftSidePaneState:)) {
         [menuItem setState:(SKLeftSidePaneState)mwcFlags.leftSidePaneState != (SKLeftSidePaneState)[menuItem tag] ? NSControlStateValueOff : [self displaysFindPane] == NO ? NSControlStateValueOn : NSControlStateValueMixed];
-        return (SKLeftSidePaneState)[menuItem tag] != SKSidePaneStateOutline || [[pdfView document] outlineRoot];
+        if ((SKLeftSidePaneState)[menuItem tag] == SKSidePaneStateAskPages)
+            return [leftSideController showsAskPagesSegment];
+        return (SKLeftSidePaneState)[menuItem tag] == SKSidePaneStateThumbnail || [[pdfView document] outlineRoot];
     } else if (action == @selector(changeRightSidePaneState:)) {
         [menuItem setState:mwcFlags.rightSidePaneState == (SKRightSidePaneState)[menuItem tag] ? NSControlStateValueOn : NSControlStateValueOff];
         return [self interactionMode] != SKPresentationMode;

@@ -92,7 +92,9 @@ static NSString * const SKSTAreaID = @"SKAskAnswerArea";
 static NSString * const SKSTTextID = @"SKAskAnswerTextView";
 // optional controls (logged when present)
 static NSString * const SKSTSpinnerID = @"SKAskSpinner";
-static NSString * const SKSTOptionsID = @"SKAskOptionsButton";
+static NSString * const SKSTOptionsID = @"SKAskOptionsButton";   // gone in round 5 (must not exist)
+static NSString * const SKSTStatusLabelID = @"SKAskStatusLabel";
+static NSString * const SKSTPinnedSectionID = @"SKAskPagesPinnedSection";
 
 static CFAbsoluteTime SKSTStartTime = 0.0;
 static _Atomic double SKSTHeartbeat = 0.0;      // CFAbsoluteTime of the last main-thread tick
@@ -285,11 +287,12 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 @property (nonatomic) NSUInteger captureCount;
 @property (nonatomic, copy) NSArray<NSValue *> *paintPoints;    // window top-left coordinates
 @property (nonatomic, copy) NSArray<NSString *> *paintBefore;   // "r,g,b" at paintPoints, overlay hidden
+@property (nonatomic, copy) NSDictionary<NSString *, NSValue *> *findFrames;   // the Find bar's controls (round 5 twin check)
 @end
 
 @implementation SKAskSelfTest
 
-@synthesize scenarios, scenarioIndex, stepIndex, generation, sampleTimer, waitTimer, finishing, outputDirectory, window, windowController, lastBarSuperview, sampling, sampleNumber, lastViewLines, expectBar, refBarTop, refStripTop, streaming, streamAreaTop, streamAreaHeight, streamPDFTop, streamSplitTop, baselineSplitFrame, baselinePDFFrame, baselineInsetTop, hasBaseline, failRepeats, totalFailLines, totalPassLines, exceptionCount, snapshotCount, modalSince, idleAskTitle, lengthBeforeAsk, askTime, lastTextLength, lastTextChange, sawBusyTitle, settleCount, settleRect, transcriptLengthAtClose, probesPending, originalWindowFrame, secondWindow, windowResizeCount, windowMoveCount, streamWindowFrame, streamSuperviewSize, observingWindow, askCounter, lastAskTag, serverCount, countInFlight, scenarioCounter, keyWasBusy, keyBarWasShown, keyPath, areaHeightAtClose, lastSampleBody, answerWaitTimeouts, tookTimeoutSnapshot, answerGrowing, minLengthSinceAsk, serverImages, serverImageProblems, serverImageSizes, modeChanged, leakFragments, sawMakingPage, serverPagePrompt, serverHistoryPages, serverBeacons, heightBeforeDrag, heightAfterDrag, paneWasOpen, pageUnderTest, pendingCapture, captureCount, paintPoints, paintBefore;
+@synthesize scenarios, scenarioIndex, stepIndex, generation, sampleTimer, waitTimer, finishing, outputDirectory, window, windowController, lastBarSuperview, sampling, sampleNumber, lastViewLines, expectBar, refBarTop, refStripTop, streaming, streamAreaTop, streamAreaHeight, streamPDFTop, streamSplitTop, baselineSplitFrame, baselinePDFFrame, baselineInsetTop, hasBaseline, failRepeats, totalFailLines, totalPassLines, exceptionCount, snapshotCount, modalSince, idleAskTitle, lengthBeforeAsk, askTime, lastTextLength, lastTextChange, sawBusyTitle, settleCount, settleRect, transcriptLengthAtClose, probesPending, originalWindowFrame, secondWindow, windowResizeCount, windowMoveCount, streamWindowFrame, streamSuperviewSize, observingWindow, askCounter, lastAskTag, serverCount, countInFlight, scenarioCounter, keyWasBusy, keyBarWasShown, keyPath, areaHeightAtClose, lastSampleBody, answerWaitTimeouts, tookTimeoutSnapshot, answerGrowing, minLengthSinceAsk, serverImages, serverImageProblems, serverImageSizes, modeChanged, leakFragments, sawMakingPage, serverPagePrompt, serverHistoryPages, serverBeacons, heightBeforeDrag, heightAfterDrag, paneWasOpen, pageUnderTest, pendingCapture, captureCount, paintPoints, paintBefore, findFrames;
 
 #pragma mark Activation
 
@@ -857,9 +860,70 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
     return [view isKindOfClass:[NSTextView class]] ? (NSTextView *)view : nil;
 }
 
-- (NSButton *)askButton {
+// Round 5: a one-segment ask/stop control (an NSSegmentedControl like the
+// Find bar's previous/next), not a button any more.
+- (NSControl *)askButton {
     NSView *view = [self barSubview:SKSTAskID];
-    return [view isKindOfClass:[NSButton class]] ? (NSButton *)view : nil;
+    return [view isKindOfClass:[NSControl class]] ? (NSControl *)view : nil;
+}
+
+- (NSString *)askControlToolTip {
+    NSControl *control = [self askButton];
+    NSString *tip = nil;
+    if ([control isKindOfClass:[NSSegmentedControl class]] && [(NSSegmentedControl *)control segmentCount] > 0)
+        tip = [(NSSegmentedControl *)control toolTipForSegment:0];
+    return tip ?: [control toolTip];
+}
+
+- (NSString *)askControlDescription {
+    NSControl *control = [self askButton];
+    if (control == nil)
+        return @"no SKAskAskButton";
+    NSInteger state = -1;
+    @try {
+        state = [[[self askSession] valueForKey:@"state"] integerValue];
+    }
+    @catch (id exception) {
+    }
+    return [NSString stringWithFormat:@"%@%@ tip=%@ enabled=%d session-state=%ld", [control className],
+            [control isKindOfClass:[NSSegmentedControl class]] ? [NSString stringWithFormat:@"(%ld)", (long)[(NSSegmentedControl *)control segmentCount]] : @"",
+            [self askControlToolTip] ?: @"-", [control isEnabled], (long)state];
+}
+
+// Presses the ask/stop control the way a click does: for a segmented control
+// its segment 0 is the clicked one while the action is sent.
+- (NSString *)pressAskControl {
+    NSControl *control = [self askButton];
+    if (control == nil)
+        return @"no SKAskAskButton";
+    if ([control isKindOfClass:[NSButton class]]) {
+        [(NSButton *)control performClick:nil];
+        return @"performClick:";
+    }
+    BOOL sent = NO;
+    if ([control isKindOfClass:[NSSegmentedControl class]]) {
+        NSSegmentedControl *segmented = (NSSegmentedControl *)control;
+        [segmented setSelectedSegment:0];
+        sent = [segmented sendAction:[segmented action] to:[segmented target]];
+        // a momentary control shows no segment selected once the click is over
+        if ([segmented trackingMode] == NSSegmentSwitchTrackingMomentary)
+            [segmented setSelectedSegment:-1];
+    } else {
+        sent = [control sendAction:[control action] to:[control target]];
+    }
+    return sent ? @"segment 0 + action sent" : @"action NOT sent (no target/action?)";
+}
+
+// Stops an answer in flight with the control; Esc's -cancelOperation: if that did not.
+- (void)stopAnswerInFlight:(NSString *)why {
+    if ([self isBusy] == NO)
+        return;
+    NSString *how = [self pressAskControl];
+    SKSTLog(@"INFO %@ %@: pressed the ask/stop control (%@); busy now %d", [self scn], why, how, [self isBusy]);
+    if ([self isBusy]) {
+        SKSTLog(@"WARN %@ still answering after the stop control; sending -cancelOperation:", [self scn]);
+        [(NSResponder *)[self askController] cancelOperation:nil];
+    }
 }
 
 - (NSString *)transcript {
@@ -977,7 +1041,7 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
         [self setLastTextLength:[text length]];
         [self setLastTextChange:CFAbsoluteTimeGetCurrent()];
     }
-    NSString *title = [ask isKindOfClass:[NSButton class]] ? [(NSButton *)ask title] : @"?";
+    NSString *title = [self askControlToolTip] ?: @"?";
     NSEdgeInsets insets = pdfScroll ? [pdfScroll contentInsets] : NSEdgeInsetsMake(NAN, NAN, NAN, NAN);
     NSRect visible = [[answerScroll contentView] documentVisibleRect];
     NSRect wf = [w frame];
@@ -1001,10 +1065,11 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
                             @"field": SKSTOrNull(field), @"ask": SKSTOrNull(ask), @"done": SKSTOrNull(done),
                             @"barsuper": SKSTOrNull(superview), @"pdf": SKSTOrNull(pdf),
                             @"pdfsplit": SKSTOrNull(split), @"pdfscroll": SKSTOrNull(pdfScroll),
-                            @"spinner": SKSTOrNull([self barSubview:SKSTSpinnerID]), @"options": SKSTOrNull([self barSubview:SKSTOptionsID])};
-    for (NSString *name in @[@"bar", @"strip", @"area", @"ascroll", @"atext", @"field", @"ask", @"done", @"spinner", @"options", @"barsuper", @"pdf", @"pdfsplit", @"pdfscroll"]) {
+                            @"spinner": SKSTOrNull([self barSubview:SKSTSpinnerID]), @"options": SKSTOrNull([self barSubview:SKSTOptionsID]),
+                            @"status": SKSTOrNull([self barSubview:SKSTStatusLabelID])};
+    for (NSString *name in @[@"bar", @"strip", @"area", @"ascroll", @"atext", @"field", @"ask", @"done", @"spinner", @"status", @"options", @"barsuper", @"pdf", @"pdfsplit", @"pdfscroll"]) {
         id view = [views objectForKey:name];
-        if (view == [NSNull null] && ([name isEqualToString:@"spinner"] || [name isEqualToString:@"options"]))
+        if (view == [NSNull null] && ([name isEqualToString:@"spinner"] || [name isEqualToString:@"options"] || [name isEqualToString:@"status"]))
             continue; // optional controls: only logged when present
         NSString *line = [self lineForView:view == [NSNull null] ? nil : view name:name];
         if ([line isEqualToString:[[self lastViewLines] objectForKey:name]] == NO) {
@@ -1337,19 +1402,27 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
 
 #pragma mark Driving the bar
 
+// An answer is in flight while the session is not idle (Indexing, Retrieving,
+// Waiting, Streaming); the control's tool tip is the fallback.
 - (BOOL)isBusy {
-    NSButton *ask = [self askButton];
-    if (ask == nil || [self idleAskTitle] == nil)
-        return NO;
-    return [[ask title] isEqualToString:[self idleAskTitle]] == NO;
+    id session = [self askSession];
+    if (session) {
+        @try {
+            return [[session valueForKey:@"state"] integerValue] != 0;   // SKAskSessionStateIdle
+        }
+        @catch (id exception) {
+        }
+    }
+    NSControl *control = [self askButton];
+    if ([control isKindOfClass:[NSSegmentedControl class]] && [(NSSegmentedControl *)control segmentCount] > 0)
+        return [(NSSegmentedControl *)control tagForSegment:0] == 1;   // 1: Stop
+    return [[self askControlToolTip] isEqualToString:@"Stop"];
 }
 
 - (void)rememberIdleTitle {
-    NSButton *ask = [self askButton];
-    // "Stop" is the busy title (the app runs in English for the self-test)
-    if ([ask title] && [self idleAskTitle] == nil && [[ask title] isEqualToString:@"Stop"] == NO) {
-        [self setIdleAskTitle:[ask title]];
-        SKSTLog(@"INFO idle Ask button title is \"%@\"", [ask title]);
+    if ([self idleAskTitle] == nil) {
+        [self setIdleAskTitle:[self askControlToolTip] ?: @"?"];
+        SKSTLog(@"INFO ask/stop control: %@", [self askControlDescription]);
     }
 }
 
@@ -1396,22 +1469,35 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
     [self rememberIdleTitle];
     if ([self typeQuestion:question] == NO)
         return;
-    NSButton *ask = [self askButton];
-    if (ask == nil) {
-        [self fail:@"ask-button-present" detail:@"no NSButton with identifier SKAskAskButton"];
-        return;
-    }
-    if ([ask isEnabled] == NO) {
-        SKSTLog(@"WARN %@ Ask button disabled after typing; posting NSControlTextDidChangeNotification", [self scn]);
-        NSView *field = [self barSubview:SKSTFieldID];
-        [[NSNotificationCenter defaultCenter] postNotificationName:NSControlTextDidChangeNotification object:field];
-        if ([ask isEnabled] == NO)
-            [self fail:@"ask-button-enabled" detail:@"the Ask button stays disabled with a question in the field"];
-    }
+    // Round 5: there is no Ask button; Return in the field asks
+    NSView *fieldView = [self barSubview:SKSTFieldID];
+    NSText *editor = [fieldView isKindOfClass:[NSTextField class]] ? [(NSTextField *)fieldView currentEditor] : nil;
     [self noteAskStart];
     [self beginStreamPhase];
-    [ask performClick:nil];
-    SKSTLog(@"STEP %@ clicked Ask; button now \"%@\" enabled=%d", [self scn], [ask title], [ask isEnabled]);
+    if ([editor isKindOfClass:[NSTextView class]]) {
+        [(NSTextView *)editor doCommandBySelector:@selector(insertNewline:)];
+        SKSTLog(@"STEP %@ asked with Return in the field; control %@", [self scn], [self askControlDescription]);
+    } else {
+        SKSTLog(@"WARN %@ no field editor; pressing the ask control instead (%@)", [self scn], [self pressAskControl]);
+    }
+}
+
+// Types the question and asks with the ask/stop control.
+- (void)askWithControl:(NSString *)question {
+    question = [self taggedQuestion:question];
+    [self rememberIdleTitle];
+    if ([self typeQuestion:question] == NO)
+        return;
+    NSControl *control = [self askButton];
+    if (control == nil) {
+        [self fail:@"ask-control-present" detail:@"no control with identifier SKAskAskButton"];
+        return;
+    }
+    SKSTLog(@"STEP %@ ask control before: %@", [self scn], [self askControlDescription]);
+    [self noteAskStart];
+    [self beginStreamPhase];
+    NSString *how = [self pressAskControl];
+    SKSTLog(@"STEP %@ pressed the ask control (%@); now %@", [self scn], how, [self askControlDescription]);
 }
 
 - (void)askWithReturn:(NSString *)question {
@@ -1427,8 +1513,7 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
         [(NSTextView *)editor doCommandBySelector:@selector(insertNewline:)];
         SKSTLog(@"STEP %@ sent insertNewline: (Return) to the field editor", [self scn]);
     } else {
-        SKSTLog(@"WARN %@ no field editor; clicking Ask instead of Return", [self scn]);
-        [[self askButton] performClick:nil];
+        SKSTLog(@"WARN %@ no field editor; pressing the ask control instead of Return (%@)", [self scn], [self pressAskControl]);
     }
 }
 
@@ -1484,7 +1569,7 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
     [self endStreamPhase];
     [self checkWindowFrameSinceAsk];
     if ([self sawBusyTitle] == NO)
-        SKSTLog(@"WARN %@ the Ask button title never changed while answering; completion was detected from the text alone", [self scn]);
+        SKSTLog(@"WARN %@ the session was never seen busy while answering; completion was detected from the text alone", [self scn]);
     BOOL inWindow = [self barIsInWindow];
     [self check:inWindow name:@"bar-still-shown-after-answer" detail:inWindow ? @"" : @"the bar left the window while answering"];
     NSView *area = [self barSubview:SKSTAreaID];
@@ -1554,10 +1639,7 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
                 [t setSettleCount:0];
                 [t showAskBar];
             }
-            if ([t isBusy]) {
-                SKSTLog(@"INFO %@ an answer is still running; clicking Stop", [t scn]);
-                [[t askButton] performClick:nil];
-            }
+            [t stopAnswerInFlight:@"an answer is still running"];
         }],
         [self wait:@"bar shown, settled and idle" timeout:6.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t barSettled] && [t isBusy] == NO; }],
         [self action:@"reference" run:^(SKAskSelfTest *t) {
@@ -1567,7 +1649,7 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
                 return;
             }
             if ([t isBusy]) {
-                [t skipScenario:[NSString stringWithFormat:@"still answering 6s after Stop (Ask button \"%@\")", [[t askButton] title]]];
+                [t skipScenario:[NSString stringWithFormat:@"still answering 6s after Stop (%@)", [t askControlDescription]]];
                 return;
             }
             [t rememberIdleTitle];
@@ -1792,7 +1874,7 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
             [t check:shown == NO name:@"esc-when-idle-closes-bar" detail:outcome];
         }
         if (busy)
-            [[t askButton] performClick:nil];
+            [t stopAnswerInFlight:@"after the Esc check"];
     }]];
     return steps;
 }
@@ -2024,11 +2106,17 @@ static BOOL SKSTContains(NSString *text, NSString *fragment) {
     }]];
     [self addScenario:@"open-ask-bar" timeout:15.0 steps:steps];
 
+    // round 5: the Ask strip is the Find strip's twin, in one grey band with the pane's top bar
+    [self buildTwinBarsScenario];
+
     // short answer
     steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
     [steps addObjectsFromArray:[SKAskSelfTest askAndWait:shortQ label:@"short" timeout:20.0]];
     [steps addObject:[SKAskSelfTest action:@"check citations" run:^(SKAskSelfTest *t) { [t logLinks]; }]];
     [self addScenario:@"short-answer" timeout:40.0 steps:steps];
+
+    // round 5: the one-segment ask/stop control
+    [self buildAskControlScenario];
 
     // long answer, sampled while it streams and for a second after
     steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
@@ -2083,7 +2171,7 @@ static BOOL SKSTContains(NSString *text, NSString *fragment) {
     [steps addObject:[SKAskSelfTest sleep:1.0]];
     [steps addObject:[SKAskSelfTest action:@"after Esc while streaming" run:^(SKAskSelfTest *t) {
         [t check:[t barIsInWindow] name:@"esc-while-streaming-keeps-bar" detail:@"Esc during an answer should stop it, not close the bar"];
-        [t check:[t isBusy] == NO name:@"esc-while-streaming-stops-answer" detail:[NSString stringWithFormat:@"button \"%@\"", [[t askButton] title]]];
+        [t check:[t isBusy] == NO name:@"esc-while-streaming-stops-answer" detail:[t askControlDescription]];
         [t checkTranscriptTailContains:@"Stopped" name:@"stopped-answer-says-stopped"];
         [t logTranscript:@"after Esc"];
     }]];
@@ -3064,11 +3152,11 @@ static double SKSTInkShare(NSBitmapImageRep *rep) {
         [self check:NSMinY(o) >= NSMaxY(strip) - 0.5 name:@"overlay-below-bar-strip" detail:[NSString stringWithFormat:@"overlay top %.1f, strip bottom %.1f", NSMinY(o), NSMaxY(strip)]];
     // the bar is still on top and usable: hit tests land in it, not in the overlay
     NSView *frameView = [[[self window] contentView] superview];
-    NSButton *ask = [self askButton];
+    NSControl *ask = [self askButton];
     if (ask) {
         NSPoint p = [ask convertPoint:NSMakePoint(NSMidX([ask bounds]), NSMidY([ask bounds])) toView:nil];
         NSView *hit = [frameView hitTest:p];
-        [self check:hit == ask || [hit isDescendantOf:ask] name:@"bar-usable-over-overlay" detail:[NSString stringWithFormat:@"hit test on the Ask button: %@(%@)", [hit className], [hit identifier] ?: @"-"]];
+        [self check:hit == ask || [hit isDescendantOf:ask] name:@"bar-usable-over-overlay" detail:[NSString stringWithFormat:@"hit test on the ask/stop control: %@(%@)", [hit className], [hit identifier] ?: @"-"]];
     }
     NSView *areaView = [self barSubview:SKSTAreaID];
     if ([areaView window] && [areaView isHiddenOrHasHiddenAncestor] == NO && NSHeight([areaView bounds]) > 20.0) {
@@ -3428,7 +3516,10 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
 
 - (void)checkChatForPageMarkup:(NSString *)moment {
     NSString *segment = [self currentExchangeText];
-    if ([self sawMakingPage] == NO && SKSTContains(segment, @"Making a page")) {
+    NSView *status = [self barSubview:SKSTStatusLabelID];
+    // the status label shows "Making a page…" while a section streams; hidden, its text is a placeholder
+    BOOL statusSays = [status isKindOfClass:[NSTextField class]] && [status isHiddenOrHasHiddenAncestor] == NO && SKSTContains([(NSTextField *)status stringValue], @"Making a page");
+    if ([self sawMakingPage] == NO && (statusSays || SKSTContains(segment, @"Making a page"))) {
         [self setSawMakingPage:YES];
         SKSTLog(@"INFO %@ \"Making a page…\" shown while a section streams", [self scn]);
     }
@@ -3672,7 +3763,6 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
     [steps addObjectsFromArray:[SKAskSelfTest serverCheck:^(SKAskSelfTest *t) {
         [t check:[t serverPagePrompt] name:@"page-instructions-present-automatic" detail:@"system prompt mentions skim_page"];
     }]];
-    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"pages-tab-ready-row-footer"]];
     [self addScenario:@"page-one" timeout:58.0 steps:steps];
 
     // the overlay: row click, Esc, footer link, close button, citation
@@ -3714,7 +3804,6 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
         [t dumpBarTree:@"overlay shown"];
         [t snapshot:@"window-with-overlay"];
     }]];
-    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"overlay-typeset-page"]];
     // the overlay's height changes when the answer panel above it grows: the page stays at its top
     [steps addObject:[SKAskSelfTest action:@"grow the answer panel over the overlay" run:^(SKAskSelfTest *t) {
         [t setHeightBeforeDrag:[t answerAreaHeight]];
@@ -3779,6 +3868,9 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
     }]];
     [self addScenario:@"page-overlay" timeout:50.0 steps:steps];
 
+    // round 5: Claude's pages pinned over the document's thumbnails
+    [self buildCombinedTabScenario];
+
     // the next question carries the earlier section; New Conversation empties the list
     steps = [NSMutableArray arrayWithObject:[SKAskSelfTest requireTypesetter]];
     [steps addObjectsFromArray:[SKAskSelfTest ensureIdleBarOpen]];
@@ -3791,9 +3883,15 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
     [steps addObject:[SKAskSelfTest action:@"list emptied" run:^(SKAskSelfTest *t) {
         [t logPagesList:@"after New Conversation"];
         [t check:[[t sessionWorkPages] count] == 0 name:@"new-conversation-clears-pages" detail:[t describeWorkPages]];
-        [t check:[t pagesRowCount] == 0 name:@"pages-list-emptied" detail:[NSString stringWithFormat:@"%ld rows", (long)[t pagesRowCount]]];
-        NSView *empty = [t windowViewWithIdentifier:SKSTPagesEmptyID];
-        [t check:[t viewIsShown:empty] name:@"pages-empty-label" detail:empty ? [empty className] : @"no SKAskPagesEmptyLabel"];
+        [t check:[t pagesRowCount] <= 0 name:@"pages-list-emptied" detail:[NSString stringWithFormat:@"%ld rows", (long)[t pagesRowCount]]];
+        // round 5: the third tab goes away with the last page
+        NSInteger state = -1;
+        @try {
+            state = [[[t windowController] valueForKey:@"leftSidePaneState"] integerValue];
+        }
+        @catch (id exception) {
+        }
+        [t check:[[t leftPaneTabs] segmentCount] == 2 && state != 2 && [t viewIsShown:[t windowViewWithIdentifier:SKSTPinnedSectionID]] == NO name:@"new-conversation-leaves-two-tabs" detail:[t leftPaneTabsDescription]];
     }]];
     [self addScenario:@"page-history-and-clear" timeout:35.0 steps:steps];
 
@@ -3832,7 +3930,6 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
             [t checkOverlayPageAtTop:@"after clicking the first row"];
         }
     }]];
-    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"overlay-first-page"]];
     [steps addObject:[SKAskSelfTest action:@"hide the overlay" run:^(SKAskSelfTest *t) {
         if ([t overlayIsShown] && SKSTCallVoid([t windowController], @"hideAskWorkPage", nil) == NO)
             SKSTLog(@"WARN %@ no -hideAskWorkPage", [t scn]);
@@ -3891,6 +3988,434 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
         [t check:[t serverBeacons] == 0 name:@"no-beacon-request" detail:[NSString stringWithFormat:@"%ld request(s) for /beacon reached the replay server (see the BEACON lines)", (long)[t serverBeacons]]];
     }]];
     [self addScenario:@"page-hostile" timeout:50.0 steps:steps];
+}
+
+#pragma mark Round 5: twin bars, flush pane, combined tab
+
+static void SKSTCollectViews(NSView *root, Class aClass, NSMutableArray *result) {
+    if (root == nil || aClass == Nil)
+        return;
+    if ([root isKindOfClass:aClass])
+        [result addObject:root];
+    for (NSView *subview in [root subviews])
+        SKSTCollectViews(subview, aClass, result);
+}
+
+static NSString *SKSTFrameString(NSRect r) {
+    return [NSString stringWithFormat:@"%.1f,%.1f %.1fx%.1f", NSMinX(r), NSMinY(r), NSWidth(r), NSHeight(r)];
+}
+
+- (id)findController {
+    @try {
+        return [[self windowController] valueForKey:@"findController"];
+    }
+    @catch (id exception) {
+        SKSTLog(@"WARN %@ valueForKey:findController raised %@", [self scn], SKSTOneLine([exception description], 200));
+        return nil;
+    }
+}
+
+- (NSView *)findControllerOutlet:(NSString *)name {
+    @try {
+        id view = [[self findController] valueForKey:name];
+        return [view isKindOfClass:[NSView class]] ? view : nil;
+    }
+    @catch (id exception) {
+        return nil;
+    }
+}
+
+// The Find bar's strip: the SKTopBarView in the Find controller's view.
+- (NSView *)findStrip {
+    NSViewController *controller = [self findController];
+    NSView *root = [controller isKindOfClass:[NSViewController class]] && [controller isViewLoaded] ? [controller view] : nil;
+    NSMutableArray *bars = [NSMutableArray array];
+    SKSTCollectViews(root, NSClassFromString(@"SKTopBarView"), bars);
+    return [bars firstObject];
+}
+
+// The left pane's top bar: a shown SKTopBarView left of the PDF area.
+- (NSView *)leftPaneTopBar {
+    NSMutableArray *bars = [NSMutableArray array];
+    SKSTCollectViews([self windowRootView], NSClassFromString(@"SKTopBarView"), bars);
+    NSRect pdf = [self windowRectOfView:[self pdfView]];
+    NSView *best = nil;
+    for (NSView *bar in bars) {
+        NSRect r = [self windowRectOfView:bar];
+        if ([self viewIsShown:bar] == NO || SKSTIsNaN(NSMinX(pdf)) || NSMaxX(r) > NSMinX(pdf) + 1.0)
+            continue;
+        if (best == nil || NSMinY(r) < NSMinY([self windowRectOfView:best]))
+            best = bar;
+    }
+    return best;
+}
+
+- (NSSegmentedControl *)leftPaneTabs {
+    NSMutableArray *controls = [NSMutableArray array];
+    SKSTCollectViews([self leftPaneTopBar], [NSSegmentedControl class], controls);
+    return [controls firstObject];
+}
+
+- (NSString *)leftPaneTabsDescription {
+    NSSegmentedControl *tabs = [self leftPaneTabs];
+    if (tabs == nil)
+        return @"no segmented control in the left pane's top bar";
+    return [NSString stringWithFormat:@"%ld segment(s), selected %ld; %@", (long)[tabs segmentCount], (long)[tabs selectedSegment], [self leftPaneStateDescription]];
+}
+
+// The document's thumbnail table in the left pane (not Claude's pinned table).
+- (NSTableView *)thumbnailTable {
+    NSMutableArray *tables = [NSMutableArray array];
+    SKSTCollectViews([self windowRootView], [NSTableView class], tables);
+    NSTableView *pages = [self pagesTableView];
+    NSRect pdf = [self windowRectOfView:[self pdfView]];
+    NSTableView *best = nil;
+    for (NSTableView *table in tables) {
+        NSRect r = [self windowRectOfView:table];
+        if (table == pages || [self viewIsShown:table] == NO || SKSTIsNaN(NSMinX(pdf)) || NSMinX(r) >= NSMinX(pdf))
+            continue;
+        if (best == nil || [table numberOfRows] > [best numberOfRows])
+            best = table;
+    }
+    return best;
+}
+
+// The frames of a bar's controls, window coordinates, origin top left.
+- (NSDictionary<NSString *, NSValue *> *)findBarFrames {
+    NSMutableDictionary *frames = [NSMutableDictionary dictionary];
+    NSDictionary *views = @{@"strip": SKSTOrNull([self findStrip]), @"field": SKSTOrNull([self findControllerOutlet:@"findField"]),
+                            @"control": SKSTOrNull([self findControllerOutlet:@"navigationButton"]), @"done": SKSTOrNull([self findControllerOutlet:@"doneButton"]),
+                            @"message": SKSTOrNull([self findControllerOutlet:@"messageField"])};
+    for (NSString *name in views) {
+        id view = [views objectForKey:name];
+        if (view != [NSNull null] && [view window] == [self window])
+            [frames setObject:[NSValue valueWithRect:[self windowRectOfView:view]] forKey:name];
+    }
+    NSView *message = [self findControllerOutlet:@"messageField"];
+    [frames setObject:[NSValue valueWithRect:NSMakeRect([message isHiddenOrHasHiddenAncestor] ? 0.0 : 1.0, 0.0, 0.0, 0.0)] forKey:@"messageShown"];
+    return frames;
+}
+
+- (NSDictionary<NSString *, NSValue *> *)askBarFrames {
+    NSMutableDictionary *frames = [NSMutableDictionary dictionary];
+    NSDictionary *views = @{@"strip": SKSTOrNull([self barSubview:SKSTStripID]), @"field": SKSTOrNull([self barSubview:SKSTFieldID]),
+                            @"control": SKSTOrNull([self barSubview:SKSTAskID]), @"done": SKSTOrNull([self barSubview:SKSTDoneID]),
+                            @"message": SKSTOrNull([self barSubview:SKSTStatusLabelID])};
+    for (NSString *name in views) {
+        id view = [views objectForKey:name];
+        if (view != [NSNull null] && [view window] == [self window])
+            [frames setObject:[NSValue valueWithRect:[self windowRectOfView:view]] forKey:name];
+    }
+    NSView *status = [self barSubview:SKSTStatusLabelID];
+    [frames setObject:[NSValue valueWithRect:NSMakeRect(status && [status isHiddenOrHasHiddenAncestor] == NO && NSWidth([status frame]) > 0.5 ? 1.0 : 0.0, 0.0, 0.0, 0.0)] forKey:@"messageShown"];
+    return frames;
+}
+
+- (NSString *)describeBarFrames:(NSDictionary<NSString *, NSValue *> *)frames {
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSString *name in @[@"strip", @"field", @"control", @"done", @"message"]) {
+        NSValue *value = [frames objectForKey:name];
+        [items addObject:[NSString stringWithFormat:@"%@ %@", name, value ? SKSTFrameString([value rectValue]) : @"MISSING"]];
+    }
+    [items addObject:[NSString stringWithFormat:@"message shown %d", NSMinX([[frames objectForKey:@"messageShown"] rectValue]) > 0.5]];
+    return [items componentsJoinedByString:@"; "];
+}
+
+// The Ask strip is the Find strip's twin: same strip, same heights and
+// vertical positions, same right-hand edges for Done and the control, and
+// the same field left edge when neither shows its message.
+- (void)checkTwinOfFindFrames:(NSDictionary<NSString *, NSValue *> *)find askFrames:(NSDictionary<NSString *, NSValue *> *)ask {
+    SKSTLog(@"TWIN %@ find: %@", [self scn], [self describeBarFrames:find]);
+    SKSTLog(@"TWIN %@ ask:  %@", [self scn], [self describeBarFrames:ask]);
+    for (NSString *name in @[@"strip", @"field", @"control", @"done"]) {
+        NSValue *f = [find objectForKey:name], *a = [ask objectForKey:name];
+        if (f == nil || a == nil) {
+            [self fail:[NSString stringWithFormat:@"twin-%@", name] detail:[NSString stringWithFormat:@"%@ missing in the %@ bar", name, f == nil ? @"Find" : @"Ask"]];
+            continue;
+        }
+        NSRect fr = [f rectValue], ar = [a rectValue];
+        BOOL same = fabs(NSMinY(fr) - NSMinY(ar)) <= 0.5 && fabs(NSHeight(fr) - NSHeight(ar)) <= 0.5;
+        if ([name isEqualToString:@"strip"])
+            same = same && fabs(NSMinX(fr) - NSMinX(ar)) <= 0.5 && fabs(NSWidth(fr) - NSWidth(ar)) <= 0.5;
+        else if ([name isEqualToString:@"done"])
+            same = same && fabs(NSMaxX(fr) - NSMaxX(ar)) <= 0.5;
+        else if ([name isEqualToString:@"control"]) {
+            // the one-segment control is sized to be as wide as Find's two-segment one
+            SKSTLog(@"TWIN %@ control: Find %@, Ask %@; width difference %.1f, right edge difference %.1f", [self scn], SKSTFrameString(fr), SKSTFrameString(ar), NSWidth(ar) - NSWidth(fr), NSMaxX(ar) - NSMaxX(fr));
+            same = same && fabs(NSMaxX(fr) - NSMaxX(ar)) <= 0.5 && fabs(NSWidth(fr) - NSWidth(ar)) <= 0.5;
+        }
+        else if ([name isEqualToString:@"field"]) {
+            BOOL messages = NSMinX([[find objectForKey:@"messageShown"] rectValue]) > 0.5 || NSMinX([[ask objectForKey:@"messageShown"] rectValue]) > 0.5;
+            if (messages == NO)
+                same = same && fabs(NSMinX(fr) - NSMinX(ar)) <= 0.5;
+        }
+        [self check:same name:[NSString stringWithFormat:@"twin-%@", name] detail:[NSString stringWithFormat:@"Find %@, Ask %@", SKSTFrameString(fr), SKSTFrameString(ar)]];
+    }
+    // the strip is loaded from FindBar.xib: a silent fallback strip would have no Find Done button
+    NSView *findDone = [self findControllerOutlet:@"doneButton"], *askDone = [self barSubview:SKSTDoneID];
+    NSString *findDoneTitle = [findDone isKindOfClass:[NSButton class]] ? [(NSButton *)findDone title] : nil;
+    NSString *askDoneTitle = [askDone isKindOfClass:[NSButton class]] ? [(NSButton *)askDone title] : nil;
+    [self check:askDoneTitle && [askDoneTitle isEqualToString:findDoneTitle] && [self askButton] != nil && [[askDone className] isEqualToString:[findDone className]] name:@"ask-strip-from-find-nib" detail:[NSString stringWithFormat:@"Done: Find %@ \"%@\", Ask %@ \"%@\"; ask control %@", [findDone className] ?: @"-", findDoneTitle ?: @"-", [askDone className] ?: @"-", askDoneTitle ?: @"-", [[self askButton] className] ?: @"MISSING"]];
+    NSView *field = [self barSubview:SKSTFieldID];
+    NSString *placeholder = [field isKindOfClass:[NSTextField class]] ? [(NSTextField *)field placeholderString] : nil;
+    [self check:[placeholder isEqualToString:@"Ask"] name:@"ask-field-placeholder" detail:[NSString stringWithFormat:@"\"%@\"", placeholder ?: @"(none)"]];
+}
+
+// One unbroken grey band: the left pane's top bar has the strip's top and
+// bottom edges, starts at the window's left edge, meets the strip with only
+// the divider between, and has the same colour along one line.
+- (void)checkBarsAlignedWithStrip:(NSView *)strip which:(NSString *)which {
+    NSView *paneBar = [self leftPaneTopBar];
+    NSRect s = [self windowRectOfView:strip], p = [self windowRectOfView:paneBar];
+    SKSTLog(@"BARS %@ [%@] pane top bar %@ %@; strip %@; %@", [self scn], which, paneBar ? [paneBar className] : @"MISSING", paneBar ? SKSTFrameString(p) : @"-", strip ? SKSTFrameString(s) : @"MISSING", [self leftPaneTabsDescription]);
+    if (paneBar == nil || strip == nil || [self leftPaneOpen] == NO) {
+        [self fail:[@"pane-bar-and-strip-" stringByAppendingString:which] detail:[NSString stringWithFormat:@"pane open=%d, pane top bar %@, strip %@", [self leftPaneOpen], paneBar ? @"found" : @"not found", strip ? @"found" : @"not found"]];
+        return;
+    }
+    [self check:fabs(NSMinY(p) - NSMinY(s)) <= 0.5 && fabs(NSMaxY(p) - NSMaxY(s)) <= 0.5 name:[@"pane-bar-edges-match-" stringByAppendingString:which] detail:[NSString stringWithFormat:@"pane bar top %.1f bottom %.1f; strip top %.1f bottom %.1f", NSMinY(p), NSMaxY(p), NSMinY(s), NSMaxY(s)]];
+    [self check:NSMinX(p) <= 0.5 name:@"pane-flush-with-window-left-edge" detail:[NSString stringWithFormat:@"pane top bar starts at x=%.1f", NSMinX(p)]];
+    [self check:NSMinX(s) - NSMaxX(p) <= 1.5 && NSMinX(s) - NSMaxX(p) >= -0.5 name:[@"no-gap-between-pane-bar-and-" stringByAppendingString:which] detail:[NSString stringWithFormat:@"pane bar ends at %.1f, strip starts at %.1f", NSMaxX(p), NSMinX(s)]];
+    // colour along the band's middle line, clear of the controls at both ends of each bar
+    CGFloat y = NSMidY(s);
+    NSArray *points = @[[NSValue valueWithPoint:NSMakePoint(NSMinX(p) + 3.0, y)], [NSValue valueWithPoint:NSMakePoint(NSMaxX(p) - 3.0, y)],
+                        [NSValue valueWithPoint:NSMakePoint(NSMinX(s) + 3.0, y)], [NSValue valueWithPoint:NSMakePoint(NSMaxX(s) - 3.0, y)]];
+    NSArray *samples = [self paintSamplesAt:points];
+    NSInteger worst = 0;
+    NSArray *reference = [[samples firstObject] componentsSeparatedByString:@","];
+    for (NSString *sample in samples) {
+        NSArray *c = [sample componentsSeparatedByString:@","];
+        if ([c count] != 3 || [reference count] != 3) {
+            worst = 999;
+            continue;
+        }
+        for (NSUInteger i = 0; i < 3; i++)
+            worst = MAX(worst, labs([[c objectAtIndex:i] integerValue] - [[reference objectAtIndex:i] integerValue]));
+    }
+    SKSTLog(@"BARS %@ [%@] colour at y=%.1f: pane bar left %@, pane bar right %@, strip left %@, strip right %@ (largest difference %ld)", [self scn], which, y,
+            [samples count] > 0 ? [samples objectAtIndex:0] : @"-", [samples count] > 1 ? [samples objectAtIndex:1] : @"-",
+            [samples count] > 2 ? [samples objectAtIndex:2] : @"-", [samples count] > 3 ? [samples objectAtIndex:3] : @"-", (long)worst);
+    [self check:[samples count] == 4 && worst <= 6 name:[@"pane-bar-colour-matches-" stringByAppendingString:which] detail:[NSString stringWithFormat:@"%@ (largest channel difference %ld, at most 6)", [samples componentsJoinedByString:@" "], (long)worst]];
+}
+
+- (void)checkFieldMenuHoldsOptions {
+    NSView *fieldView = [self barSubview:SKSTFieldID];
+    NSMenu *menu = [fieldView isKindOfClass:[NSSearchField class]] ? [(NSSearchField *)fieldView searchMenuTemplate] : nil;
+    NSMutableArray *titles = [NSMutableArray array];
+    for (NSMenuItem *item in [menu itemArray])
+        [titles addObject:[item isSeparatorItem] ? @"—" : [item title]];
+    SKSTLog(@"MENU %@ the question field's magnifier menu: %@", [self scn], [titles componentsJoinedByString:@" | "]);
+    NSString *all = [titles componentsJoinedByString:@"\n"];
+    BOOL holds = SKSTContains(all, @"Copy Answer") && SKSTContains(all, @"New Conversation") && SKSTContains(all, @"Set API Key");
+    [self check:holds name:@"field-menu-holds-options" detail:[NSString stringWithFormat:@"%lu items: %@", (unsigned long)[titles count], SKSTOneLine([titles componentsJoinedByString:@" | "], 300)]];
+    [self check:[self barSubview:SKSTOptionsID] == nil name:@"no-options-button" detail:[[self barSubview:SKSTOptionsID] className] ?: @"none"];
+    NSControl *control = [self askButton];
+    BOOL oneSegment = [control isKindOfClass:[NSSegmentedControl class]] && [(NSSegmentedControl *)control segmentCount] == 1;
+    [self check:oneSegment name:@"ask-control-is-one-segment" detail:[self askControlDescription]];
+    [self check:[[self askControlToolTip] isEqualToString:@"Ask"] name:@"ask-control-tooltip-ask-when-idle" detail:[self askControlDescription]];
+    NSView *status = [self barSubview:SKSTStatusLabelID];
+    SKSTLog(@"INFO %@ status label: %@", [self scn], status ? [NSString stringWithFormat:@"%@ hidden=%d \"%@\"", [status className], [status isHiddenOrHasHiddenAncestor], [status isKindOfClass:[NSTextField class]] ? [(NSTextField *)status stringValue] : @"-"] : @"no SKAskStatusLabel");
+}
+
+- (BOOL)selectLeftPaneTab:(NSInteger)segment {
+    NSSegmentedControl *tabs = [self leftPaneTabs];
+    if (tabs == nil || segment >= [tabs segmentCount])
+        return NO;
+    [tabs setSelectedSegment:segment];
+    BOOL sent = [tabs sendAction:[tabs action] to:[tabs target]];
+    SKSTLog(@"STEP %@ select left pane tab %ld (as a click does): action sent=%d; now %@", [self scn], (long)segment, sent, [self leftPaneTabsDescription]);
+    return sent;
+}
+
+- (void)checkCombinedTab {
+    NSSegmentedControl *tabs = [self leftPaneTabs];
+    NSView *pinned = [self windowViewWithIdentifier:SKSTPinnedSectionID];
+    NSTableView *thumbs = [self thumbnailTable];
+    NSRect pinnedRect = [self windowRectOfView:pinned], thumbsScroll = [self windowRectOfView:[thumbs enclosingScrollView]];
+    SKSTLog(@"TAB %@ %@; pinned %@ %@; thumbnails %@ rows=%ld scroll view %@", [self scn], [self leftPaneTabsDescription], pinned ? [pinned className] : @"MISSING", pinned ? SKSTFrameString(pinnedRect) : @"-", thumbs ? [thumbs className] : @"MISSING", (long)[thumbs numberOfRows], thumbs ? SKSTFrameString(thumbsScroll) : @"-");
+    [self check:[tabs segmentCount] == 3 && [tabs selectedSegment] == 2 name:@"pane-third-tab-with-pages" detail:[self leftPaneTabsDescription]];
+    [self check:[self viewIsShown:pinned] && [self pagesRowCount] >= 1 name:@"claude-row-pinned" detail:[NSString stringWithFormat:@"pinned section shown=%d, rows %ld", [self viewIsShown:pinned], (long)[self pagesRowCount]]];
+    if (thumbs == nil) {
+        [self fail:@"thumbnails-below-pinned" detail:@"no document thumbnail table shown in the left pane"];
+        return;
+    }
+    [self check:[thumbs numberOfRows] >= 6 && NSMinY(thumbsScroll) >= NSMaxY(pinnedRect) - 0.5 name:@"thumbnails-below-pinned" detail:[NSString stringWithFormat:@"%ld thumbnails, their scroll view %@, pinned section %@", (long)[thumbs numberOfRows], SKSTFrameString(thumbsScroll), SKSTFrameString(pinnedRect)]];
+    [thumbs scrollRowToVisible:0];
+    [[thumbs enclosingScrollView] reflectScrolledClipView:[[thumbs enclosingScrollView] contentView]];
+    NSRect row0 = [thumbs rectOfRow:0];
+    NSRect visible = [thumbs visibleRect];
+    NSRect row0Window = [self windowRectOfView:thumbs];
+    row0Window = NSMakeRect(NSMinX(row0Window), NSMinY(row0Window) + (NSMinY(row0) - NSMinY([thumbs bounds])) * ([thumbs isFlipped] ? 1.0 : -1.0), NSWidth(row0), NSHeight(row0));
+    [self check:NSContainsRect(NSInsetRect(visible, -0.5, -0.5), row0) && NSMinY(row0Window) >= NSMaxY(pinnedRect) - 0.5 name:@"first-thumbnail-fully-visible" detail:[NSString stringWithFormat:@"row 0 %@ in the table, visible %@; row 0 top in the window %.1f, pinned bottom %.1f", NSStringFromRect(row0), NSStringFromRect(visible), NSMinY(row0Window), NSMaxY(pinnedRect)]];
+    NSScrollView *scroll = [thumbs enclosingScrollView];
+    CGFloat documentHeight = NSHeight([[scroll documentView] frame]), clipHeight = NSHeight([[scroll contentView] bounds]);
+    [self check:documentHeight > clipHeight + 10.0 name:@"thumbnails-scrollable" detail:[NSString stringWithFormat:@"document %.1f, visible %.1f", documentHeight, clipHeight]];
+}
+
+- (void)scrollThumbnailsBy:(CGFloat)distance {
+    NSTableView *thumbs = [self thumbnailTable];
+    NSScrollView *scroll = [thumbs enclosingScrollView];
+    NSClipView *clip = [scroll contentView];
+    if (clip == nil)
+        return;
+    NSPoint origin = [clip bounds].origin;
+    origin.y += [clip isFlipped] ? distance : -distance;
+    [clip scrollToPoint:origin];
+    [scroll reflectScrolledClipView:clip];
+}
+
+// A real click in a table (the window is not key on CI: the view under the
+// mouse must accept the first mouse, as Claude's rows do).
+- (NSView *)clickTable:(NSTableView *)table row:(NSInteger)row {
+    NSWindow *w = [self window];
+    if (table == nil || row < 0 || row >= [table numberOfRows])
+        return nil;
+    NSRect rect = [table rectOfRow:row];
+    NSPoint p = [table convertPoint:NSMakePoint(NSMidX(rect), NSMidY(rect)) toView:nil];
+    NSView *hit = [[[w contentView] superview] hitTest:p];
+    NSTimeInterval time = [[NSProcessInfo processInfo] systemUptime];
+    NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:p modifierFlags:0 timestamp:time windowNumber:[w windowNumber] context:nil eventNumber:0 clickCount:1 pressure:1.0f];
+    NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:p modifierFlags:0 timestamp:time windowNumber:[w windowNumber] context:nil eventNumber:0 clickCount:1 pressure:0.0f];
+    SKSTLog(@"STEP %@ click row %ld of %@ at %.1f,%.1f; hit %@; acceptsFirstMouse hit=%d", [self scn], (long)row, [table className], p.x, p.y, SKSTViewChain(hit, table), down ? [hit acceptsFirstMouse:down] : -1);
+    if (up)
+        [NSApp postEvent:up atStart:NO];
+    if (down)
+        [w sendEvent:down];
+    NSEvent *left = [NSApp nextEventMatchingMask:NSEventMaskLeftMouseUp untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
+    if (left)
+        [w sendEvent:left];
+    return hit;
+}
+
+- (void)buildTwinBarsScenario {
+    NSMutableArray *steps = [NSMutableArray array];
+    [steps addObject:[SKAskSelfTest action:@"left pane open" run:^(SKAskSelfTest *t) {
+        if ([t leftPaneOpen] == NO)
+            [t toggleLeftPane];
+    }]];
+    [steps addObject:[SKAskSelfTest wait:@"left pane open" timeout:3.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t leftPaneOpen]; }]];
+    [steps addObject:[SKAskSelfTest action:@"show the Find bar" run:^(SKAskSelfTest *t) {
+        [t check:[[t leftPaneTabs] segmentCount] == 2 name:@"pane-has-two-tabs-before-pages" detail:[t leftPaneTabsDescription]];
+        [t setExpectBar:NO];
+        [[t windowController] showFindBar];
+    }]];
+    [steps addObject:[SKAskSelfTest wait:@"ask bar replaced by the find bar" timeout:3.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t barIsInWindow] == NO; }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"Find bar frames" run:^(SKAskSelfTest *t) {
+        NSDictionary *frames = [t findBarFrames];
+        [t setFindFrames:frames];
+        SKSTLog(@"TWIN %@ Find bar: %@", [t scn], [t describeBarFrames:frames]);
+        [t checkBarsAlignedWithStrip:[t findStrip] which:@"find-strip"];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"find-bar-pane-open"]];
+    [steps addObjectsFromArray:[SKAskSelfTest openBar:@"(after the Find bar)"]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    [steps addObject:[SKAskSelfTest action:@"Ask bar frames: the twin" run:^(SKAskSelfTest *t) {
+        [t checkTwinOfFindFrames:[t findFrames] askFrames:[t askBarFrames]];
+        [t checkBarsAlignedWithStrip:[t barSubview:SKSTStripID] which:@"ask-strip"];
+        [t checkFieldMenuHoldsOptions];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"ask-bar-pane-open"]];
+    [self addScenario:@"twin-bars" timeout:35.0 steps:steps];
+}
+
+- (void)buildAskControlScenario {
+    NSString *slowQ = @"SKTEST-SLOW Explain each page of this document in detail.";
+    NSMutableArray *steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObject:[SKAskSelfTest action:@"ask with the control" run:^(SKAskSelfTest *t) { [t askWithControl:slowQ]; }]];
+    [steps addObject:[SKAskSelfTest wait:@"answer started" timeout:8.0 required:NO until:^BOOL(SKAskSelfTest *t) { return [t answerStarted]; }]];
+    [steps addObject:[SKAskSelfTest sleep:1.0]];
+    [steps addObject:[SKAskSelfTest action:@"while answering; press the control to stop" run:^(SKAskSelfTest *t) {
+        [t check:[t isBusy] name:@"ask-control-asks" detail:[t askControlDescription]];
+        [t check:[[t askControlToolTip] isEqualToString:@"Stop"] name:@"ask-control-tooltip-stop-while-answering" detail:[t askControlDescription]];
+        SKSTLog(@"STEP %@ pressed the control to stop (%@)", [t scn], [t pressAskControl]);
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.6]];
+    [steps addObject:[SKAskSelfTest action:@"after stopping" run:^(SKAskSelfTest *t) {
+        [t check:[t isBusy] == NO name:@"ask-control-stops" detail:[t askControlDescription]];
+        [t checkTranscriptTailContains:@"Stopped" name:@"stopped-answer-says-stopped"];
+        [t check:[[t askControlToolTip] isEqualToString:@"Ask"] name:@"ask-control-tooltip-ask-after-stop" detail:[t askControlDescription]];
+        if ([t isBusy])
+            [(NSResponder *)[t askController] cancelOperation:nil];
+    }]];
+    [self addScenario:@"ask-control-stop" timeout:30.0 steps:steps];
+}
+
+- (void)buildCombinedTabScenario {
+    NSMutableArray *steps = [NSMutableArray arrayWithObject:[SKAskSelfTest requireTypesetter]];
+    [steps addObjectsFromArray:[SKAskSelfTest ensureIdleBarOpen]];
+    [steps addObject:[SKAskSelfTest action:@"the combined tab" run:^(SKAskSelfTest *t) {
+        if ([t lastWorkPage] == nil) {
+            [t skipScenario:@"no work page from the previous scenarios"];
+            return;
+        }
+        [t setPageUnderTest:[t lastWorkPage]];
+        if ([t overlayIsShown])
+            SKSTCallVoid([t windowController], @"hideAskWorkPage", nil);
+        if ([[t leftPaneTabs] selectedSegment] != 2)
+            SKSTCallVoid([t windowController], @"selectAskPagesTab", nil);
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.6]];
+    [steps addObject:[SKAskSelfTest action:@"layout; scroll the thumbnails" run:^(SKAskSelfTest *t) {
+        [t checkCombinedTab];
+        NSView *pinned = [t windowViewWithIdentifier:SKSTPinnedSectionID];
+        NSTableView *thumbs = [t thumbnailTable];
+        [t setSettleRect:[t windowRectOfView:pinned]];
+        [t setStreamWindowFrame:thumbs ? [thumbs convertRect:[thumbs rectOfRow:0] toView:nil] : NSZeroRect];
+        [t scrollThumbnailsBy:200.0];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    [steps addObject:[SKAskSelfTest action:@"after scrolling" run:^(SKAskSelfTest *t) {
+        NSView *pinned = [t windowViewWithIdentifier:SKSTPinnedSectionID];
+        NSTableView *thumbs = [t thumbnailTable];
+        NSRect pinnedNow = [t windowRectOfView:pinned];
+        NSRect rowNow = thumbs ? [thumbs convertRect:[thumbs rectOfRow:0] toView:nil] : NSZeroRect;
+        CGFloat moved = NSMinY([t streamWindowFrame]) - NSMinY(rowNow);   // window coordinates, y up: scrolling down moves the row up
+        SKSTLog(@"TAB %@ scrolled the thumbnails by 200: row 0 moved %.1f; pinned %@ -> %@", [t scn], -moved, SKSTRectString([t settleRect]), SKSTRectString(pinnedNow));
+        [t check:NSEqualRects(NSIntegralRect(pinnedNow), NSIntegralRect([t settleRect])) && fabs(moved) >= 50.0 name:@"scrolling-thumbnails-keeps-pinned-row" detail:[NSString stringWithFormat:@"thumbnail row 0 moved %.1f pt; pinned %@ -> %@", fabs(moved), SKSTRectString([t settleRect]), SKSTRectString(pinnedNow)]];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"combined-tab-scrolled"]];
+    [steps addObject:[SKAskSelfTest action:@"click the Claude row" run:^(SKAskSelfTest *t) {
+        [[t thumbnailTable] scrollRowToVisible:0];
+        [t clickPagesRow:0];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:1.0]];
+    [steps addObject:[SKAskSelfTest action:@"overlay over the PDF, page pinned" run:^(SKAskSelfTest *t) {
+        [t check:[t overlayIsShown] && [t displayedWorkPage] == [t pageUnderTest] name:@"claude-row-opens-page-in-combined-tab" detail:[NSString stringWithFormat:@"shown=%d displayed %@", [t overlayIsShown], [[t displayedWorkPage] title] ?: @"nil"]];
+        if ([t overlayIsShown])
+            [t checkOverlayPageAtTop:@"from the combined tab"];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"combined-tab-overlay-open"]];
+    [steps addObject:[SKAskSelfTest action:@"click a document thumbnail" run:^(SKAskSelfTest *t) {
+        NSTableView *thumbs = [t thumbnailTable];
+        NSView *hit = [t clickTable:thumbs row:2];
+        // CI's window is never key: a view that does not accept the first
+        // mouse never sees the click there, whatever the app does with it
+        NSEvent *probe = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:[[t window] windowNumber] context:nil eventNumber:0 clickCount:1 pressure:1.0f];
+        if ([t overlayIsShown] && hit && probe && [hit acceptsFirstMouse:probe] == NO && [[t window] isKeyWindow] == NO) {
+            SKSTLog(@"INFO %@ the thumbnail under the mouse (%@) does not accept the first mouse and the window is not key: the click cannot reach it on CI; selecting row 2 through the table instead", [t scn], [hit className]);
+            [thumbs selectRowIndexes:[NSIndexSet indexSetWithIndex:2] byExtendingSelection:NO];
+        }
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:1.0]];
+    [steps addObject:[SKAskSelfTest action:@"page 3 shown, overlay closed" run:^(SKAskSelfTest *t) {
+        PDFPage *page = [[t pdfView] currentPage];
+        NSUInteger index = page ? [[[t pdfView] document] indexForPage:page] : NSNotFound;
+        [t check:[t overlayIsShown] == NO && [t displayedWorkPage] == nil && index == 2 name:@"document-thumbnail-closes-page-and-goes-to-it" detail:[NSString stringWithFormat:@"overlay shown=%d, PDF on page index %ld", [t overlayIsShown], index == NSNotFound ? -1L : (long)index]];
+        [t clickPagesRow:0];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:1.0]];
+    [steps addObject:[SKAskSelfTest action:@"Claude row again; then the first tab" run:^(SKAskSelfTest *t) {
+        [t check:[t overlayIsShown] && [t displayedWorkPage] == [t pageUnderTest] name:@"claude-row-opens-page-again" detail:[NSString stringWithFormat:@"shown=%d displayed %@", [t overlayIsShown], [[t displayedWorkPage] title] ?: @"nil"]];
+        [t selectLeftPaneTab:0];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"first tab: document only" run:^(SKAskSelfTest *t) {
+        NSView *pinned = [t windowViewWithIdentifier:SKSTPinnedSectionID];
+        [t check:[t viewIsShown:pinned] == NO && [t overlayIsShown] == NO && [t displayedWorkPage] == nil name:@"first-tab-hides-pinned-and-closes-page" detail:[NSString stringWithFormat:@"pinned shown=%d, overlay shown=%d; %@", [t viewIsShown:pinned], [t overlayIsShown], [t leftPaneTabsDescription]]];
+        [t check:[[t leftPaneTabs] segmentCount] == 3 name:@"third-tab-stays-while-pages-exist" detail:[t leftPaneTabsDescription]];
+        [t goToPageIndex:0];
+    }]];
+    [self addScenario:@"pages-combined-tab" timeout:50.0 steps:steps];
 }
 
 #pragma mark Scenario helpers

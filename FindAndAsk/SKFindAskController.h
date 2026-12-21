@@ -5,13 +5,15 @@
 //  Part of the Find and Ask addition to Skim. Distributed under the same
 //  BSD license as Skim; see the LICENSE file.
 //
-//  The Find and Ask bar: a strip like the find bar (question field, Ask/Stop,
-//  Done) with an answer panel hanging below it that overlays the PDF.
+//  The Find and Ask bar: the Find bar's own strip (FindBar.xib, with "Ask"
+//  where it says "Find" and one ask/stop segment where it has previous/next)
+//  with an answer panel hanging below it that overlays the PDF.
 //  Built in code (view tree in SKFindAskController.m). Main thread only.
 //
 //  Views carry NSUserInterfaceItemIdentifiers for the self-test: SKAskBar
-//  (the view), SKAskStrip, SKAskQuestionField, SKAskSpinner, SKAskAskButton,
-//  SKAskOptionsButton, SKAskDoneButton, SKAskResizeHandle (the answer
+//  (the view), SKAskStrip, SKAskStatusLabel, SKAskSpinner, SKAskQuestionField,
+//  SKAskAskButton (the one-segment ask/stop control), SKAskDoneButton,
+//  SKAskResizeHandle (the answer
 //  panel's bottom edge), SKAskAnswerArea (hidden with height
 //  0 when empty) and SKAskAnswerTextView.
 //

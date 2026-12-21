@@ -5,14 +5,15 @@
 //  Part of the Find and Ask addition to Skim. Distributed under the same
 //  BSD license as Skim; see the LICENSE file.
 //
-//  "Claude's Pages", the third tab of the contents pane: one row per work
-//  page, oldest at the top, each a thumbnail of the top of the page (cut to
-//  the shape of a Letter page) with its title under it. Built in code and
-//  styled from Skim's own thumbnail table, so it looks like the tab beside it.
+//  Claude's pages in the contents pane's third tab: a section pinned above
+//  the document's thumbnails, one row per work page, oldest at the top, each
+//  a thumbnail of the top of the page (cut to the shape of a Letter page)
+//  with its title under it, and a hairline under the last row. Built in code
+//  and styled from Skim's own thumbnail table, so it reads as part of it.
 //  Main thread only.
 //
-//  Identifiers for the self-test: SKAskPagesTable (the table) and
-//  SKAskPagesEmptyLabel (shown while there are no pages).
+//  Identifiers for the self-test: SKAskPagesPinnedSection (the section) and
+//  SKAskPagesTable (its table).
 //
 
 #import <Cocoa/Cocoa.h>
@@ -20,6 +21,9 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @class SKAskPagesListController, SKAskWorkPage, SKTableView;
+
+/// The hairline under the section's rows.
+extern const CGFloat SKAskPagesSectionHairlineHeight;
 
 @protocol SKAskPagesListControllerDelegate <NSObject>
 /// The reader picked a row: a click (also on the row already selected), a
@@ -35,9 +39,18 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithTemplateTableView:(nullable NSTableView *)templateTableView NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
-/// What the side pane swaps in, like the scroll views of LeftSideView.xib.
+/// The pinned section: the list's scroll view over the hairline. Its owner
+/// places it and sets its height (at most the content height plus the
+/// hairline); the list scrolls inside it when it is shorter.
+@property (nonatomic, readonly) NSView *sectionView;
 @property (nonatomic, readonly) NSScrollView *scrollView;
 @property (nonatomic, readonly) SKTableView *tableView;
+
+/// Height of all rows (the section adds the hairline), and a handler called
+/// whenever it may have changed: pages, row heights, column width. It may
+/// be called during layout.
+@property (nonatomic, readonly) CGFloat contentHeight;
+@property (nonatomic, nullable, copy) void (^contentHeightDidChangeHandler)(void);
 
 @property (nonatomic, nullable, weak) id <SKAskPagesListControllerDelegate> delegate;
 
@@ -51,10 +64,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// nil deselects.
 - (void)selectPage:(nullable SKAskWorkPage *)page;
 @property (nonatomic, nullable, readonly) SKAskWorkPage *selectedPage;
-
-/// The part of the scroll view's top hidden under the title bar and the
-/// pane's top bar, so the empty-state label is centred in what is visible.
-- (void)setTopInset:(CGFloat)topInset;
 
 @end
 

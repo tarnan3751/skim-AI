@@ -43,8 +43,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class SKOutlineView, SKTableView, SKAskPagesListController;
 
-// -tableViews holds the thumbnails, the outline and Claude's Pages at the
-// index of their SKLeftSidePaneState, then the two find tables from here on.
+// -tableViews holds the table shown for each SKLeftSidePaneState at the
+// state's index (Claude's Pages shows the thumbnails, under the pinned
+// section of Claude's pages), then the two find tables from here on.
 #define SKLeftSideFindTableIndex 3
 
 @interface SKLeftSideViewController : SKSideViewController {
@@ -60,6 +61,10 @@ NS_ASSUME_NONNULL_BEGIN
     SKTableView *groupedFindTableView;
     
     SKAskPagesListController *askPagesListController;
+    NSLayoutConstraint *askPagesSectionHeightConstraint;
+    NSArray<NSLayoutConstraint *> *askPagesSectionConstraints;
+    CGFloat thumbnailBaseTopInset;
+    BOOL askPagesSectionUpdateScheduled;
 }
 
 @property (nonatomic, nullable, strong) IBOutlet NSArrayController *findArrayController;
@@ -70,9 +75,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, nullable, strong) IBOutlet SKTableView *findTableView;
 @property (nonatomic, nullable, strong) IBOutlet SKTableView *groupedFindTableView;
 
-/// Claude's Pages, the third segment; built in code when the view loads.
+/// Claude's pages, pinned above the thumbnails in the third tab; built in
+/// code when the view loads.
 @property (nonatomic, nullable, readonly) SKAskPagesListController *askPagesListController;
 @property (nonatomic, nullable, readonly) SKTableView *askPagesTableView;
+
+/// The third segment exists only while Claude has made pages. Switch the pane
+/// away from SKSidePaneStateAskPages before removing it.
+@property (nonatomic) BOOL showsAskPagesSegment;
 
 @end
 

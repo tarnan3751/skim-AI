@@ -19,19 +19,14 @@
 #import "SKTopBarView.h"
 #import "SKSearchFieldCell.h"
 #import "NSMenu_SKExtensions.h"
+#import "NSSegmentedControl_SKExtensions.h"
 #import "NSView_SKExtensions.h"
 #import "NSWindow_SKExtensions.h"
 
-// Same metrics as FindBar.xib
+// The strip is Skim's own FindBar.xib (see -loadStripFromFindBarNib); these
+// only place what the nib does not have.
 #define STRIP_HEIGHT        36.0
-#define BAR_MARGIN          8.0
-#define MIN_FIELD_WIDTH     32.0
-#define BUTTON_FONT_SIZE    12.0
-#define MIN_BUTTON_WIDTH    44.0
-#define SPINNER_SIZE        16.0
-#define MIN_OPTIONS_WIDTH   32.0
-// below this width of the field the options button, then the spinner, give up their space
-#define COMFORTABLE_FIELD_WIDTH 120.0
+#define SPINNER_GAP         4.0
 
 #define SHADOW_HEIGHT       4.0
 // The panel's height is min(text height, cap); the cap is
@@ -74,7 +69,7 @@ static NSString * const SKAskStripIdentifier = @"SKAskStrip";
 static NSString * const SKAskQuestionFieldIdentifier = @"SKAskQuestionField";
 static NSString * const SKAskSpinnerIdentifier = @"SKAskSpinner";
 static NSString * const SKAskAskButtonIdentifier = @"SKAskAskButton";
-static NSString * const SKAskOptionsButtonIdentifier = @"SKAskOptionsButton";
+static NSString * const SKAskStatusLabelIdentifier = @"SKAskStatusLabel";
 static NSString * const SKAskDoneButtonIdentifier = @"SKAskDoneButton";
 static NSString * const SKAskAnswerAreaIdentifier = @"SKAskAnswerArea";
 static NSString * const SKAskAnswerTextViewIdentifier = @"SKAskAnswerTextView";
@@ -127,16 +122,26 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
 @end
 
-// A search field drawn like the find bar's (SKSearchFieldCell).
-@interface SKAskSearchField : NSSearchField
+// The File's Owner while FindBar.xib is loaded for the Ask strip: it answers
+// to the outlets, actions and binding the nib names (those of
+// SKFindController), so the nib loads exactly as it does for the Find bar.
+// The controller then takes the views and rewires them.
+@interface SKAskFindBarNibOwner : NSObject
+@property (nonatomic, nullable, strong) NSView *view;
+@property (nonatomic, nullable, strong) NSSearchField *findField;
+@property (nonatomic, nullable, strong) NSTextField *messageField;
+@property (nonatomic, nullable, strong) NSButton *doneButton;
+@property (nonatomic, nullable, strong) NSSegmentedControl *navigationButton;
+@property (nonatomic, nullable, strong) NSLayoutConstraint *topConstraint;
+@property (nonatomic, nullable, copy) NSString *findString;
+- (IBAction)find:(nullable id)sender;
+- (IBAction)remove:(nullable id)sender;
 @end
 
-@implementation SKAskSearchField
-
-+ (Class)cellClass {
-    return [SKSearchFieldCell class];
-}
-
+@implementation SKAskFindBarNibOwner
+@synthesize view, findField, messageField, doneButton, navigationButton, topConstraint, findString;
+- (IBAction)find:(id)sender {}
+- (IBAction)remove:(id)sender {}
 @end
 
 // One question and what came of it.
@@ -175,11 +180,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 - (IBAction)questionFieldAction:(id)sender;
 - (void)scheduledRender;
 - (void)scheduledAnswerAreaUpdate;
-- (void)scheduledStripUpdate;
 - (void)answerTextViewFrameDidChange:(NSNotification *)notification;
 - (void)answerClipViewFrameDidChange:(NSNotification *)notification;
 - (void)answerClipViewBoundsDidChange:(NSNotification *)notification;
-- (void)stripFrameDidChange:(NSNotification *)notification;
 - (void)contentViewFrameDidChange:(NSNotification *)notification;
 - (void)workPagesDidChange:(NSNotification *)notification;
 @end
@@ -188,8 +191,8 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 //
 //   SKAskContainerView "SKAskBar"            top pinned by the window controller
 //   |- SKTopBarView "SKAskStrip"              36 high, like the find bar; its top is topConstraint
-//   |    |- field "SKAskQuestionField", spinner "SKAskSpinner", Ask/Stop "SKAskAskButton",
-//   |       options pull-down "SKAskOptionsButton", Done "SKAskDoneButton"
+//   |    |- (FindBar.xib) status "SKAskStatusLabel" with spinner "SKAskSpinner",
+//   |       field "SKAskQuestionField", ask/stop "SKAskAskButton", Done "SKAskDoneButton"
 //   |- SKAskAnswerAreaView "SKAskAnswerArea"  below the strip; height = one constraint
 //   |    |- background, scroll view > SKAskAnswerTextView "SKAskAnswerTextView", separator
 //   |- SKAskShadowView                        4 high, below the answer panel
@@ -207,21 +210,19 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     SKTopBarView *strip;
     NSSearchField *field;
     NSProgressIndicator *spinner;
-    NSButton *askButton;
-    NSPopUpButton *optionsButton;
+    NSTextField *statusLabel;
+    NSSegmentedControl *askControl;
     NSButton *doneButton;
+    // the hidden status label keeps Find's "Not found" text, so it holds the same room
+    NSString *idleStatusText;
+    NSLayoutConstraint *spinnerRoomConstraint;
+    NSImage *askImage;
+    NSImage *stopImage;
     SKAskAnswerAreaView *answerArea;
     SKAskShadowView *shadowView;
     NSLayoutConstraint *stripTopConstraint;
     NSLayoutConstraint *answerHeightConstraint;
-    NSLayoutConstraint *spinnerGapConstraint;
-    NSLayoutConstraint *spinnerWidthConstraint;
-    NSLayoutConstraint *optionsGapConstraint;
-    NSLayoutConstraint *optionsWidthConstraint;
     NSArray<NSLayoutConstraint *> *superviewConstraints;
-    CGFloat askWidth;
-    CGFloat optionsWidth;
-    CGFloat doneWidth;
 
     // The transcript: text before frozenLength belongs to finished exchanges
     // (frozenExchanges) and is never touched again; the current exchange is
@@ -256,7 +257,6 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     BOOL awaitingAnswer;
     BOOL renderScheduled;
     BOOL answerAreaUpdateScheduled;
-    BOOL stripUpdateScheduled;
     // keep the end of the transcript in view; cleared when the user scrolls up
     BOOL followsAnswer;
     BOOL isScrollingAnswer;
@@ -297,7 +297,6 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         awaitingAnswer = NO;
         renderScheduled = NO;
         answerAreaUpdateScheduled = NO;
-        stripUpdateScheduled = NO;
         followsAnswer = YES;
         isScrollingAnswer = NO;
         isRemovingBar = NO;
@@ -319,10 +318,8 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 - (void)cancelScheduledUpdates {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledRender) object:nil];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledAnswerAreaUpdate) object:nil];
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledStripUpdate) object:nil];
     renderScheduled = NO;
     answerAreaUpdateScheduled = NO;
-    stripUpdateScheduled = NO;
 }
 
 - (void)invalidate {
@@ -336,33 +333,6 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 }
 
 #pragma mark View
-
-- (NSButton *)barButtonWithTitle:(NSString *)title action:(SEL)action {
-    NSButton *button = [[NSButton alloc] initWithFrame:NSMakeRect(0.0, 0.0, MIN_BUTTON_WIDTH, 19.0)];
-    [button setButtonType:NSButtonTypeMomentaryPushIn];
-    [button setBezelStyle:NSBezelStyleRoundRect];
-    [button setFont:[NSFont systemFontOfSize:BUTTON_FONT_SIZE]];
-    [button setTitle:title];
-    [button setTarget:self];
-    [button setAction:action];
-    [button setTranslatesAutoresizingMaskIntoConstraints:NO];
-    [button setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [button setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationVertical];
-    [button setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    return button;
-}
-
-// The width that fits every title the button shows, so it never changes width.
-- (CGFloat)widthOfButton:(NSButton *)button forTitles:(NSArray<NSString *> *)titles {
-    NSString *title = [button title];
-    CGFloat width = MIN_BUTTON_WIDTH;
-    for (NSString *aTitle in titles) {
-        [button setTitle:aTitle];
-        width = MAX(width, ceil([button intrinsicContentSize].width));
-    }
-    [button setTitle:title];
-    return width;
-}
 
 - (NSString *)toolTipForModel:(NSString *)model {
     if ([model rangeOfString:@"haiku"].location != NSNotFound)
@@ -394,19 +364,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     }];
 }
 
-// The options menu: the visible pull-down and the field's magnifier menu.
-- (NSMenu *)optionsMenuWithTitleItem:(BOOL)withTitleItem {
+// The options: the field's magnifier menu, as Find's holds "Ignore Case".
+- (NSMenu *)optionsMenu {
     NSMenu *menu = [NSMenu menu];
-    if (withTitleItem) {
-        // a pull-down button shows its first item and never offers it
-        NSMenuItem *titleItem = [menu addItemWithTitle:@"" action:NULL target:nil];
-        NSImage *image = nil;
-        if (@available(macOS 11.0, *))
-            image = [NSImage imageWithSystemSymbolName:@"ellipsis.circle" accessibilityDescription:NSLocalizedString(@"Find and Ask options", @"Accessibility description")];
-        if (image == nil)
-            image = [NSImage imageNamed:NSImageNameActionTemplate];
-        [titleItem setImage:image];
-    }
     [menu addItemWithTitle:NSLocalizedString(@"Copy Answer", @"Menu item title") action:@selector(copyAnswer:) target:self];
     [menu addItemWithTitle:NSLocalizedString(@"New Conversation", @"Menu item title") action:@selector(newConversation:) target:self];
     [menu addItem:[NSMenuItem separatorItem]];
@@ -418,7 +378,6 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         [item setIndentationLevel:1];
         [item setToolTip:[self toolTipForModel:model]];
     }
-    [menu addItem:[NSMenuItem separatorItem]];
     [menu addItem:[NSMenuItem separatorItem]];
     // no action, so it is a disabled section title, like "Model"
     [menu addItemWithTitle:NSLocalizedString(@"Page Images", @"Menu item title") action:NULL target:nil];
@@ -455,86 +414,138 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     return menu;
 }
 
-- (void)loadView {
-    NSRect frame = NSMakeRect(0.0, 0.0, 400.0, STRIP_HEIGHT + SHADOW_HEIGHT);
-    SKAskContainerView *view = [[SKAskContainerView alloc] initWithFrame:frame];
-    [view setTranslatesAutoresizingMaskIntoConstraints:NO];
-    [view setIdentifier:SKAskBarIdentifier];
+// Template images for the one-segment ask/stop control, in the family of
+// Find's previous/next arrows: "ask" is Find's next arrow turned to point up.
+- (NSImage *)askControlImageForStop:(BOOL)stop {
+    NSImage *arrow = [NSImage imageNamed:NSImageNameGoRightTemplate];
+    NSSize arrowSize = arrow ? [arrow size] : NSMakeSize(10.0, 14.0);
+    NSSize size = NSMakeSize(arrowSize.height, arrowSize.width);
+    NSImage *image = [NSImage imageWithSize:size flipped:NO drawingHandler:^BOOL(NSRect dstRect){
+        if (stop || arrow == nil) {
+            CGFloat side = floor(0.6 * MIN(NSWidth(dstRect), NSHeight(dstRect)));
+            [[NSColor blackColor] setFill];
+            NSRectFill(NSMakeRect(floor(NSMidX(dstRect) - 0.5 * side), floor(NSMidY(dstRect) - 0.5 * side), side, side));
+        } else {
+            NSAffineTransform *transform = [NSAffineTransform transform];
+            [transform translateXBy:NSMidX(dstRect) yBy:NSMidY(dstRect)];
+            // counterclockwise: right becomes up
+            [transform rotateByDegrees:90.0];
+            [transform concat];
+            [arrow drawInRect:NSMakeRect(-0.5 * arrowSize.width, -0.5 * arrowSize.height, arrowSize.width, arrowSize.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+        }
+        return YES;
+    }];
+    [image setTemplate:YES];
+    return image;
+}
 
-    // The strip: an SKTopBarView of fixed height, exactly like FindBar.xib. Its
-    // subviews go into its private, frame-managed content view, which is only
-    // safe because its height never changes. Its own bottom separator
-    // separates it from the answer panel.
-    strip = [[SKTopBarView alloc] initWithFrame:NSMakeRect(0.0, SHADOW_HEIGHT, NSWidth(frame), STRIP_HEIGHT)];
+// The strip is the Find bar itself: FindBar.xib is loaded again and its bar
+// (SKTopBarView with the "Not found" label, search field, previous/next
+// control and Done, and all its constraints) is taken over. So both bars have
+// the same classes, sizes, fonts, bezels, margins and localized Done, on every
+// macOS, and switching between Cmd-F and Shift-Cmd-F changes only the words.
+- (void)loadStripFromFindBarNib {
+    SKAskFindBarNibOwner *owner = [[SKAskFindBarNibOwner alloc] init];
+    NSNib *nib = [[NSNib alloc] initWithNibNamed:@"FindBar" bundle:nil];
+    NSArray *topLevelObjects = nil;
+    if ([nib instantiateWithOwner:owner topLevelObjects:&topLevelObjects] == NO || [[[owner view] subviews] count] == 0) {
+        NSLog(@"Find and Ask: could not load FindBar.xib");
+        strip = [[SKTopBarView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 400.0, STRIP_HEIGHT)];
+        [strip setTranslatesAutoresizingMaskIntoConstraints:NO];
+        [[[strip heightAnchor] constraintEqualToConstant:STRIP_HEIGHT] setActive:YES];
+        field = [[NSSearchField alloc] initWithFrame:NSMakeRect(8.0, 7.0, 200.0, 22.0)];
+        [strip addSubview:field];
+    } else {
+        // like -[SKFindController height]: the bar is the root's first subview
+        NSView *bar = [[[owner view] subviews] firstObject];
+        strip = [bar isKindOfClass:[SKTopBarView class]] ? (SKTopBarView *)bar : nil;
+        // drops the nib root's constraints on the bar; the bar's own (height, controls) stay
+        [bar removeFromSuperview];
+        if (strip == nil) {
+            strip = [[SKTopBarView alloc] initWithFrame:[bar frame]];
+            [strip setTranslatesAutoresizingMaskIntoConstraints:NO];
+            [[[strip heightAnchor] constraintEqualToConstant:STRIP_HEIGHT] setActive:YES];
+        }
+        field = [owner findField];
+        statusLabel = [owner messageField];
+        askControl = [owner navigationButton];
+        doneButton = [owner doneButton];
+    }
     [strip setTranslatesAutoresizingMaskIntoConstraints:NO];
     [strip setIdentifier:SKAskStripIdentifier];
     [strip setAccessibilityLabel:NSLocalizedString(@"find and ask bar", @"Accessibility description")];
-    [strip setPostsFrameChangedNotifications:YES];
 
-    field = [[SKAskSearchField alloc] initWithFrame:NSMakeRect(BAR_MARGIN, 7.0, 200.0, 22.0)];
-    [field setTranslatesAutoresizingMaskIntoConstraints:NO];
+    // the field: Find's, holding a question
+    [field unbind:NSValueBinding];
+    [field setStringValue:@""];
     [field setIdentifier:SKAskQuestionFieldIdentifier];
-    NSSearchFieldCell *cell = (NSSearchFieldCell *)[field cell];
-    [cell setScrollable:YES];
-    [cell setWraps:NO];
-    [cell setLineBreakMode:NSLineBreakByClipping];
-    [cell setSendsWholeSearchString:YES];
-    [cell setSendsSearchStringImmediately:NO];
-    [cell setSendsActionOnEndEditing:NO];
-    [field setFont:[NSFont messageFontOfSize:0.0]];
-    [field setPlaceholderString:NSLocalizedString(@"Ask about this document", @"placeholder")];
-    [field setSearchMenuTemplate:[self optionsMenuWithTitleItem:NO]];
+    [field setPlaceholderString:NSLocalizedString(@"Ask", @"placeholder")];
+    [field setSearchMenuTemplate:[self optionsMenu]];
     [field setDelegate:self];
-    // sent when the field is cleared with its cancel button (Return is handled in -control:textView:doCommandBySelector:)
+    // sent as the text changes and when it is cleared (Return is handled in -control:textView:doCommandBySelector:)
     [field setTarget:self];
     [field setAction:@selector(questionFieldAction:)];
     [field setAccessibilityLabel:NSLocalizedString(@"question", @"Accessibility description")];
-    [field setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [field setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [field setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationVertical];
-    [strip addSubview:field];
 
-    spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0.0, 0.0, SPINNER_SIZE, SPINNER_SIZE)];
+    // where Find says "Not found": the short status, shown and hidden the same way
+    idleStatusText = [statusLabel stringValue];
+    [statusLabel setIdentifier:SKAskStatusLabelIdentifier];
+    [statusLabel setHidden:YES];
+
+    // where Find has previous/next: one segment, ask or stop, as wide as Find's two
+    if (askControl) {
+        CGFloat findWidth = [askControl intrinsicContentSize].width;
+        [askControl setSegmentCount:1];
+        [askControl setImage:[self askControlImageForStop:NO] forSegment:0];
+        // the nib gives each segment a fixed width (19); what the control adds
+        // around its segments is measured, so the one segment fills Find's width
+        CGFloat segmentWidth = [askControl widthForSegment:0];
+        CGFloat overhead = [askControl intrinsicContentSize].width - segmentWidth;
+        if (segmentWidth > 0.0 && findWidth > overhead + 1.0)
+            [askControl setWidth:findWidth - overhead forSegment:0];
+        [askControl setTarget:self];
+        [askControl setAction:@selector(askOrStop:)];
+        [askControl setIdentifier:SKAskAskButtonIdentifier];
+    }
+
+    // Done closes; no Esc key equivalent (unlike Find's): Esc is handled where
+    // the focus is (-cancelOperation:), so it never closes the bar from the PDF
+    // and does exactly one thing: stop an answer, or else close the bar.
+    [doneButton setTarget:self];
+    [doneButton setAction:@selector(remove:)];
+    [doneButton setKeyEquivalent:@""];
+    [doneButton setIdentifier:SKAskDoneButtonIdentifier];
+
+    // the spinner sits left of the status label and is shown with it, so
+    // while the label is hidden it takes nothing from the field
+    spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0.0, 0.0, 16.0, 16.0)];
     [spinner setTranslatesAutoresizingMaskIntoConstraints:NO];
     [spinner setIdentifier:SKAskSpinnerIdentifier];
     [spinner setStyle:NSProgressIndicatorStyleSpinning];
     [spinner setControlSize:NSControlSizeSmall];
     [spinner setIndeterminate:YES];
     [spinner setDisplayedWhenStopped:NO];
+    [spinner setHidden:YES];
     [strip addSubview:spinner];
+    if (statusLabel) {
+        [NSLayoutConstraint activateConstraints:@[
+            [[spinner trailingAnchor] constraintEqualToAnchor:[statusLabel leadingAnchor] constant:-SPINNER_GAP],
+            [[spinner centerYAnchor] constraintEqualToAnchor:[statusLabel centerYAnchor]]]];
+        // keeps the spinner inside the strip while it shows; above the label's
+        // own leading constraint (251) and below everything that is required,
+        // so it can only give way
+        spinnerRoomConstraint = [[spinner leadingAnchor] constraintGreaterThanOrEqualToAnchor:[strip leadingAnchor] constant:8.0];
+        [spinnerRoomConstraint setPriority:252.0];
+    }
+}
 
-    NSString *askTitle = NSLocalizedString(@"Ask", @"Button title");
-    NSString *stopTitle = NSLocalizedString(@"Stop", @"Button title");
-    askButton = [self barButtonWithTitle:askTitle action:@selector(askOrStop:)];
-    [askButton setIdentifier:SKAskAskButtonIdentifier];
-    [strip addSubview:askButton];
-    askWidth = [self widthOfButton:askButton forTitles:@[askTitle, stopTitle]];
+- (void)loadView {
+    NSRect frame = NSMakeRect(0.0, 0.0, 400.0, STRIP_HEIGHT + SHADOW_HEIGHT);
+    SKAskContainerView *view = [[SKAskContainerView alloc] initWithFrame:frame];
+    [view setTranslatesAutoresizingMaskIntoConstraints:NO];
+    [view setIdentifier:SKAskBarIdentifier];
 
-    optionsButton = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0.0, 0.0, MIN_OPTIONS_WIDTH, 19.0) pullsDown:YES];
-    [optionsButton setTranslatesAutoresizingMaskIntoConstraints:NO];
-    [optionsButton setIdentifier:SKAskOptionsButtonIdentifier];
-    [optionsButton setBezelStyle:NSBezelStyleRoundRect];
-    [optionsButton setFont:[NSFont systemFontOfSize:BUTTON_FONT_SIZE]];
-    [[optionsButton cell] setArrowPosition:NSPopUpNoArrow];
-    [optionsButton setImagePosition:NSImageOnly];
-    [optionsButton setMenu:[self optionsMenuWithTitleItem:YES]];
-    [optionsButton setToolTip:NSLocalizedString(@"Find and Ask options", @"Tool tip message")];
-    [optionsButton setAccessibilityLabel:NSLocalizedString(@"Find and Ask options", @"Accessibility description")];
-    [optionsButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [optionsButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationVertical];
-    // its width is set by optionsWidthConstraint (0 when there is no room for it)
-    [optionsButton setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [strip addSubview:optionsButton];
-    optionsWidth = MAX(MIN_OPTIONS_WIDTH, ceil([optionsButton intrinsicContentSize].width));
-
-    doneButton = [self barButtonWithTitle:NSLocalizedString(@"Done", @"Button title") action:@selector(remove:)];
-    [doneButton setIdentifier:SKAskDoneButtonIdentifier];
-    // No Esc key equivalent (unlike the find bar's Done): Esc is handled where
-    // the focus is (-cancelOperation:), so it never closes the bar from the PDF
-    // and does exactly one thing: stop an answer, or else close the bar.
-    [strip addSubview:doneButton];
-    doneWidth = [self widthOfButton:doneButton forTitles:@[[doneButton title]]];
-
+    [self loadStripFromFindBarNib];
     [view addSubview:strip];
 
     // the answer panel
@@ -558,21 +569,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     stripTopConstraint = [[strip topAnchor] constraintEqualToAnchor:[view topAnchor]];
     answerHeightConstraint = [[answerArea heightAnchor] constraintEqualToConstant:0.0];
     [answerHeightConstraint setPriority:ANSWER_HEIGHT_PRIORITY];
-    // Like the find field's leading constraint: in a narrow pane the field
-    // slides out to the left before the strip could push on the pane. Nothing
-    // in the strip ties its left edge to its right edge at a required
-    // priority, so the strip never asks for a minimum width.
-    NSLayoutConstraint *fieldLeadingConstraint = [[field leadingAnchor] constraintEqualToAnchor:[strip leadingAnchor] constant:BAR_MARGIN];
-    [fieldLeadingConstraint setPriority:251.0];
-    spinnerGapConstraint = [[spinner leadingAnchor] constraintEqualToAnchor:[field trailingAnchor] constant:BAR_MARGIN];
-    spinnerWidthConstraint = [[spinner widthAnchor] constraintEqualToConstant:SPINNER_SIZE];
-    optionsGapConstraint = [[optionsButton leadingAnchor] constraintEqualToAnchor:[askButton trailingAnchor] constant:BAR_MARGIN];
-    optionsWidthConstraint = [[optionsButton widthAnchor] constraintEqualToConstant:optionsWidth];
-
     [NSLayoutConstraint activateConstraints:@[
         // vertical chain: strip, answer panel, shadow; the view is as tall as they are
         stripTopConstraint,
-        [[strip heightAnchor] constraintEqualToConstant:STRIP_HEIGHT],
         [[answerArea topAnchor] constraintEqualToAnchor:[strip bottomAnchor]],
         answerHeightConstraint,
         [[answerArea heightAnchor] constraintGreaterThanOrEqualToConstant:0.0],
@@ -585,69 +584,17 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         [[answerArea leadingAnchor] constraintEqualToAnchor:[view leadingAnchor]],
         [[view trailingAnchor] constraintEqualToAnchor:[answerArea trailingAnchor]],
         [[shadowView leadingAnchor] constraintEqualToAnchor:[view leadingAnchor]],
-        [[view trailingAnchor] constraintEqualToAnchor:[shadowView trailingAnchor]],
-        // the strip: [field][spinner][Ask][options][Done], as FindBar.xib
-        fieldLeadingConstraint,
-        [[field centerYAnchor] constraintEqualToAnchor:[strip centerYAnchor]],
-        [[field widthAnchor] constraintGreaterThanOrEqualToConstant:MIN_FIELD_WIDTH],
-        spinnerGapConstraint,
-        spinnerWidthConstraint,
-        [[spinner heightAnchor] constraintEqualToConstant:SPINNER_SIZE],
-        [[spinner centerYAnchor] constraintEqualToAnchor:[strip centerYAnchor]],
-        [[askButton leadingAnchor] constraintEqualToAnchor:[spinner trailingAnchor] constant:BAR_MARGIN],
-        [[askButton centerYAnchor] constraintEqualToAnchor:[strip centerYAnchor]],
-        [[askButton widthAnchor] constraintGreaterThanOrEqualToConstant:askWidth],
-        optionsGapConstraint,
-        optionsWidthConstraint,
-        [[optionsButton centerYAnchor] constraintEqualToAnchor:[strip centerYAnchor]],
-        [[doneButton leadingAnchor] constraintEqualToAnchor:[optionsButton trailingAnchor] constant:BAR_MARGIN],
-        [[doneButton centerYAnchor] constraintEqualToAnchor:[strip centerYAnchor]],
-        [[doneButton widthAnchor] constraintGreaterThanOrEqualToConstant:doneWidth],
-        [[strip trailingAnchor] constraintEqualToAnchor:[doneButton trailingAnchor] constant:BAR_MARGIN]]];
+        [[view trailingAnchor] constraintEqualToAnchor:[shadowView trailingAnchor]]]];
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     NSClipView *clipView = [[answerArea scrollView] contentView];
     [nc addObserver:self selector:@selector(answerTextViewFrameDidChange:) name:NSViewFrameDidChangeNotification object:textView];
     [nc addObserver:self selector:@selector(answerClipViewFrameDidChange:) name:NSViewFrameDidChangeNotification object:clipView];
     [nc addObserver:self selector:@selector(answerClipViewBoundsDidChange:) name:NSViewBoundsDidChangeNotification object:clipView];
-    [nc addObserver:self selector:@selector(stripFrameDidChange:) name:NSViewFrameDidChangeNotification object:strip];
 
     [self setView:view];
 
     [self updateControls];
-}
-
-// In a narrow pane the options button gives up its place first (its items
-// are also in the field's magnifier menu), then the spinner (the status also
-// shows in the answer panel); the field shrinks to its minimum; and only then
-// does the field slide out to the left.
-- (void)updateStripCompaction {
-    if (strip == nil)
-        return;
-    CGFloat width = NSWidth([strip frame]);
-    CGFloat buttons = BAR_MARGIN + askWidth + BAR_MARGIN + doneWidth + BAR_MARGIN;
-    CGFloat withSpinner = BAR_MARGIN + COMFORTABLE_FIELD_WIDTH + BAR_MARGIN + SPINNER_SIZE + buttons;
-    BOOL showsSpinner = width >= withSpinner;
-    BOOL showsOptions = width >= withSpinner + BAR_MARGIN + optionsWidth;
-    [spinnerGapConstraint setConstant:showsSpinner ? BAR_MARGIN : 0.0];
-    [spinnerWidthConstraint setConstant:showsSpinner ? SPINNER_SIZE : 0.0];
-    [spinner setHidden:showsSpinner == NO];
-    [optionsGapConstraint setConstant:showsOptions ? BAR_MARGIN : 0.0];
-    [optionsWidthConstraint setConstant:showsOptions ? optionsWidth : 0.0];
-    [optionsButton setHidden:showsOptions == NO];
-}
-
-- (void)stripFrameDidChange:(NSNotification *)notification {
-    if (stripUpdateScheduled)
-        return;
-    stripUpdateScheduled = YES;
-    // not from inside the layout pass that changed the frame
-    [self performSelector:@selector(scheduledStripUpdate) withObject:nil afterDelay:0.0 inModes:@[NSRunLoopCommonModes]];
-}
-
-- (void)scheduledStripUpdate {
-    stripUpdateScheduled = NO;
-    [self updateStripCompaction];
 }
 
 #pragma mark Accessors
@@ -776,7 +723,6 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     }
 
     [self prepareSession];
-    [self updateStripCompaction];
     [self updateControls];
     // text that streamed in while the bar was hidden
     if (renderScheduled)
@@ -1094,27 +1040,57 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 }
 
 - (void)updateControls {
-    if (askButton == nil)
+    if (strip == nil)
         return;
-    if (awaitingAnswer) {
-        [askButton setTitle:NSLocalizedString(@"Stop", @"Button title")];
-        [askButton setToolTip:NSLocalizedString(@"Stop answering", @"Tool tip message")];
-        [askButton setEnabled:YES];
-    } else {
-        NSString *question = [[field stringValue] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        [askButton setTitle:NSLocalizedString(@"Ask", @"Button title")];
-        [askButton setToolTip:[NSString stringWithFormat:NSLocalizedString(@"Ask %@ about this document", @"Tool tip message, the argument is the model name"), [SKAskSettings displayNameForModel:[SKAskSettings model]]]];
-        [askButton setEnabled:[question length] > 0];
+    NSString *question = [[field stringValue] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    // tag 1 while an answer is in flight (the control stops it), 0 when it asks
+    [askControl setTag:awaitingAnswer ? 1 : 0 forSegment:0];
+    if (askImage == nil) {
+        askImage = [self askControlImageForStop:NO];
+        stopImage = [self askControlImageForStop:YES];
     }
+    [askControl setImage:awaitingAnswer ? stopImage : askImage forSegment:0];
+    [askControl setHelp:awaitingAnswer ? NSLocalizedString(@"Stop", @"Tool tip message") : NSLocalizedString(@"Ask", @"Tool tip message") forSegment:0];
+    [askControl setEnabled:awaitingAnswer || [question length] > 0];
 
     BOOL busy = awaitingAnswer || [session isIndexing];
-    if (busy)
+    NSString *status = busy ? [self shortStatusString] : nil;
+    BOOL showsStatus = [status length] > 0;
+    // hidden, the label holds Find's own text, so it keeps exactly the room Find's does
+    [statusLabel setStringValue:showsStatus ? status : (idleStatusText ?: @"")];
+    [statusLabel setHidden:showsStatus == NO];
+    [spinner setHidden:showsStatus == NO];
+    [spinnerRoomConstraint setActive:showsStatus];
+    if (showsStatus)
         [spinner startAnimation:nil];
     else
         [spinner stopAnimation:nil];
-    NSString *status = busy ? [self statusString] : nil;
-    [spinner setToolTip:status];
-    [spinner setAccessibilityLabel:status];
+    NSString *longStatus = busy ? [self statusString] : nil;
+    [statusLabel setToolTip:longStatus];
+    [spinner setToolTip:longStatus];
+    [spinner setAccessibilityLabel:longStatus];
+}
+
+// The status label in the strip: a word or two, like Find's "Not found". The
+// answer panel says more.
+- (NSString *)shortStatusString {
+    if (awaitingAnswer && [session isMakingWorkPage])
+        return NSLocalizedString(@"Making a page…", @"Short status message");
+    switch ([session state]) {
+        case SKAskSessionStateIndexing:
+            return NSLocalizedString(@"Reading…", @"Short status message");
+        case SKAskSessionStateRetrieving:
+            return NSLocalizedString(@"Searching…", @"Short status message");
+        case SKAskSessionStateWaiting:
+            return retryStatus ? NSLocalizedString(@"Busy, retrying…", @"Short status message") : NSLocalizedString(@"Thinking…", @"Short status message");
+        case SKAskSessionStateStreaming:
+            return NSLocalizedString(@"Answering…", @"Short status message");
+        case SKAskSessionStateIdle:
+        default:
+            if (awaitingAnswer)
+                return NSLocalizedString(@"Thinking…", @"Short status message");
+            return [session isIndexing] ? NSLocalizedString(@"Reading…", @"Short status message") : nil;
+    }
 }
 
 // After an answer: back to the field for a follow-up, unless the focus is
@@ -1124,7 +1100,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if (window == nil || [window attachedSheet] || [field currentEditor])
         return;
     id responder = [window firstResponder];
-    if (responder == nil || responder == window || responder == askButton || responder == doneButton)
+    if (responder == nil || responder == window || responder == askControl || responder == doneButton)
         [window makeFirstResponder:field];
 }
 

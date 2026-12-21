@@ -336,7 +336,14 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     
     splitViewController = [[NSSplitViewController alloc] init];
     
-    NSSplitViewItem *item = [NSSplitViewItem sidebarWithViewController:leftSideController];
+    // macOS 26 draws a sidebar item as a floating glass panel, inset from the
+    // window with its top bar lower than the Find bar beside it. A plain item,
+    // as the notes pane uses, sits flush, so the top bars form one band.
+    NSSplitViewItem *item = nil;
+    if (@available(macOS 26.0, *))
+        item = [NSSplitViewItem splitViewItemWithViewController:leftSideController];
+    else
+        item = [NSSplitViewItem sidebarWithViewController:leftSideController];
     [item setMinimumThickness:MIN_SIDE_PANE_WIDTH];
     [item setCanCollapse:YES];
     [item setCollapsed:NO];
@@ -1340,7 +1347,13 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
 }
 
 - (void)setLeftSidePaneState:(SKLeftSidePaneState)newLeftSidePaneState {
+    // the Claude's Pages tab exists only while there are pages (also when a saved state comes back)
+    if (newLeftSidePaneState == SKSidePaneStateAskPages && [leftSideController showsAskPagesSegment] == NO)
+        newLeftSidePaneState = SKSidePaneStateThumbnail;
     if (mwcFlags.leftSidePaneState != newLeftSidePaneState || [self displaysFindPane]) {
+        // leaving Claude's pages for the document's thumbnails or outline closes an open page
+        if (mwcFlags.leftSidePaneState == SKSidePaneStateAskPages && newLeftSidePaneState != SKSidePaneStateAskPages)
+            [self hideAskWorkPage];
         mwcFlags.leftSidePaneState = newLeftSidePaneState;
         
         [leftSideController displayTableAtIndex:mwcFlags.leftSidePaneState];

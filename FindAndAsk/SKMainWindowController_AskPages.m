@@ -11,6 +11,7 @@
 #import "SKLeftSideViewController.h"
 #import "SKFindAskController.h"
 #import "SKFindController.h"
+#import "SKTableView.h"
 #import "SKAskSession.h"
 #import "SKAskWorkPage.h"
 #import "NSView_SKExtensions.h"
@@ -84,6 +85,8 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
 // Shows the tab, unless the find pane has the pane for search results: then
 // the tab comes back when the search is cleared, as the other tabs do.
 - (void)showAskPagesTabUnlessSearching {
+    if ([leftSideController showsAskPagesSegment] == NO)
+        return;
     if ([self displaysFindPane]) {
         [self willChangeValueForKey:@"leftSidePaneState"];
         mwcFlags.leftSidePaneState = SKSidePaneStateAskPages;
@@ -96,7 +99,7 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
 #pragma mark API
 
 - (void)selectAskPagesTab {
-    if ([self interactionMode] == SKPresentationMode)
+    if ([self interactionMode] == SKPresentationMode || [leftSideController showsAskPagesSegment] == NO)
         return;
     [self openLeftSidePaneForAskAnimate:YES];
     [self setLeftSidePaneState:SKSidePaneStateAskPages];
@@ -195,8 +198,9 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
         askPageOverlayBarConstraints = nil;
     }
     [askPageOverlay removeFromSuperview];
-    // let go of the typeset document; the page itself stays in the list
+    // let go of the typeset document; the page itself stays in the list, no longer selected
     [askPageOverlay setPage:nil];
+    [leftSideController.askPagesListController selectPage:nil];
     if (hadFocus)
         [window makeFirstResponder:pdfView];
     [window recalculateKeyViewLoop];
@@ -288,6 +292,7 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
     [listController setPages:pages];
     if (page && isNew == NO)
         [listController pageDidChange:page];
+    [self updateAskPagesSegmentHavingPages:[pages count] > 0];
 
     SKAskWorkPage *displayedPage = [self displayedAskWorkPage];
     if (displayedPage) {
@@ -304,6 +309,40 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
         [self showAskPagesTabUnlessSearching];
         [listController selectPage:page];
     }
+}
+
+// The third tab comes with the first page and goes with the last; the pane
+// never points at a tab that is not there, now or after presentation mode.
+- (void)updateAskPagesSegmentHavingPages:(BOOL)hasPages {
+    if (hasPages) {
+        [leftSideController setShowsAskPagesSegment:YES];
+        return;
+    }
+    if ([leftSideController showsAskPagesSegment] == NO)
+        return;
+    if (mwcFlags.leftSidePaneState == SKSidePaneStateAskPages) {
+        if ([self displaysFindPane]) {
+            [self willChangeValueForKey:@"leftSidePaneState"];
+            mwcFlags.leftSidePaneState = SKSidePaneStateThumbnail;
+            [self didChangeValueForKey:@"leftSidePaneState"];
+        } else {
+            [self setLeftSidePaneState:SKSidePaneStateThumbnail];
+        }
+    }
+    if (mwcFlags.savedLeftSidePaneState == SKSidePaneStateAskPages)
+        mwcFlags.savedLeftSidePaneState = SKSidePaneStateThumbnail;
+    [leftSideController setShowsAskPagesSegment:NO];
+}
+
+// A click on the document thumbnail already selected changes no selection,
+// so it would not take the reader back from Claude's page to the document.
+- (IBAction)askPagesThumbnailTableClicked:(id)sender {
+    NSInteger row = [leftSideController.thumbnailTableView clickedRow];
+    PDFDocument *document = [pdfView document];
+    if (row < 0 || (NSUInteger)row >= [document pageCount] || [self displayedAskWorkPage] == nil || [self interactionMode] == SKPresentationMode)
+        return;
+    [self hideAskWorkPageAnimating:YES];
+    [pdfView goAndScrollToPage:[document pageAtIndex:row]];
 }
 
 #pragma mark SKAskPagesListControllerDelegate
