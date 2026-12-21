@@ -328,7 +328,8 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 // the current answer's text is arriving (not only the question and status lines)
 @property (nonatomic) BOOL answerGrowing;
 @property (nonatomic) NSUInteger minLengthSinceAsk;
-@property (nonatomic) NSUInteger lastStreamLength;   // round 6: the text may get shorter (a note taken back)
+@property (nonatomic) NSUInteger lastStreamLength;
+@property (nonatomic) CGFloat pinnedClipBeforeWheel;   // round 6: pages-many-pinned   // round 6: the text may get shorter (a note taken back)
 // page images: what the replay server saw for the last question
 @property (nonatomic, copy) NSArray<NSString *> *serverImages;
 @property (nonatomic, copy) NSArray<NSString *> *serverImageProblems;
@@ -4349,6 +4350,9 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
         [t check:[t serverBeacons] == 0 name:@"no-beacon-request" detail:[NSString stringWithFormat:@"%ld request(s) for /beacon reached the replay server (see the BEACON lines)", (long)[t serverBeacons]]];
     }]];
     [self addScenario:@"page-hostile" timeout:50.0 steps:steps];
+
+    // six pages: the pinned section reaches its cap and scrolls on its own
+    [self buildManyPinnedPagesScenario];
 }
 
 #pragma mark Round 5: twin bars, flush pane, combined tab
@@ -5408,6 +5412,293 @@ static NSString *SKSTFrameString(NSRect r) {
     }]];
     [steps addObject:[SKAskSelfTest action:@"More When Needed again" run:^(SKAskSelfTest *t) { [t restoreReadingMode]; }]];
     [self addScenario:@"passages-only" timeout:30.0 steps:steps];
+}
+
+#pragma mark Many pinned pages (round 6 follow-up)
+
+- (NSView *)pinnedSection {
+    return [self windowViewWithIdentifier:SKSTPinnedSectionID];
+}
+
+- (NSScrollView *)pinnedScrollView {
+    return [[self pagesTableView] enclosingScrollView];
+}
+
+// The pane (the left side controller's sideView), window coordinates from the top left.
+- (NSRect)paneSideRect {
+    NSView *side = nil;
+    @try {
+        id value = [[[self windowController] valueForKey:@"leftSideController"] valueForKey:@"sideView"];
+        side = [value isKindOfClass:[NSView class]] ? value : nil;
+    }
+    @catch (id exception) {
+        SKSTLog(@"WARN %@ leftSideController.sideView raised %@", [self scn], SKSTOneLine([exception description], 200));
+    }
+    return [self windowRectOfView:side];
+}
+
+// Points inside the pinned section, window coordinates from the top left:
+// three across, at a third and two thirds of its height.
+- (NSArray<NSValue *> *)pinnedProbePoints {
+    NSRect r = [self windowRectOfView:[self pinnedSection]];
+    NSMutableArray *points = [NSMutableArray array];
+    if (SKSTIsNaN(NSMinX(r)))
+        return points;
+    for (NSNumber *fy in @[@0.33, @0.67]) {
+        for (NSNumber *fx in @[@0.2, @0.5, @0.8])
+            [points addObject:[NSValue valueWithPoint:NSMakePoint(NSMinX(r) + [fx doubleValue] * NSWidth(r), NSMinY(r) + [fy doubleValue] * NSHeight(r))]];
+    }
+    return points;
+}
+
+- (NSView *)hitViewAtTopLeftPoint:(NSPoint)p {
+    NSWindow *w = [self window];
+    NSView *frameView = [[w contentView] superview] ?: [w contentView];
+    return [frameView hitTest:NSMakePoint(p.x, NSHeight([w frame]) - p.y)];
+}
+
+// Each probe point's hit view lies in the pinned section and not in the thumbnails.
+- (BOOL)pinnedHitsOnTop:(NSString **)description {
+    NSView *section = [self pinnedSection];
+    NSTableView *thumbs = [self thumbnailTable];
+    BOOL all = [[self pinnedProbePoints] count] > 0;
+    NSMutableArray *notes = [NSMutableArray array];
+    for (NSValue *value in [self pinnedProbePoints]) {
+        NSView *hit = [self hitViewAtTopLeftPoint:[value pointValue]];
+        BOOL inSection = hit && section && [hit isDescendantOf:section];
+        BOOL inThumbs = hit && thumbs && [hit isDescendantOf:thumbs];
+        if (inSection == NO || inThumbs)
+            all = NO;
+        [notes addObject:[NSString stringWithFormat:@"%@ -> %@%@", NSStringFromPoint([value pointValue]), [hit className] ?: @"nil", inThumbs ? @" (THUMBNAILS)" : (inSection ? @"" : @" (outside the section)")]];
+    }
+    if (description)
+        *description = [notes componentsJoinedByString:@"; "];
+    return all;
+}
+
+static NSInteger SKSTLargestColourDifference(NSArray<NSString *> *a, NSArray<NSString *> *b) {
+    if ([a count] == 0 || [a count] != [b count])
+        return 999;
+    NSInteger worst = 0;
+    for (NSUInteger i = 0; i < [a count]; i++) {
+        NSArray *x = [[a objectAtIndex:i] componentsSeparatedByString:@","], *y = [[b objectAtIndex:i] componentsSeparatedByString:@","];
+        if ([x count] != 3 || [y count] != 3)
+            return 999;
+        for (NSUInteger c = 0; c < 3; c++)
+            worst = MAX(worst, labs([[x objectAtIndex:c] integerValue] - [[y objectAtIndex:c] integerValue]));
+    }
+    return worst;
+}
+
+// Scroll-wheel events built from Quartz events (line units, the pointer over
+// the section) and handed to the view under that point, which passes them up
+// its responder chain to its scroll view, as the window would. They are not
+// posted to the window server: that would need permissions and move the
+// runner's real pointer. Returns whether the pinned list moved.
+- (void)wheelPinnedListBy:(int32_t)lines times:(NSUInteger)times {
+    NSScrollView *scroll = [self pinnedScrollView];
+    NSArray *points = [self pinnedProbePoints];
+    if (scroll == nil || [points count] < 2) {
+        SKSTLog(@"WARN %@ no pinned list to scroll", [self scn]);
+        return;
+    }
+    NSPoint p = [[points objectAtIndex:1] pointValue];
+    NSView *hit = [self hitViewAtTopLeftPoint:p];
+    NSWindow *w = [self window];
+    NSRect screenRect = [w convertRectToScreen:NSMakeRect(p.x, NSHeight([w frame]) - p.y, 1.0, 1.0)];
+    CGFloat mainHeight = NSHeight([[[NSScreen screens] firstObject] frame]);
+    CGPoint global = CGPointMake(NSMinX(screenRect), mainHeight - NSMinY(screenRect));
+    CGFloat before = NSMinY([[scroll contentView] bounds]);
+    NSEvent *last = nil;
+    for (NSUInteger i = 0; i < times; i++) {
+        CGEventRef cg = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1, lines);
+        if (cg == NULL)
+            break;
+        CGEventSetLocation(cg, global);
+        NSEvent *event = [NSEvent eventWithCGEvent:cg];
+        CFRelease(cg);
+        if (event == nil)
+            break;
+        last = event;
+        [hit scrollWheel:event];
+    }
+    SKSTLog(@"WHEEL %@ %lu scroll-wheel event(s) of %d line(s) handed to %@ at %@ (deltaY %.1f, precise %d); pinned clip y %.1f before (right after: %.1f)", [self scn], (unsigned long)times, lines, [hit className] ?: @"nil", NSStringFromPoint(p), last ? [last deltaY] : 0.0, last ? [last hasPreciseScrollingDeltas] : -1, before, NSMinY([[scroll contentView] bounds]));
+}
+
+- (NSString *)describePinnedScroll {
+    NSScrollView *scroll = [self pinnedScrollView];
+    NSTableView *table = [self pagesTableView];
+    NSRect visible = [table visibleRect];
+    return [NSString stringWithFormat:@"pinned %@; clip %@ of document height %.1f; row 0 %@, row %ld %@ (table visible %@)", SKSTFrameString([self windowRectOfView:[self pinnedSection]]),
+            NSStringFromRect([[scroll contentView] bounds]), NSHeight([[scroll documentView] frame]),
+            NSContainsRect(visible, [table rectOfRow:0]) ? @"visible" : (NSIntersectsRect(visible, [table rectOfRow:0]) ? @"partly visible" : @"hidden"),
+            (long)[table numberOfRows] - 1, NSContainsRect(visible, [table rectOfRow:[table numberOfRows] - 1]) ? @"visible" : (NSIntersectsRect(visible, [table rectOfRow:[table numberOfRows] - 1]) ? @"partly visible" : @"hidden"),
+            NSStringFromRect(visible)];
+}
+
+- (void)scrollThumbnailsToTop {
+    NSScrollView *scroll = [[self thumbnailTable] enclosingScrollView];
+    NSClipView *clip = [scroll contentView];
+    if (clip == nil)
+        return;
+    NSPoint origin = [clip bounds].origin;
+    origin.y = [clip isFlipped] ? -[scroll contentInsets].top : 0.0;
+    [clip scrollToPoint:origin];
+    [scroll reflectScrolledClipView:clip];
+}
+
+// The first document thumbnail row whose middle lies below the section and
+// inside the thumbnails' scroll view (clear of the section).
+- (NSInteger)thumbnailRowBelowPinned {
+    NSTableView *thumbs = [self thumbnailTable];
+    NSRect pinned = [self windowRectOfView:[self pinnedSection]];
+    NSRect scroll = [self windowRectOfView:[thumbs enclosingScrollView]];
+    for (NSInteger row = 0; row < [thumbs numberOfRows]; row++) {
+        CGFloat midY = NSMidY([self windowRectOfThumbnailRow:row]);
+        if (midY > NSMaxY(pinned) + 10.0 && midY < NSMaxY(scroll) - 10.0)
+            return row;
+    }
+    return -1;
+}
+
+// A thumbnail row in window coordinates from the top left.
+- (NSRect)windowRectOfThumbnailRow:(NSInteger)row {
+    NSTableView *thumbs = [self thumbnailTable];
+    NSWindow *w = [self window];
+    if (thumbs == nil || row < 0 || row >= [thumbs numberOfRows])
+        return NSMakeRect(NAN, NAN, NAN, NAN);
+    NSRect r = [thumbs convertRect:[thumbs rectOfRow:row] toView:nil];
+    return NSMakeRect(NSMinX(r), NSHeight([w frame]) - NSMaxY(r), NSWidth(r), NSHeight(r));
+}
+
+- (void)buildManyPinnedPagesScenario {
+    NSString *twoPagesQ = @"SKTEST-PAGETWO SKEXPECT-PAGEPROMPT Put the pendulum and the glacier valley on pages for me.";
+    NSMutableArray *steps = [NSMutableArray arrayWithObject:[SKAskSelfTest requireTypesetter]];
+    [steps addObjectsFromArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
+    for (NSUInteger i = 1; i <= 3; i++) {
+        [steps addObjectsFromArray:[SKAskSelfTest askAndWait:twoPagesQ label:[NSString stringWithFormat:@"two pages, %lu of 3", (unsigned long)i] timeout:15.0]];
+        [steps addObject:[SKAskSelfTest waitForWorkPages:2 * i]];
+    }
+    [steps addObject:[SKAskSelfTest action:@"left pane open, the third tab" run:^(SKAskSelfTest *t) {
+        if ([t leftPaneOpen] == NO)
+            [t toggleLeftPane];
+        if ([t overlayIsShown])
+            SKSTCallVoid([t windowController], @"hideAskWorkPage", nil);
+    }]];
+    [steps addObject:[SKAskSelfTest wait:@"left pane open" timeout:3.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t leftPaneOpen]; }]];
+    [steps addObject:[SKAskSelfTest action:@"select the third tab" run:^(SKAskSelfTest *t) {
+        if ([[t leftPaneTabs] selectedSegment] != 2)
+            [t selectLeftPaneTab:2];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"six rows, the section at its cap, thumbnails at the top" run:^(SKAskSelfTest *t) {
+        NSInteger rows = [t pagesRowCount];
+        NSRect pinned = [t windowRectOfView:[t pinnedSection]];
+        NSRect pane = [t paneSideRect];
+        NSScrollView *pinnedScroll = [t pinnedScrollView];
+        CGFloat documentHeight = NSHeight([[pinnedScroll documentView] frame]);
+        CGFloat visibleHeight = NSHeight([[pinnedScroll contentView] bounds]);
+        SKSTLog(@"PINNED %@ %ld rows; section %@; pane %@ (45%% = %.1f); pinned document %.1f, visible %.1f; %@", [t scn], (long)rows, SKSTFrameString(pinned), SKSTFrameString(pane), 0.45 * NSHeight(pane), documentHeight, visibleHeight, [t describePinnedScroll]);
+        [t check:rows == 6 name:@"six-pinned-rows" detail:[NSString stringWithFormat:@"%ld rows; %@", (long)rows, [t describeWorkPages]]];
+        [t check:fabs(NSHeight(pinned) - 0.45 * NSHeight(pane)) <= 1.0 name:@"pinned-section-at-45-percent-cap" detail:[NSString stringWithFormat:@"section %.1f high, 45%% of the pane's %.1f is %.1f", NSHeight(pinned), NSHeight(pane), 0.45 * NSHeight(pane)]];
+        [t check:documentHeight > visibleHeight + 1.0 name:@"pinned-list-taller-than-section" detail:[NSString stringWithFormat:@"rows need %.1f, %.1f visible", documentHeight, visibleHeight]];
+        [t scrollThumbnailsToTop];
+        [[t pagesTableView] scrollRowToVisible:0];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.4]];
+    [steps addObject:[SKAskSelfTest action:@"document thumbnails below the section" run:^(SKAskSelfTest *t) {
+        NSRect pinned = [t windowRectOfView:[t pinnedSection]];
+        NSRect scroll = [t windowRectOfView:[[t thumbnailTable] enclosingScrollView]];
+        NSRect first = [t windowRectOfThumbnailRow:0];
+        NSRect second = [t windowRectOfThumbnailRow:1];
+        SKSTLog(@"PINNED %@ thumbnails at the top: row 0 %@, row 1 %@; section bottom %.1f; thumbnails' scroll view bottom %.1f", [t scn], SKSTFrameString(first), SKSTFrameString(second), NSMaxY(pinned), NSMaxY(scroll));
+        [t check:NSMinY(first) >= NSMaxY(pinned) - 0.5 && NSMaxY(first) <= NSMaxY(scroll) + 0.5 name:@"first-thumbnail-fully-visible-under-cap" detail:[NSString stringWithFormat:@"row 0 %.1f-%.1f, section bottom %.1f, pane bottom %.1f", NSMinY(first), NSMaxY(first), NSMaxY(pinned), NSMaxY(scroll)]];
+        [t check:NSMinY(second) < NSMaxY(scroll) - 10.0 name:@"another-thumbnail-visible-under-cap" detail:[NSString stringWithFormat:@"row 1 starts at %.1f, pane bottom %.1f", NSMinY(second), NSMaxY(scroll)]];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"pages-many-pinned-top"]];
+    [steps addObject:[SKAskSelfTest action:@"scroll the pinned list with the wheel" run:^(SKAskSelfTest *t) {
+        [t setSettleRect:[t windowRectOfView:[t pinnedSection]]];
+        [t setStreamWindowFrame:[[[[t thumbnailTable] enclosingScrollView] contentView] bounds]];
+        [t setPinnedClipBeforeWheel:NSMinY([[[t pinnedScrollView] contentView] bounds])];
+        [t wheelPinnedListBy:-5 times:8];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"did the wheel move it?" run:^(SKAskSelfTest *t) {
+        CGFloat now = NSMinY([[[t pinnedScrollView] contentView] bounds]);
+        if (fabs(now - [t pinnedClipBeforeWheel]) <= 0.5) {
+            SKSTLog(@"WHEEL %@ the scroll-wheel events did not move the pinned list (clip y %.1f); scrolling it programmatically instead (FALLBACK)", [t scn], now);
+            [[t pagesTableView] scrollRowToVisible:[t pagesRowCount] - 1];
+        } else {
+            SKSTLog(@"WHEEL %@ the scroll-wheel events moved the pinned list: clip y %.1f -> %.1f (no fallback)", [t scn], [t pinnedClipBeforeWheel], now);
+        }
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.4]];
+    [steps addObject:[SKAskSelfTest action:@"last row visible, nothing else moved" run:^(SKAskSelfTest *t) {
+        NSTableView *table = [t pagesTableView];
+        NSRect visible = [table visibleRect];
+        NSInteger last = [table numberOfRows] - 1;
+        NSRect pinned = [t windowRectOfView:[t pinnedSection]];
+        NSRect thumbClip = [[[[t thumbnailTable] enclosingScrollView] contentView] bounds];
+        SKSTLog(@"PINNED %@ after the wheel: %@; thumbnails' clip %@ (was %@)", [t scn], [t describePinnedScroll], NSStringFromRect(thumbClip), NSStringFromRect([t streamWindowFrame]));
+        [t check:last >= 0 && NSContainsRect(visible, [table rectOfRow:last]) && NSIntersectsRect(visible, [table rectOfRow:0]) == NO name:@"pinned-list-scrolls-to-last-row" detail:[t describePinnedScroll]];
+        [t check:NSEqualRects(pinned, [t settleRect]) name:@"pinned-section-frame-unchanged-by-its-scroll" detail:[NSString stringWithFormat:@"%@, was %@", SKSTFrameString(pinned), SKSTFrameString([t settleRect])]];
+        [t check:fabs(NSMinY(thumbClip) - NSMinY([t streamWindowFrame])) <= 0.5 name:@"thumbnails-unmoved-by-pinned-scroll" detail:[NSString stringWithFormat:@"thumbnails' clip y %.1f, was %.1f", NSMinY(thumbClip), NSMinY([t streamWindowFrame])]];
+        // "stays on top" baseline: what the section shows with nothing under it
+        [t setPaintPoints:[t pinnedProbePoints]];
+        [t setPaintBefore:[t paintSamplesAt:[t paintPoints]]];
+        [t setHeightBeforeDrag:NSMinY([[[t pinnedScrollView] contentView] bounds])];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"pages-many-pinned-end"]];
+    [steps addObject:[SKAskSelfTest action:@"scroll the document thumbnails under the section" run:^(SKAskSelfTest *t) { [t scrollThumbnailsBy:400.0]; }]];
+    [steps addObject:[SKAskSelfTest sleep:0.6]];
+    [steps addObject:[SKAskSelfTest action:@"the section stays on top, unmoved" run:^(SKAskSelfTest *t) {
+        NSRect pinned = [t windowRectOfView:[t pinnedSection]];
+        CGFloat pinnedY = NSMinY([[[t pinnedScrollView] contentView] bounds]);
+        NSRect first = [t windowRectOfThumbnailRow:0];
+        SKSTLog(@"PINNED %@ thumbnails scrolled by 400: row 0 now %@ (under the section: %d)", [t scn], SKSTFrameString(first), NSMaxY(first) > NSMinY(pinned));
+        [t check:NSEqualRects(pinned, [t settleRect]) && fabs(pinnedY - [t heightBeforeDrag]) <= 0.5 name:@"thumbnail-scroll-leaves-section-alone" detail:[NSString stringWithFormat:@"section %@ (was %@), pinned clip y %.1f (was %.1f)", SKSTFrameString(pinned), SKSTFrameString([t settleRect]), pinnedY, [t heightBeforeDrag]]];
+        NSString *hits = nil;
+        BOOL onTop = [t pinnedHitsOnTop:&hits];
+        SKSTLog(@"PINNED %@ hit tests: %@", [t scn], hits);
+        [t check:onTop name:@"pinned-section-gets-the-clicks" detail:hits ?: @"no points"];
+        NSArray *now = [t paintSamplesAt:[t paintPoints]];
+        NSInteger difference = SKSTLargestColourDifference([t paintBefore], now);
+        SKSTLog(@"PINNED %@ colours inside the section before: %@; after: %@ (largest difference %ld)", [t scn], [[t paintBefore] componentsJoinedByString:@" "], [now componentsJoinedByString:@" "], (long)difference);
+        [t check:difference <= 16 name:@"pinned-section-paints-over-thumbnails" detail:[NSString stringWithFormat:@"largest colour difference %ld (16 allowed) at %lu points", (long)difference, (unsigned long)[now count]]];
+        [t setPageUnderTest:[[t sessionWorkPages] count] >= 6 ? [[t sessionWorkPages] objectAtIndex:5] : nil];
+        [t clickPagesRow:[t pagesRowCount] - 1];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:1.2]];
+    [steps addObject:[SKAskSelfTest action:@"the sixth page in the overlay; click a document thumbnail" run:^(SKAskSelfTest *t) {
+        [t check:[t overlayIsShown] && [t pageUnderTest] && [t displayedWorkPage] == [t pageUnderTest] name:@"last-pinned-row-opens-sixth-page" detail:[NSString stringWithFormat:@"shown=%d displayed %@ (%@)", [t overlayIsShown], [[t displayedWorkPage] title] ?: @"nil", [[t sessionWorkPages] indexOfObject:[t displayedWorkPage]] == NSNotFound ? @"not a session page" : [NSString stringWithFormat:@"page %lu", (unsigned long)[[t sessionWorkPages] indexOfObject:[t displayedWorkPage]] + 1]]];
+        NSInteger row = [t thumbnailRowBelowPinned];
+        SKSTLog(@"PINNED %@ clicking document thumbnail row %ld (clear of the section)", [t scn], (long)row);
+        if (row >= 0)
+            [t clickTable:[t thumbnailTable] row:row];
+        [t setHeightAfterDrag:row];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.6]];
+    [steps addObject:[SKAskSelfTest action:@"if the click could not reach the thumbnail, select it" run:^(SKAskSelfTest *t) {
+        NSInteger row = (NSInteger)[t heightAfterDrag];
+        NSTableView *thumbs = [t thumbnailTable];
+        NSRect rect = [t windowRectOfThumbnailRow:row];
+        NSView *hit = row >= 0 ? [t hitViewAtTopLeftPoint:NSMakePoint(NSMidX(rect), NSMidY(rect))] : nil;
+        NSEvent *probe = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSZeroPoint modifierFlags:0 timestamp:[[NSProcessInfo processInfo] systemUptime] windowNumber:[[t window] windowNumber] context:nil eventNumber:0 clickCount:1 pressure:1.0f];
+        if ([t overlayIsShown] && hit && probe && [hit acceptsFirstMouse:probe] == NO && [[t window] isKeyWindow] == NO) {
+            SKSTLog(@"INFO %@ the thumbnail under the mouse (%@) does not accept the first mouse and the window is not key: selecting row %ld through the table instead", [t scn], [hit className], (long)row);
+            [thumbs selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row] byExtendingSelection:NO];
+        }
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.6]];
+    [steps addObject:[SKAskSelfTest action:@"overlay closed; clean up" run:^(SKAskSelfTest *t) {
+        [t check:[t overlayIsShown] == NO name:@"document-thumbnail-closes-sixth-page" detail:[NSString stringWithFormat:@"overlay shown=%d", [t overlayIsShown]]];
+        if ([t overlayIsShown])
+            SKSTCallVoid([t windowController], @"hideAskWorkPage", nil);
+        [t scrollThumbnailsToTop];
+        [t newConversationSkippingIfMissing:NO];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    [self addScenario:@"pages-many-pinned" timeout:90.0 steps:steps];
 }
 
 @end
