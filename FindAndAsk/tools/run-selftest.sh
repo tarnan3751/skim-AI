@@ -245,7 +245,7 @@ grep -aE '^SKASK-SELFTEST t=[0-9.]+ (PIX|MODE) ' "$SELFTEST_LINES" || echo "(no 
 
 section "Claude's pages (replay server and self-test)"
 grep -aE ' PAGES #| PAGES-SENT #| BEACON | REQ-EXPECT (PASS|FAIL) #[0-9]+ (page instructions|an earlier)' "$REPLAY_LOG" || echo "(no page lines from the replay server)"
-grep -aE '^SKASK-SELFTEST t=[0-9.]+ (PAGES|WORKPAGE|OVERLAY|PANE|HEIGHT|FRACTION) ' "$SELFTEST_LINES" || echo "(no page lines from the self-test)"
+grep -aE '^SKASK-SELFTEST t=[0-9.]+ (PAGES|WORKPAGE|OVERLAY|PANE|HEIGHT|FRACTION|PAINT|SCREEN) ' "$SELFTEST_LINES" || echo "(no page lines from the self-test)"
 
 section "Auto Layout conflicts"
 CONFLICTS=$(grep -ac 'Unable to simultaneously satisfy constraints' "$APP_ERR" 2>/dev/null || true)

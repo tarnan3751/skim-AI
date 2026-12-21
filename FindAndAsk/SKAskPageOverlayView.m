@@ -64,18 +64,34 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 
 @end
 
+@interface SKAskPageOverlayView ()
+- (void)readerDidInteractWithPage;
+@end
+
 // PDFView does not promise to turn Esc into -cancelOperation: up the
 // responder chain, so this view does it, as the find bar's container does.
+// Keys and clicks also tell the overlay the reader has taken over the
+// scroll position.
 @interface SKAskPagePDFView : SKBasePDFView
+@property (nonatomic, weak) SKAskPageOverlayView *overlay;
 @end
 
 @implementation SKAskPagePDFView
 
+@synthesize overlay;
+
 - (void)keyDown:(NSEvent *)event {
-    if (SKAskIsEscapeEvent(event))
+    if (SKAskIsEscapeEvent(event)) {
         [self cancelOperation:self];
-    else
+    } else {
+        [overlay readerDidInteractWithPage];
         [super keyDown:event];
+    }
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    [overlay readerDidInteractWithPage];
+    [super mouseDown:event];
 }
 
 - (void)cancelOperation:(id)sender {
@@ -104,6 +120,11 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
     SKAskWorkPage *page;
     SKAskWorkPageState shownState;
     BOOL showsPage;
+    // a newly shown page is held at its top, through the PDF view's first
+    // layouts and auto-scaling and while the overlay's height changes,
+    // until the reader scrolls
+    BOOL keepsPageTop;
+    BOOL pageTopScrollScheduled;
 }
 
 @synthesize delegate;
@@ -208,6 +229,8 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
         [pdfView setAutoScales:YES];
         [pdfView setBackgroundColor:[PDFView defaultBackgroundColor]];
         [pdfView setDelegate:self];
+        [pdfView setOverlay:self];
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleWillStartLiveScrollNotification:) name:NSScrollViewWillStartLiveScrollNotification object:[pdfView embeddedScrollView]];
         SKAskSetLowPriorities(pdfView, NSLayoutPriorityDefaultLow);
         [self addContentView:pdfView];
 
@@ -260,13 +283,62 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [pdfView setDelegate:nil];
+    [pdfView setOverlay:nil];
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
-    // the PDF view's background, also behind the header and the spinner
+    // The PDF view's background, also behind the header and the spinner.
+    // Only within the bounds: views do not clip to them by default since
+    // macOS 14, and the dirty rect can reach beyond them (it painted over
+    // the title bar above the bars).
     [[PDFView defaultBackgroundColor] setFill];
-    NSRectFill(dirtyRect);
+    NSRectFill(NSIntersectionRect(dirtyRect, [self bounds]));
+}
+
+#pragma mark Page position
+
+- (void)scrollPageToTop {
+    PDFDocument *document = [pdfView document];
+    if ([pdfView isHidden] || [pdfView window] == nil || [document pageCount] == 0)
+        return;
+    PDFPage *firstPage = [document pageAtIndex:0];
+    NSRect bounds = [firstPage boundsForBox:[pdfView displayBox]];
+    // Skim's own positioning: the page point at the top of the clip view, insets included
+    SKDestination destination = {0, NSMakePoint(NSMinX(bounds), NSMaxY(bounds))};
+    [pdfView scrollToSKDestination:destination];
+}
+
+// After the layout pass, once the PDF view has its size and its auto scale
+- (void)schedulePageTopScroll {
+    if (keepsPageTop == NO || pageTopScrollScheduled)
+        return;
+    pageTopScrollScheduled = YES;
+    // self is meant to be kept until the block has run (explicit, for -Wimplicit-retain-self)
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->pageTopScrollScheduled = NO;
+        if (self->keepsPageTop)
+            [self scrollPageToTop];
+    });
+}
+
+- (void)layout {
+    [super layout];
+    [self schedulePageTopScroll];
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [self schedulePageTopScroll];
+}
+
+- (void)readerDidInteractWithPage {
+    keepsPageTop = NO;
+}
+
+- (void)handleWillStartLiveScrollNotification:(NSNotification *)notification {
+    keepsPageTop = NO;
 }
 
 #pragma mark Accessors
@@ -324,10 +396,17 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 
     if ([document pageCount] > 0) {
         [pdfView setDocument:document];
-        [pdfView goToPage:[document pageAtIndex:0]];
         [textView setString:@""];
         [saveButton setHidden:NO];
         [self showContentView:pdfView];
+        // a new document: its top, now and after PDFKit has done its bookkeeping (as Skim's snapshots wait)
+        keepsPageTop = YES;
+        [self setNeedsLayout:YES];
+        [self schedulePageTopScroll];
+        DISPATCH_MAIN_AFTER_SEC(0.25, ^{
+            if (self->keepsPageTop)
+                [self scrollPageToTop];
+        });
     } else if (shownState == SKAskWorkPageStatePending) {
         [pdfView setDocument:nil];
         [textView setString:@""];

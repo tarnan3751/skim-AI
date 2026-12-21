@@ -283,11 +283,13 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 @property (nonatomic, weak) SKAskWorkPage *pageUnderTest;
 @property (nonatomic, copy) NSString *pendingCapture;   // path of the .done file the capture helper writes
 @property (nonatomic) NSUInteger captureCount;
+@property (nonatomic, copy) NSArray<NSValue *> *paintPoints;    // window top-left coordinates
+@property (nonatomic, copy) NSArray<NSString *> *paintBefore;   // "r,g,b" at paintPoints, overlay hidden
 @end
 
 @implementation SKAskSelfTest
 
-@synthesize scenarios, scenarioIndex, stepIndex, generation, sampleTimer, waitTimer, finishing, outputDirectory, window, windowController, lastBarSuperview, sampling, sampleNumber, lastViewLines, expectBar, refBarTop, refStripTop, streaming, streamAreaTop, streamAreaHeight, streamPDFTop, streamSplitTop, baselineSplitFrame, baselinePDFFrame, baselineInsetTop, hasBaseline, failRepeats, totalFailLines, totalPassLines, exceptionCount, snapshotCount, modalSince, idleAskTitle, lengthBeforeAsk, askTime, lastTextLength, lastTextChange, sawBusyTitle, settleCount, settleRect, transcriptLengthAtClose, probesPending, originalWindowFrame, secondWindow, windowResizeCount, windowMoveCount, streamWindowFrame, streamSuperviewSize, observingWindow, askCounter, lastAskTag, serverCount, countInFlight, scenarioCounter, keyWasBusy, keyBarWasShown, keyPath, areaHeightAtClose, lastSampleBody, answerWaitTimeouts, tookTimeoutSnapshot, answerGrowing, minLengthSinceAsk, serverImages, serverImageProblems, serverImageSizes, modeChanged, leakFragments, sawMakingPage, serverPagePrompt, serverHistoryPages, serverBeacons, heightBeforeDrag, heightAfterDrag, paneWasOpen, pageUnderTest, pendingCapture, captureCount;
+@synthesize scenarios, scenarioIndex, stepIndex, generation, sampleTimer, waitTimer, finishing, outputDirectory, window, windowController, lastBarSuperview, sampling, sampleNumber, lastViewLines, expectBar, refBarTop, refStripTop, streaming, streamAreaTop, streamAreaHeight, streamPDFTop, streamSplitTop, baselineSplitFrame, baselinePDFFrame, baselineInsetTop, hasBaseline, failRepeats, totalFailLines, totalPassLines, exceptionCount, snapshotCount, modalSince, idleAskTitle, lengthBeforeAsk, askTime, lastTextLength, lastTextChange, sawBusyTitle, settleCount, settleRect, transcriptLengthAtClose, probesPending, originalWindowFrame, secondWindow, windowResizeCount, windowMoveCount, streamWindowFrame, streamSuperviewSize, observingWindow, askCounter, lastAskTag, serverCount, countInFlight, scenarioCounter, keyWasBusy, keyBarWasShown, keyPath, areaHeightAtClose, lastSampleBody, answerWaitTimeouts, tookTimeoutSnapshot, answerGrowing, minLengthSinceAsk, serverImages, serverImageProblems, serverImageSizes, modeChanged, leakFragments, sawMakingPage, serverPagePrompt, serverHistoryPages, serverBeacons, heightBeforeDrag, heightAfterDrag, paneWasOpen, pageUnderTest, pendingCapture, captureCount, paintPoints, paintBefore;
 
 #pragma mark Activation
 
@@ -3255,6 +3257,121 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
 
 #pragma mark Typeset pages and the chat (round 4)
 
+#pragma mark Overlay paint and scroll guards (round 4)
+
+// Points that the overlay must never paint: the band above the ask bar (from
+// the PDF area's left edge to the window's right edge, from the window's top
+// down to the strip), one in the left pane below its rows, one in the status
+// bar. Window coordinates, origin top left. Clear of toolbar items and text.
+- (NSArray<NSValue *> *)paintProbePoints {
+    NSWindow *w = [self window];
+    CGFloat width = NSWidth([w frame]), height = NSHeight([w frame]);
+    NSRect pdf = [self windowRectOfView:[self pdfView]];
+    NSRect strip = [self windowRectOfView:[self barSubview:SKSTStripID]];
+    CGFloat left = SKSTIsNaN(NSMinX(pdf)) ? 0.0 : NSMinX(pdf);
+    CGFloat stripTop = SKSTIsNaN(NSMinY(strip)) ? 40.0 : NSMinY(strip);
+    NSMutableArray *points = [NSMutableArray array];
+    for (NSNumber *y in @[@4.0, @8.0, @(stripTop - 2.0)]) {
+        for (NSNumber *x in @[@(left + 30.0), @(0.5 * (left + width)), @(width - 30.0)])
+            [points addObject:[NSValue valueWithPoint:NSMakePoint([x doubleValue], [y doubleValue])]];
+    }
+    if (left > 60.0)
+        [points addObject:[NSValue valueWithPoint:NSMakePoint(0.5 * left, height - 60.0)]];
+    [points addObject:[NSValue valueWithPoint:NSMakePoint(width - 6.0, height - 5.0)]];
+    return points;
+}
+
+// The colours at `points` in a fresh in-app rendering of the whole window
+// (cacheDisplayInRect: shows what drawRect: paints, which is the bug to catch).
+- (NSArray<NSString *> *)paintSamplesAt:(NSArray<NSValue *> *)points {
+    NSView *frameView = [[[self window] contentView] superview] ?: [[self window] contentView];
+    NSRect bounds = [frameView bounds];
+    NSBitmapImageRep *rep = nil;
+    @try {
+        rep = [frameView bitmapImageRepForCachingDisplayInRect:bounds];
+        [frameView cacheDisplayInRect:bounds toBitmapImageRep:rep];
+    }
+    @catch (id exception) {
+        SKSTLog(@"WARN %@ rendering the window raised %@", [self scn], SKSTOneLine([exception description], 200));
+        return nil;
+    }
+    if (rep == nil || NSWidth(bounds) < 1.0)
+        return nil;
+    CGFloat scale = (CGFloat)[rep pixelsWide] / NSWidth(bounds);
+    NSMutableArray *samples = [NSMutableArray array];
+    for (NSValue *value in points) {
+        NSPoint p = [value pointValue];
+        NSInteger x = (NSInteger)floor(p.x * scale), y = (NSInteger)floor(p.y * scale);
+        NSColor *color = x >= 0 && y >= 0 && x < [rep pixelsWide] && y < [rep pixelsHigh] ? [[rep colorAtX:x y:y] colorUsingColorSpace:[NSColorSpace deviceRGBColorSpace]] : nil;
+        [samples addObject:color ? [NSString stringWithFormat:@"%ld,%ld,%ld", (long)round(255.0 * [color redComponent]), (long)round(255.0 * [color greenComponent]), (long)round(255.0 * [color blueComponent])] : @"-"];
+    }
+    return samples;
+}
+
+- (void)capturePaintBaseline {
+    [self setPaintPoints:[self paintProbePoints]];
+    [self setPaintBefore:[self paintSamplesAt:[self paintPoints]]];
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSUInteger i = 0; i < [[self paintPoints] count]; i++)
+        [items addObject:[NSString stringWithFormat:@"%.0f,%.0f=%@", [[[self paintPoints] objectAtIndex:i] pointValue].x, [[[self paintPoints] objectAtIndex:i] pointValue].y, i < [[self paintBefore] count] ? [[self paintBefore] objectAtIndex:i] : @"-"]];
+    SKSTLog(@"PAINT %@ [before the overlay] %@", [self scn], [items componentsJoinedByString:@" "]);
+}
+
+- (void)checkPaintUnchanged:(NSString *)name moment:(NSString *)moment {
+    NSArray *before = [self paintBefore];
+    if ([before count] == 0) {
+        SKSTLog(@"INFO %@ no paint baseline: %@ not checked", [self scn], name);
+        return;
+    }
+    NSArray *now = [self paintSamplesAt:[self paintPoints]];
+    NSMutableArray *changed = [NSMutableArray array], *items = [NSMutableArray array];
+    for (NSUInteger i = 0; i < [before count] && i < [now count]; i++) {
+        NSPoint p = [[[self paintPoints] objectAtIndex:i] pointValue];
+        NSArray *a = [[before objectAtIndex:i] componentsSeparatedByString:@","], *b = [[now objectAtIndex:i] componentsSeparatedByString:@","];
+        NSInteger diff = 0;
+        if ([a count] == 3 && [b count] == 3) {
+            for (NSUInteger c = 0; c < 3; c++)
+                diff = MAX(diff, labs([[a objectAtIndex:c] integerValue] - [[b objectAtIndex:c] integerValue]));
+        }
+        NSString *item = [NSString stringWithFormat:@"%.0f,%.0f=%@->%@", p.x, p.y, [before objectAtIndex:i], [now objectAtIndex:i]];
+        [items addObject:item];
+        if (diff > 12)
+            [changed addObject:item];
+    }
+    SKSTLog(@"PAINT %@ [%@] %@", [self scn], moment, [items componentsJoinedByString:@" "]);
+    [self check:[now count] == [before count] && [changed count] == 0 name:name detail:[changed count] ? [NSString stringWithFormat:@"%lu point(s) outside the overlay changed colour: %@", (unsigned long)[changed count], [changed componentsJoinedByString:@" "]] : [NSString stringWithFormat:@"%lu points unchanged %@", (unsigned long)[now count], moment]];
+}
+
+// The page opens at its top: the top-left corner of the overlay's PDF view
+// maps to the top-left corner of page 0 (within the page break margin).
+- (void)checkOverlayPageAtTop:(NSString *)moment {
+    NSView *view = [self windowViewWithIdentifier:SKSTOverlayPDFID];
+    if ([view isKindOfClass:[PDFView class]] == NO || [self viewIsShown:view] == NO) {
+        [self fail:@"overlay-page-opens-at-top" detail:[NSString stringWithFormat:@"%@: no overlay PDF view shown", moment]];
+        return;
+    }
+    PDFView *pdf = (PDFView *)view;
+    PDFDocument *document = [pdf document];
+    PDFPage *first = [document pageCount] > 0 ? [document pageAtIndex:0] : nil;
+    if (first == nil) {
+        [self fail:@"overlay-page-opens-at-top" detail:[NSString stringWithFormat:@"%@: no page in the overlay", moment]];
+        return;
+    }
+    NSRect bounds = [pdf bounds];
+    // the overlay's PDF view has no content insets: its bounds are the visible area
+    NSPoint corner = NSMakePoint(NSMinX(bounds), [pdf isFlipped] ? NSMinY(bounds) : NSMaxY(bounds));
+    PDFPage *pageAtCorner = [pdf pageForPoint:corner nearest:YES];
+    NSPoint p = [pdf convertPoint:corner toPage:first];
+    NSRect box = [first boundsForBox:[pdf displayBox]];
+    SKSTLog(@"OVERLAY %@ [%@] view %@ (flipped=%d) top-left -> page 0 point %.1f,%.1f; page box %@ (top %.1f); page at the corner %@; scale %.3f",
+            [self scn], moment, NSStringFromRect(bounds), [pdf isFlipped], p.x, p.y, NSStringFromRect(box), NSMaxY(box),
+            pageAtCorner == first ? @"0" : (pageAtCorner ? @"another page" : @"none"), [pdf scaleFactor]);
+    // by construction about 1 pt from the page's top; x depends on where
+    // PDFKit centres the page, so it is only logged
+    BOOL top = fabs(p.y - NSMaxY(box)) <= 4.0;
+    [self check:top name:@"overlay-page-opens-at-top" detail:[NSString stringWithFormat:@"%@: the view's top edge is at y=%.1f in page coordinates, the page's top at %.1f (x %.1f, page left %.1f)", moment, p.y, NSMaxY(box), p.x, NSMinX(box)]];
+}
+
 #pragma mark Real screen captures (round 4)
 
 // The in-app snapshots draw the views again and cannot show PDF content or
@@ -3568,6 +3685,7 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
         }
         [t setPageUnderTest:[t lastWorkPage]];
         [t logPagesList:@"before the click"];
+        [t capturePaintBaseline];
         if ([t clickPagesRow:[t pagesRowCount] - 1] == NO)
             SKSTLog(@"WARN %@ no row to click", [t scn]);
     }]];
@@ -3591,10 +3709,30 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
     [steps addObject:[SKAskSelfTest sleep:0.6]];
     [steps addObject:[SKAskSelfTest action:@"overlay geometry" run:^(SKAskSelfTest *t) {
         [t checkOverlayShownForPage:[t pageUnderTest] how:@"row click"];
+        [t checkPaintUnchanged:@"overlay-paints-nothing-outside" moment:@"while the overlay is shown"];
+        [t checkOverlayPageAtTop:@"after the row click"];
         [t dumpBarTree:@"overlay shown"];
         [t snapshot:@"window-with-overlay"];
     }]];
     [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"overlay-typeset-page"]];
+    // the overlay's height changes when the answer panel above it grows: the page stays at its top
+    [steps addObject:[SKAskSelfTest action:@"grow the answer panel over the overlay" run:^(SKAskSelfTest *t) {
+        [t setHeightBeforeDrag:[t answerAreaHeight]];
+        [t sendMouseToResizeHandleDragBy:60.0 clickCount:1];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"page top after the overlay got shorter" run:^(SKAskSelfTest *t) {
+        SKSTLog(@"OVERLAY %@ answer panel %.1f -> %.1f; overlay now %@", [t scn], [t heightBeforeDrag], [t answerAreaHeight], SKSTRectString([t windowRectOfView:[t windowViewWithIdentifier:SKSTOverlayID]]));
+        [t checkOverlayPageAtTop:@"after the answer panel grew"];
+        [t sendMouseToResizeHandleDragBy:0.0 clickCount:2];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"page top after the overlay got taller" run:^(SKAskSelfTest *t) {
+        SKSTLog(@"OVERLAY %@ answer panel back to %.1f; overlay now %@", [t scn], [t answerAreaHeight], SKSTRectString([t windowRectOfView:[t windowViewWithIdentifier:SKSTOverlayID]]));
+        [t checkOverlayPageAtTop:@"after the answer panel went back to the default height"];
+        if ([t storedAnswerHeightFraction])
+            [[NSUserDefaults standardUserDefaults] removeObjectForKey:SKSTAnswerHeightFractionKey];
+    }]];
     [steps addObject:[SKAskSelfTest action:@"press Esc" run:^(SKAskSelfTest *t) {
         NSView *pdf = [t windowViewWithIdentifier:SKSTOverlayPDFID];
         BOOL focused = pdf ? [[t window] makeFirstResponder:pdf] : NO;
@@ -3603,15 +3741,18 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
     [steps addObject:[SKAskSelfTest sleep:0.8]];
     [steps addObject:[SKAskSelfTest action:@"after Esc; click the footer link" run:^(SKAskSelfTest *t) {
         [t checkOverlayClosed:@"esc"];
+        [t checkPaintUnchanged:@"overlay-leaves-no-paint-after-hide" moment:@"after the overlay was hidden"];
         if ([t overlayIsShown])
             SKSTCallVoid([t windowController], @"hideAskWorkPage", nil);
         NSArray *links = [t linkRangesAfterLabel:SKSTWorkFooterText];
         if ([links count] == 0 || [t clickLinkRange:[[links firstObject] rangeValue] what:@"footer link"] == NO)
             [t fail:@"work-footer-link" detail:@"no link after \"Claude made:\""];
     }]];
-    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest sleep:1.0]];
     [steps addObject:[SKAskSelfTest action:@"overlay from the footer; close button" run:^(SKAskSelfTest *t) {
         [t check:[t overlayIsShown] && [t displayedWorkPage] == [t pageUnderTest] name:@"footer-link-opens-overlay" detail:[NSString stringWithFormat:@"shown=%d displayed %@", [t overlayIsShown], [[t displayedWorkPage] title] ?: @"nil"]];
+        if ([t overlayIsShown])
+            [t checkOverlayPageAtTop:@"after the footer link"];
         NSView *close = [t windowViewWithIdentifier:SKSTOverlayCloseID];
         if ([close isKindOfClass:[NSButton class]])
             [(NSButton *)close performClick:nil];
@@ -3636,7 +3777,7 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
         if ([t overlayIsShown])
             SKSTCallVoid([t windowController], @"hideAskWorkPage", nil);
     }]];
-    [self addScenario:@"page-overlay" timeout:45.0 steps:steps];
+    [self addScenario:@"page-overlay" timeout:50.0 steps:steps];
 
     // the next question carries the earlier section; New Conversation empties the list
     steps = [NSMutableArray arrayWithObject:[SKAskSelfTest requireTypesetter]];
@@ -3686,12 +3827,17 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
         if ([t pageUnderTest] == nil)
             return;
         [t check:[t overlayIsShown] && [t displayedWorkPage] == [t pageUnderTest] name:@"row-click-unselected-row-opens-its-page" detail:[NSString stringWithFormat:@"shown=%d displayed %@, expected %@", [t overlayIsShown], [[t displayedWorkPage] title] ?: @"nil", [[t pageUnderTest] title]]];
-        if ([t overlayIsShown])
+        if ([t overlayIsShown]) {
             [t checkOverlayShownForPage:[t pageUnderTest] how:@"first row"];
+            [t checkOverlayPageAtTop:@"after clicking the first row"];
+        }
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"overlay-first-page"]];
+    [steps addObject:[SKAskSelfTest action:@"hide the overlay" run:^(SKAskSelfTest *t) {
         if ([t overlayIsShown] && SKSTCallVoid([t windowController], @"hideAskWorkPage", nil) == NO)
             SKSTLog(@"WARN %@ no -hideAskWorkPage", [t scn]);
     }]];
-    [self addScenario:@"page-two" timeout:62.0 steps:steps];
+    [self addScenario:@"page-two" timeout:70.0 steps:steps];
 
     // a section in the middle of the chat text
     steps = [NSMutableArray arrayWithObject:[SKAskSelfTest requireTypesetter]];
