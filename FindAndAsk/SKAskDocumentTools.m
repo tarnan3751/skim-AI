@@ -73,7 +73,8 @@ static NSString * const SKAskNoteSource = @"skim://note";
 static BOOL SKAskIntegerArgument(id value, NSInteger *outValue) {
     if ([value isKindOfClass:[NSNumber class]]) {
         double d = [value doubleValue];
-        if (d != floor(d) || d < -1e9 || d > 1e9)
+        // floor(d) < d rather than != : the project warns on comparing floats for equality
+        if (floor(d) < d || d < -1e9 || d > 1e9)
             return NO;
         *outValue = (NSInteger)d;
         return YES;

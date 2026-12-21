@@ -872,20 +872,44 @@ def tool_input(body, name, ints=(), text=None):
     return out, note
 
 
+SECTION_ID_RE = re.compile(r"(?<![A-Za-z0-9.])(s\d+(?:\.\d+)*)(?![A-Za-z0-9])")
+
+
+def request_texts(body):
+    """The decoded text of the system prompt and of the question's message
+    (where the map is): real newlines, no JSON escapes."""
+    texts = []
+    system = (body or {}).get("system")
+    if isinstance(system, str):
+        texts.append(system)
+    elif isinstance(system, list):
+        texts += [b.get("text") for b in system if isinstance(b, dict) and isinstance(b.get("text"), str)]
+    messages = (body or {}).get("messages") or []
+    if messages:
+        content = messages[question_index(messages)].get("content") if isinstance(messages[question_index(messages)], dict) else None
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            texts += [b.get("text") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)]
+    return texts
+
+
 def section_id_for(body, title, fallback):
-    """The map's id for an outline entry ("s2"), found next to its title."""
-    blob = canon({"system": (body or {}).get("system"), "messages": (body or {}).get("messages")})
-    i = blob.find(title)
-    if i < 0:
-        return fallback
-    # the nearest id before the title ("s2 Workshop Trades", "[s2] ...")
-    window = blob[max(0, i - 40):i]
-    ids = re.findall(r"(?<![A-Za-z0-9])(s\d+(?:\.\d+)*)(?![A-Za-z0-9])", window)
-    if ids:
-        return ids[-1]
-    # or the nearest one after it ("Workshop Trades (s2, pp. 3-4)")
-    ids = re.findall(r"(?<![A-Za-z0-9])(s\d+(?:\.\d+)*)(?![A-Za-z0-9])", blob[i + len(title):i + len(title) + 20])
-    return ids[0] if ids else fallback
+    """The map's id for an outline entry, read from the title's own line of
+    the decoded map text ("  s2 Workshop Trades, pp. 3-4"): the last id before
+    the title on that line, else the first one after it."""
+    for text in request_texts(body):
+        for line in text.splitlines():
+            i = line.find(title)
+            if i < 0:
+                continue
+            before = SECTION_ID_RE.findall(line[:i])
+            if before:
+                return before[-1]
+            after = SECTION_ID_RE.findall(line[i + len(title):])
+            if after:
+                return after[0]
+    return fallback
 
 
 def map_present(body):
@@ -1330,7 +1354,7 @@ def tool_script(scenario, body, rnd, forced):
     if scenario == "TOOLSLOW":
         if rnd == 0:
             return {"note": "Reading the tea page.", "calls": [("read_pages", (6, 6), None)]}
-        return {"wait": 8.0, "answer": [("text", "Green tea is brewed below boiling."), ("cite", "green tea")]}
+        return {"wait": 12.0, "answer": [("text", "Green tea is brewed below boiling."), ("cite", "green tea")]}
     return None
 
 
@@ -1342,7 +1366,7 @@ TOOL_SCENARIOS = {
     "TOOLLIMIT": "calls read_pages every round until tool_choice none, then answers",
     "TOOLLONGNOTE": "a note over 400 characters before read_pages(5,5) (kept in the answer), then the answer",
     "TOOLNOTE": "a ~350-character note streamed slowly, a 3 s pause, then read_pages(4,4) (the note is taken back)",
-    "TOOLSLOW": "read_pages(6,6), then the follow-up response waits 8 s before it starts (Esc during a tool round)",
+    "TOOLSLOW": "read_pages(6,6), then the follow-up response waits 12 s before it starts (a capture, then Esc during a tool round)",
 }
 
 

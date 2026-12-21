@@ -353,10 +353,11 @@ done
 # content or the side pane) as long as there is room
 BUDGET=500000
 PRINTED=" "
-for F in "$OUT"/screens-small/*.jpg "$OUT"/snapshots/*-work-page-*.jpg "$OUT"/snapshots/99-*.jpg \
+# round 6: the tool feature's captures first (they run late in the self-test)
+for F in "$OUT"/screens-small/*-screen-tool-*.jpg "$OUT"/screens-small/*.jpg "$OUT"/snapshots/*-work-page-*.jpg "$OUT"/snapshots/99-*.jpg \
          "$OUT"/sent/*.jpg "$OUT"/snapshots/[0-9]*.jpg "$OUT"/snapshots/*.png; do
     [ -f "$F" ] || continue
-    # the first two globs repeat files of the later ones: print each once
+    # the first globs repeat files of the later ones: print each once
     case "$PRINTED" in *" $F "*) continue ;; esac
     PRINTED="$PRINTED$F "
     SIZE=$(wc -c < "$F" | tr -d ' ')

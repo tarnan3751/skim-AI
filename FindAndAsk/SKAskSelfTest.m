@@ -5205,8 +5205,9 @@ static NSString *SKSTFrameString(NSRect r) {
         [t checkTranscriptTailContains:@"terminal moraines" name:@"answer-from-fetched-pages"];
         [t checkReadFooterLinks:1 pages:@[@1, @2]];
         [t check:[t sessionToolRoundCount] == 1 name:@"tool-round-count-one" detail:[NSString stringWithFormat:@"toolRoundCount %ld", (long)[t sessionToolRoundCount]]];
-        [t goToPageIndex:5];
     }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"tool-answer-read-footer"]];
+    [steps addObject:[SKAskSelfTest action:@"away from the pages read" run:^(SKAskSelfTest *t) { [t goToPageIndex:5]; }]];
     [steps addObjectsFromArray:[SKAskSelfTest serverCheck:^(SKAskSelfTest *t) {
         SKSTLog(@"TOOLS %@ server: %@", [t scn], [t describeToolLoop]);
         [t check:[[[t serverToolLoop] objectForKey:@"map"] boolValue] name:@"map-sent-in-more-when-needed" detail:[t describeToolLoop]];
@@ -5344,8 +5345,21 @@ static NSString *SKSTFrameString(NSRect r) {
     // Esc while a tool round is under way: stops cleanly, nothing more is sent
     steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
     [steps addObject:[SKAskSelfTest action:@"ask" run:^(SKAskSelfTest *t) { [t askWithButton:@"SKTEST-TOOLSLOW How should green tea be brewed?"]; }]];
-    [steps addObject:[SKAskSelfTest wait:@"the follow-up request is out" timeout:10.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t serverCountAtLeast:2]; }]];
-    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    // the count must come from a query made for this question: a value left
+    // from an earlier question satisfied this wait in the first Mac run
+    [steps addObject:[SKAskSelfTest action:@"forget the last request count" run:^(SKAskSelfTest *t) { [t setServerCount:-1]; }]];
+    [steps addObject:[SKAskSelfTest wait:@"the server has the follow-up request" timeout:12.0 required:YES until:^BOOL(SKAskSelfTest *t) {
+        if ([t countInFlight] == NO && [t serverCount] < 2)
+            [t queryServerCount];
+        return [t countInFlight] == NO && [t serverCount] >= 2;
+    }]];
+    [steps addObject:[SKAskSelfTest action:@"what the capture should show" run:^(SKAskSelfTest *t) {
+        NSView *status = [t barSubview:SKSTStatusLabelID];
+        NSString *text = [status isKindOfClass:[NSTextField class]] ? [(NSTextField *)status stringValue] : nil;
+        SKSTLog(@"SCREEN %@ tool-round-reading: %ld requests for the question; status label shown=%d \"%@\"; busy=%d", [t scn], (long)[t serverCount], [t viewIsShown:status], SKSTOneLine(text ?: @"", 120), [t isBusy]);
+    }]];
+    // the follow-up response waits 8 s: time for a capture of the bar while it reads
+    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"tool-round-reading"]];
     [steps addObject:[SKAskSelfTest action:@"press Esc in the field" run:^(SKAskSelfTest *t) {
         [t endStreamPhase];
         [t setKeyWasBusy:[t isBusy]];
