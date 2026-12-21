@@ -284,8 +284,10 @@ done
 if [ -z "$VERDICT" ]; then
     FINISHED=$(grep -a '^SKASK-SELFTEST-FINISHED' "$SELFTEST_LINES" | tail -1)
     ABORTED=$(grep -a '^SKASK-SELFTEST-ABORTED' "$SELFTEST_LINES" | tail -1)
-    if [ -n "$FINISHED" ]; then
-        VERDICT="FINISHED ${FINISHED#SKASK-SELFTEST-FINISHED }"
+    if [ -n "$FINISHED" ] && echo "$FINISHED" | grep -q 'verdict=PASS'; then
+        VERDICT="ALL SCENARIOS PASSED (${FINISHED#SKASK-SELFTEST-FINISHED })"
+    elif [ -n "$FINISHED" ]; then
+        VERDICT="FINISHED WITH FAILURES (${FINISHED#SKASK-SELFTEST-FINISHED })"
     elif [ -n "$ABORTED" ]; then
         VERDICT="ABORTED ${ABORTED#SKASK-SELFTEST-ABORTED }"
     elif [ $WATCHDOG_FIRED -eq 1 ]; then

@@ -51,6 +51,7 @@
 #define SKST_TOLERANCE           0.5
 #define SKST_MAX_SNAPSHOTS       7
 #define SKST_SNAPSHOT_WIDTH      720.0
+#define SKST_MIN_STRIP_WIDTH     260.0
 
 static NSString * const SKSTEnableKey = @"SKAskSelfTest";
 static NSString * const SKSTOutputKey = @"SKAskSelfTestOutput";
@@ -240,11 +241,14 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 @property (nonatomic, copy) NSString *lastSampleBody;
 @property (nonatomic) NSUInteger answerWaitTimeouts;
 @property (nonatomic) BOOL tookTimeoutSnapshot;
+// the current answer's text is arriving (not only the question and status lines)
+@property (nonatomic) BOOL answerGrowing;
+@property (nonatomic) NSUInteger minLengthSinceAsk;
 @end
 
 @implementation SKAskSelfTest
 
-@synthesize scenarios, scenarioIndex, stepIndex, generation, sampleTimer, waitTimer, finishing, outputDirectory, window, windowController, lastBarSuperview, sampling, sampleNumber, lastViewLines, expectBar, refBarTop, refStripTop, streaming, streamAreaTop, streamAreaHeight, streamPDFTop, streamSplitTop, baselineSplitFrame, baselinePDFFrame, baselineInsetTop, hasBaseline, failRepeats, totalFailLines, totalPassLines, exceptionCount, snapshotCount, modalSince, idleAskTitle, lengthBeforeAsk, askTime, lastTextLength, lastTextChange, sawBusyTitle, settleCount, settleRect, transcriptLengthAtClose, probesPending, originalWindowFrame, secondWindow, windowResizeCount, windowMoveCount, streamWindowFrame, streamSuperviewSize, observingWindow, askCounter, lastAskTag, serverCount, countInFlight, scenarioCounter, keyWasBusy, keyBarWasShown, keyPath, areaHeightAtClose, lastSampleBody, answerWaitTimeouts, tookTimeoutSnapshot;
+@synthesize scenarios, scenarioIndex, stepIndex, generation, sampleTimer, waitTimer, finishing, outputDirectory, window, windowController, lastBarSuperview, sampling, sampleNumber, lastViewLines, expectBar, refBarTop, refStripTop, streaming, streamAreaTop, streamAreaHeight, streamPDFTop, streamSplitTop, baselineSplitFrame, baselinePDFFrame, baselineInsetTop, hasBaseline, failRepeats, totalFailLines, totalPassLines, exceptionCount, snapshotCount, modalSince, idleAskTitle, lengthBeforeAsk, askTime, lastTextLength, lastTextChange, sawBusyTitle, settleCount, settleRect, transcriptLengthAtClose, probesPending, originalWindowFrame, secondWindow, windowResizeCount, windowMoveCount, streamWindowFrame, streamSuperviewSize, observingWindow, askCounter, lastAskTag, serverCount, countInFlight, scenarioCounter, keyWasBusy, keyBarWasShown, keyPath, areaHeightAtClose, lastSampleBody, answerWaitTimeouts, tookTimeoutSnapshot, answerGrowing, minLengthSinceAsk;
 
 #pragma mark Activation
 
@@ -682,6 +686,15 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
     SKSTLog(@"FAIL %@ %@ %@ (sample #%lu)", [self scn], check, detail ?: @"", (unsigned long)[self sampleNumber]);
 }
 
+// Logs a line once per scenario and key (the per-scenario view-line cache is reset at each BEGIN).
+- (void)noteOnce:(NSString *)line key:(NSString *)key {
+    NSString *cacheKey = [@"note:" stringByAppendingString:key];
+    if ([[[self lastViewLines] objectForKey:cacheKey] isEqualToString:line])
+        return;
+    [[self lastViewLines] setObject:line forKey:cacheKey];
+    SKSTWrite(line);
+}
+
 - (void)reportFailRepeats {
     NSString *prefix = [[self scn] stringByAppendingString:@"|"];
     for (NSString *key in [[[self failRepeats] allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
@@ -758,6 +771,15 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
 
 // The bar's root: by identifier in the window, else the controller's view if it is in the window.
 - (NSView *)barView {
+    // fast path: the controller's view, if it is in the window (no walk over
+    // the window's whole view tree, which includes the PDF view's)
+    SKFindAskController *askController = [self askController];
+    NSView *controllerView = [askController isViewLoaded] ? [askController view] : nil;
+    if (controllerView && [controllerView window] == [self window] && [self window] && [[controllerView identifier] isEqualToString:SKSTBarID]) {
+        if ([controllerView superview])
+            [self setLastBarSuperview:[controllerView superview]];
+        return controllerView;
+    }
     NSView *bar = SKSTFindView([self windowRootView], SKSTBarID);
     if (bar == nil) {
         SKFindAskController *controller = [self askController];
@@ -987,10 +1009,38 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
             continue;
         }
         NSRect r = [self windowRectOfView:control];
+        // In a pane narrower than the strip's minimum the field slides out to
+        // the left by design (like Skim's find bar): only Done must stay
+        // fully inside the strip there.
+        BOOL wideStrip = NSWidth(stripRect) >= SKST_MIN_STRIP_WIDTH;
         if ([self isInsideWindow:r] == NO || NSWidth(r) < 1.0 || NSHeight(r) < 1.0 || [(NSView *)control isHiddenOrHasHiddenAncestor])
             [self fail:[name stringByAppendingString:@"-visible-inside-window"] detail:[NSString stringWithFormat:@"%@ %@ hidden=%d", name, SKSTRectString(r), [(NSView *)control isHiddenOrHasHiddenAncestor]]];
-        else if (strip && NSContainsRect(NSInsetRect(stripRect, -SKST_TOLERANCE, -SKST_TOLERANCE), r) == NO)
-            [self fail:[name stringByAppendingString:@"-inside-strip"] detail:[NSString stringWithFormat:@"%@ %@ strip %@", name, SKSTRectString(r), SKSTRectString(stripRect)]];
+        else if (strip && NSContainsRect(NSInsetRect(stripRect, -SKST_TOLERANCE, -SKST_TOLERANCE), r) == NO) {
+            if (wideStrip || [name isEqualToString:@"done"])
+                [self fail:[name stringByAppendingString:@"-inside-strip"] detail:[NSString stringWithFormat:@"%@ %@ strip %@", name, SKSTRectString(r), SKSTRectString(stripRect)]];
+            else
+                [self noteOnce:[NSString stringWithFormat:@"INFO %@ narrow strip (%.0f < %.0f): %@ %@ is not inside the strip %@ (by design)", [self scn], NSWidth(stripRect), SKST_MIN_STRIP_WIDTH, name, SKSTRectString(r), SKSTRectString(stripRect)] key:[name stringByAppendingString:@"-narrow"]];
+        }
+    }
+    // no two visible controls of the strip overlap
+    NSMutableArray *visibleNames = [NSMutableArray array];
+    NSMutableArray *visibleRects = [NSMutableArray array];
+    NSDictionary *allControls = @{@"field": SKSTOrNull(field), @"spinner": SKSTOrNull([self barSubview:SKSTSpinnerID]), @"ask": SKSTOrNull(ask), @"options": SKSTOrNull([self barSubview:SKSTOptionsID]), @"done": SKSTOrNull(done)};
+    for (NSString *name in @[@"field", @"spinner", @"ask", @"options", @"done"]) {
+        id control = [allControls objectForKey:name];
+        if (control == [NSNull null] || [(NSView *)control window] != w || [(NSView *)control isHiddenOrHasHiddenAncestor])
+            continue;
+        NSRect r = [self windowRectOfView:control];
+        if (NSWidth(r) < 1.0 || NSHeight(r) < 1.0)
+            continue;
+        for (NSUInteger i = 0; i < [visibleRects count]; i++) {
+            NSRect other = [[visibleRects objectAtIndex:i] rectValue];
+            NSRect overlap = NSIntersectionRect(NSInsetRect(r, SKST_TOLERANCE, SKST_TOLERANCE), NSInsetRect(other, SKST_TOLERANCE, SKST_TOLERANCE));
+            if (NSWidth(overlap) > 0.0 && NSHeight(overlap) > 0.0)
+                [self fail:@"strip-controls-do-not-overlap" detail:[NSString stringWithFormat:@"%@ %@ overlaps %@ %@", name, SKSTRectString(r), [visibleNames objectAtIndex:i], SKSTRectString(other)]];
+        }
+        [visibleNames addObject:name];
+        [visibleRects addObject:[NSValue valueWithRect:r]];
     }
     if (area && [area window] == w && [area isHiddenOrHasHiddenAncestor] == NO) {
         NSRect areaRect = [self windowRectOfView:area];
@@ -1004,6 +1054,14 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
                 [self fail:@"answer-height-fraction" detail:[NSString stringWithFormat:@"answer height %.1f > %.2f x content %.1f = %.1f", NSHeight(areaRect), SKST_MAX_ANSWER_FRACTION, contentHeight, SKST_MAX_ANSWER_FRACTION * contentHeight]];
         }
         if ([self streaming]) {
+            // Asking replaces a failed attempt or note and swaps the status
+            // line for the answer, so the panel may shrink before the answer
+            // text arrives: heights are compared only once it grows.
+            NSUInteger length = [[self transcript] length];
+            if (length < [self minLengthSinceAsk])
+                [self setMinLengthSinceAsk:length];
+            if ([self answerGrowing] == NO && length > [self minLengthSinceAsk] + 20)
+                [self setAnswerGrowing:YES];
             if (NSHeight(areaRect) > SKST_TOLERANCE) {
                 if (SKSTIsNaN([self streamAreaTop]))
                     [self setStreamAreaTop:NSMinY(areaRect)];
@@ -1012,11 +1070,12 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
             }
             // A status line ("Thinking...") replaced by the first answer text
             // may legitimately shrink the panel by a line: only more is a FAIL.
-            if (SKSTIsNaN([self streamAreaHeight]) == NO && NSHeight(areaRect) < [self streamAreaHeight] - 24.0)
+            if ([self answerGrowing] && SKSTIsNaN([self streamAreaHeight]) == NO && NSHeight(areaRect) < [self streamAreaHeight] - 24.0)
                 [self fail:@"answer-height-never-decreases-while-streaming" detail:[NSString stringWithFormat:@"answer height %.1f after %.1f", NSHeight(areaRect), [self streamAreaHeight]]];
-            else if (SKSTIsNaN([self streamAreaHeight]) == NO && NSHeight(areaRect) < [self streamAreaHeight] - SKST_TOLERANCE)
+            else if ([self answerGrowing] && SKSTIsNaN([self streamAreaHeight]) == NO && NSHeight(areaRect) < [self streamAreaHeight] - SKST_TOLERANCE)
                 SKSTLog(@"INFO %@ answer area shrank by %.1f while streaming (%.1f -> %.1f; tolerated up to 24)", [self scn], [self streamAreaHeight] - NSHeight(areaRect), [self streamAreaHeight], NSHeight(areaRect));
-            [self setStreamAreaHeight:NSHeight(areaRect)];
+            if ([self answerGrowing])
+                [self setStreamAreaHeight:NSHeight(areaRect)];
         }
     } else if ([self streaming] && SKSTIsNaN([self streamAreaHeight]) == NO && [self streamAreaHeight] > SKST_TOLERANCE) {
         [self fail:@"answer-area-vanished-while-streaming" detail:[NSString stringWithFormat:@"area %@ (was %.1f high)", area ? ([area window] ? @"hidden" : @"not in window") : @"missing", [self streamAreaHeight]]];
@@ -1328,8 +1387,9 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
     [self setStreamPDFTop:NSMinY(pdf)];
     [self setStreamSplitTop:NSMinY(split)];
     [self setStreamAreaTop:NAN];
-    NSView *area = [self barSubview:SKSTAreaID];
-    [self setStreamAreaHeight:[area window] && [area isHiddenOrHasHiddenAncestor] == NO ? NSHeight([self windowRectOfView:area]) : NAN];
+    [self setStreamAreaHeight:NAN];
+    [self setAnswerGrowing:NO];
+    [self setMinLengthSinceAsk:[[self transcript] length]];
     [self setStreamWindowFrame:[[self window] frame]];
     NSView *superview = [[self barView] superview] ?: [self lastBarSuperview];
     [self setStreamSuperviewSize:superview ? [superview frame].size : NSZeroSize];
@@ -1409,7 +1469,15 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
 
 + (NSArray<SKSTStep> *)openBar:(NSString *)label {
     return @[
-        [self action:[@"showFindAskBar " stringByAppendingString:label] run:^(SKAskSelfTest *t) { [t setExpectBar:NO]; [t setSettleCount:0]; [t showAskBar]; }],
+        [self action:[@"showFindAskBar " stringByAppendingString:label] run:^(SKAskSelfTest *t) {
+            if ([[t window] isKeyWindow] == NO) {
+                [t activateApp];
+                [[t window] makeKeyAndOrderFront:nil];
+            }
+            [t setExpectBar:NO];
+            [t setSettleCount:0];
+            [t showAskBar];
+        }],
         [self wait:@"bar shown and settled" timeout:5.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t barSettled]; }],
         [self action:@"bar settled" run:^(SKAskSelfTest *t) {
             [t rememberIdleTitle];
@@ -1455,6 +1523,15 @@ static id SKSTFindViewOfClass(NSView *root, Class aClass) {
             [t markReference];
             [t setExpectBar:YES];
         }]];
+}
+
+// The bar open and idle, with an empty transcript.
++ (NSArray<SKSTStep> *)ensureIdleBarOpenAndClean {
+    NSMutableArray *steps = [NSMutableArray arrayWithArray:[self ensureIdleBarOpen]];
+    [steps addObject:[self action:@"New Conversation (clean start)" run:^(SKAskSelfTest *t) { [t newConversationSkippingIfMissing:NO]; }]];
+    [steps addObject:[self sleep:0.3]];
+    [steps addObject:[self action:@"reference after New Conversation" run:^(SKAskSelfTest *t) { [t markReference]; }]];
+    return steps;
 }
 
 + (NSArray<SKSTStep> *)closeWith:(NSString *)how action:(void (^)(SKAskSelfTest *t))close expectClosed:(BOOL)expectClosed {
@@ -1694,8 +1771,16 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
     BOOL sent = [NSApp sendAction:action to:[item target] from:sender];
     SKSTLog(@"STEP %@ menu %@ tag=%ld item=%@ (\"%@\" key=%@) first responder=%@ handled=%d", [self scn], actionName, (long)tag, item ? @"found" : @"NOT FOUND, used a stand-in sender", [item title] ?: @"-", [item keyEquivalent] ?: @"-", [[[self window] firstResponder] className], sent);
     if (sent == NO) {
-        BOOL direct = [NSApp sendAction:action to:[self windowController] from:sender];
-        SKSTLog(@"WARN %@ nobody in the responder chain handled %@; sent to the window controller directly: %d", [self scn], actionName, direct);
+        // With no key or main window (the app is not active on the runner),
+        // NSApp has no responder chain to send to: use this window's chain,
+        // from its first responder, as the menu would if the window were key.
+        NSResponder *first = [[self window] firstResponder];
+        BOOL viaWindow = first ? [first tryToPerform:action with:sender] : NO;
+        SKSTLog(@"INFO %@ %@ sent through the window's responder chain from %@ (the window is not key): handled=%d", [self scn], actionName, [first className] ?: @"nil", viaWindow);
+        if (viaWindow == NO) {
+            BOOL direct = [NSApp sendAction:action to:[self windowController] from:sender];
+            SKSTLog(@"WARN %@ nobody in the window's responder chain handled %@; sent to the window controller directly: %d", [self scn], actionName, direct);
+        }
     }
 }
 
@@ -1757,14 +1842,31 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
         }]];
 }
 
+// The part of the transcript that belongs to the last question asked: from
+// its tag (in the question line) to the end; the whole transcript if the tag
+// is not there.
+- (NSString *)currentExchangeText {
+    NSString *text = [self transcript];
+    NSString *tag = [self lastAskTag];
+    NSRange range = [tag length] > 0 ? [text rangeOfString:tag options:NSLiteralSearch | NSBackwardsSearch] : NSMakeRange(NSNotFound, 0);
+    return range.location == NSNotFound ? text : [text substringFromIndex:range.location];
+}
+
+// Literal search: the app writes U+26A0 followed by U+FE0E, and a
+// non-literal search does not find a base character inside a composed
+// character sequence.
+static BOOL SKSTContains(NSString *text, NSString *fragment) {
+    return [fragment length] > 0 && [text rangeOfString:fragment options:NSLiteralSearch | NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
 - (void)checkTranscriptTailContains:(NSString *)alternatives name:(NSString *)name {
-    NSString *tail = SKSTTail([self transcript], 400);
+    NSString *segment = [self currentExchangeText];
     BOOL found = NO;
     for (NSString *candidate in [alternatives componentsSeparatedByString:@"|"]) {
-        if ([tail rangeOfString:candidate options:NSCaseInsensitiveSearch].location != NSNotFound)
+        if (SKSTContains(segment, candidate))
             found = YES;
     }
-    [self check:found name:name detail:[NSString stringWithFormat:@"expected one of \"%@\" in the transcript tail", alternatives]];
+    [self check:found name:name detail:[NSString stringWithFormat:@"expected one of \"%@\" in the text of the current question (%lu characters, tail: %@)", alternatives, (unsigned long)[segment length], SKSTTail(segment, 160)]];
 }
 
 - (void)checkCitationSelectionPosition {
@@ -1790,8 +1892,10 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
 #pragma mark Scenarios
 
 - (void)buildScenarios {
-    NSString *shortQ = @"SKTEST-SHORT How was the lighthouse at Corran Point kept burning?";
-    NSString *longQ = @"SKTEST-LONG Give me a detailed overview of everything this document covers.";
+    // SKEXPECT-BRIEF / SKEXPECT-DEEP: the answer style the client should pick
+    // (effort/max_tokens), checked by the replay server (REQ-EXPECT lines)
+    NSString *shortQ = @"SKTEST-SHORT SKEXPECT-BRIEF How was the lighthouse at Corran Point kept burning?";
+    NSString *longQ = @"SKTEST-LONG SKEXPECT-DEEP Give me a detailed overview of everything this document covers.";
     NSString *slowQ = @"SKTEST-SLOW Explain each page of this document in detail.";
 
     // find the document window, probe the endpoint
@@ -1992,10 +2096,22 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
     [steps addObject:[SKAskSelfTest action:@"ask slow" run:^(SKAskSelfTest *t) { [t askWithButton:slowQ]; }]];
     [steps addObject:[SKAskSelfTest wait:@"answer started" timeout:8.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t answerStarted]; }]];
     [steps addObject:[SKAskSelfTest sleep:2.0]];
-    [steps addObject:[SKAskSelfTest action:@"showFindBar while streaming" run:^(SKAskSelfTest *t) { [t endStreamPhase]; [t setExpectBar:NO]; [[t windowController] showFindBar]; }]];
-    [steps addObject:[SKAskSelfTest sleep:1.0]];
-    [steps addObject:[SKAskSelfTest action:@"state with find bar" run:^(SKAskSelfTest *t) { [t check:[t barIsInWindow] == NO name:@"ask-bar-replaced-mid-stream" detail:@""]; [t logTranscript:@"find bar shown mid-stream"]; }]];
+    [steps addObject:[SKAskSelfTest action:@"showFindBar while streaming" run:^(SKAskSelfTest *t) { [t endStreamPhase]; [t setExpectBar:NO]; [t setTranscriptLengthAtClose:[[t transcript] length]]; [[t windowController] showFindBar]; }]];
+    [steps addObject:[SKAskSelfTest sleep:1.5]];
+    [steps addObject:[SKAskSelfTest action:@"state with find bar" run:^(SKAskSelfTest *t) {
+        [t check:[t barIsInWindow] == NO name:@"ask-bar-replaced-mid-stream" detail:@""];
+        // swapping does not stop the answer: it keeps streaming into the hidden transcript
+        NSUInteger length = [[t transcript] length];
+        [t check:length > [t transcriptLengthAtClose] name:@"answer-keeps-streaming-while-swapped" detail:[NSString stringWithFormat:@"transcript %lu -> %lu while the find bar was shown; busy=%d", (unsigned long)[t transcriptLengthAtClose], (unsigned long)length, [t isBusy]]];
+        [t logTranscript:@"find bar shown mid-stream"];
+    }]];
     [steps addObjectsFromArray:[SKAskSelfTest openBar:@"(back mid-stream)"]];
+    [steps addObject:[SKAskSelfTest action:@"ask bar back" run:^(SKAskSelfTest *t) {
+        NSView *area = [t barSubview:SKSTAreaID];
+        NSRect areaRect = [t windowRectOfView:area];
+        [t check:[area isHiddenOrHasHiddenAncestor] == NO && NSHeight(areaRect) > 10.0 name:@"answer-area-visible-after-swap-back" detail:[NSString stringWithFormat:@"area %@ busy=%d", SKSTRectString(areaRect), [t isBusy]]];
+    }]];
+    // the SLOW reply lasts about 12.5 s; about 5 s of it have passed here
     [steps addObject:[SKAskSelfTest wait:@"idle" timeout:25.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t answerFinished]; }]];
     [steps addObject:[SKAskSelfTest action:@"after swap mid-stream" run:^(SKAskSelfTest *t) {
         [t logTranscript:@"after swap back"];
@@ -2069,7 +2185,7 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
     for (NSArray *error in errors) {
         NSString *code = [error objectAtIndex:0];
         NSString *expected = [error objectAtIndex:1];
-        steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+        steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
         [steps addObjectsFromArray:[SKAskSelfTest askAndWait:[NSString stringWithFormat:@"SKTEST-%@ What does the bakery page say about rye bread?", code] label:code timeout:15.0]];
         [steps addObject:[SKAskSelfTest action:@"error shown" run:^(SKAskSelfTest *t) {
             [t logTranscript:[@"after " stringByAppendingString:code]];
@@ -2078,7 +2194,7 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
             else
                 [t checkTranscriptTailContains:expected name:@"partial-answer-kept"];
             if ([code isEqualToString:@"REFUSAL"])
-                [t check:[[t transcript] rangeOfString:@"I can start to answer this, but"].location == NSNotFound name:@"refusal-partial-text-removed" detail:@""];
+                [t check:SKSTContains([t transcript], @"I can start to answer this, but") == NO name:@"refusal-partial-text-removed" detail:@""];
             NSWindow *sheet = [[t window] attachedSheet];
             SKSTLog(@"INFO %@ attached sheet: %@", [t scn], [sheet className] ?: @"none");
             if ([code isEqualToString:@"E401"])
@@ -2093,43 +2209,43 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
 
     // Retries and new error mapping (the replay server counts the requests per question)
     NSString *bakery = @"What does the bakery page say about rye bread?";
-    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
     [steps addObjectsFromArray:[SKAskSelfTest askAndWait:[@"SKTEST-RETRY529 " stringByAppendingString:bakery] label:@"529 then success" timeout:15.0]];
     [steps addObject:[SKAskSelfTest action:@"answer after retry" run:^(SKAskSelfTest *t) { [t checkTranscriptTailContains:@"whale oil|keepers" name:@"answer-after-retry"]; }]];
     [steps addObjectsFromArray:[SKAskSelfTest expectRequests:2 why:@"one retry after HTTP 529"]];
     [self addScenario:@"retry-529-then-ok" timeout:40.0 steps:steps];
 
-    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
     [steps addObjectsFromArray:[SKAskSelfTest askAndWait:[@"SKTEST-RETRY429 " stringByAppendingString:bakery] label:@"429 retry-after 1 then success" timeout:15.0]];
     [steps addObject:[SKAskSelfTest action:@"answer after retry" run:^(SKAskSelfTest *t) { [t checkTranscriptTailContains:@"whale oil|keepers" name:@"answer-after-retry"]; }]];
     [steps addObjectsFromArray:[SKAskSelfTest expectRequests:2 why:@"one retry after HTTP 429 with retry-after: 1"]];
     [self addScenario:@"retry-429-then-ok" timeout:40.0 steps:steps];
 
-    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
     [steps addObjectsFromArray:[SKAskSelfTest askAndWait:[@"SKTEST-SPENDLIMIT " stringByAppendingString:bakery] label:@"spend limit" timeout:15.0]];
     [steps addObject:[SKAskSelfTest action:@"spend limit message" run:^(SKAskSelfTest *t) { [t logTranscript:@"spend limit"]; [t checkTranscriptTailContains:SKSTWarningSign() name:@"spend-limit-error-shown"]; }]];
     [steps addObjectsFromArray:[SKAskSelfTest expectRequests:1 why:@"a spending limit is not retried"]];
     [self addScenario:@"error-spend-limit" timeout:40.0 steps:steps];
 
-    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
     [steps addObjectsFromArray:[SKAskSelfTest askAndWait:[@"SKTEST-MIDERRRETRY " stringByAppendingString:bakery] label:@"error event before text, then success" timeout:15.0]];
     [steps addObject:[SKAskSelfTest action:@"answer after retry" run:^(SKAskSelfTest *t) { [t checkTranscriptTailContains:@"whale oil|keepers" name:@"answer-after-retry"]; }]];
     [steps addObjectsFromArray:[SKAskSelfTest expectRequests:2 why:@"one retry after an overloaded error event before any text"]];
     [self addScenario:@"retry-error-event-then-ok" timeout:40.0 steps:steps];
 
-    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
     [steps addObjectsFromArray:[SKAskSelfTest askAndWait:[@"SKTEST-CUT " stringByAppendingString:bakery] label:@"connection closed mid-answer" timeout:15.0]];
     [steps addObject:[SKAskSelfTest action:@"cut message" run:^(SKAskSelfTest *t) { [t logTranscript:@"cut"]; [t checkTranscriptTailContains:SKSTWarningSign() name:@"connection-ended-error-shown"]; }]];
     [steps addObjectsFromArray:[SKAskSelfTest expectRequests:1 why:@"no retry once text has arrived"]];
     [self addScenario:@"error-cut-no-retry" timeout:40.0 steps:steps];
 
-    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
     [steps addObjectsFromArray:[SKAskSelfTest askAndWait:[@"SKTEST-HTML " stringByAppendingString:bakery] label:@"captive portal HTML" timeout:15.0]];
-    [steps addObject:[SKAskSelfTest action:@"HTML message" run:^(SKAskSelfTest *t) { [t logTranscript:@"captive portal"]; [t check:[[t transcript] rangeOfString:@"<html" options:NSCaseInsensitiveSearch].location == NSNotFound name:@"html-not-shown-raw" detail:@""]; }]];
+    [steps addObject:[SKAskSelfTest action:@"HTML message" run:^(SKAskSelfTest *t) { [t logTranscript:@"captive portal"]; [t check:SKSTContains([t currentExchangeText], @"<html") == NO name:@"html-not-shown-raw" detail:@""]; }]];
     [steps addObjectsFromArray:[SKAskSelfTest expectRequests:1 why:@"an HTML page is not retried"]];
     [self addScenario:@"error-captive-portal" timeout:40.0 steps:steps];
 
-    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpen]];
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
     [steps addObject:[SKAskSelfTest action:@"ask (529 every time)" run:^(SKAskSelfTest *t) { [t askWithButton:[@"SKTEST-ALWAYS529 " stringByAppendingString:bakery]]; [t setServerCount:-1]; }]];
     [steps addObject:[SKAskSelfTest wait:@"first request reached the server" timeout:10.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t serverCountAtLeast:1]; }]];
     [steps addObject:[SKAskSelfTest action:@"cancel during the retry wait" run:^(SKAskSelfTest *t) {
@@ -2274,6 +2390,13 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
 }
 
 - (void)newConversation {
+    [self newConversationSkippingIfMissing:YES];
+}
+
+// Through the question field's menu item, like a user. With skip NO a
+// missing item is only logged (used to start error scenarios from a clean
+// transcript, which keeps their snapshots readable).
+- (void)newConversationSkippingIfMissing:(BOOL)skip {
     NSView *fieldView = [self barSubview:SKSTFieldID];
     NSMenu *menu = nil;
     if ([fieldView isKindOfClass:[NSSearchField class]])
@@ -2285,7 +2408,10 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
             item = candidate;
     }
     if (item == nil || [item action] == NULL) {
-        [self skipScenario:@"no \"New Conversation\" item in the question field's menu"];
+        if (skip)
+            [self skipScenario:@"no \"New Conversation\" item in the question field's menu"];
+        else
+            SKSTLog(@"WARN %@ no \"New Conversation\" item in the question field's menu; the transcript is kept", [self scn]);
         return;
     }
     BOOL sent = [NSApp sendAction:[item action] to:[item target] from:item];

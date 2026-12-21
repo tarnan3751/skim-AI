@@ -362,7 +362,7 @@ SCENARIOS = {
     "REFUSAL": "some text, then stop_reason refusal with stop_details",
     "MAXTOKENS": "partial answer, then stop_reason max_tokens",
     "STALL": "some text, then 4 s of silence, then the connection is cut (no message_stop, no final chunk)",
-    "SLOW": "like LONG but over ~16 s (for stop/close/swap during streaming)",
+    "SLOW": "like LONG but over ~12 s (for stop/close/swap during streaming)",
     "CUT": "some text, then the connection closes at once without message_stop (no retry expected)",
     "RETRY529": "1st request: HTTP 529 overloaded_error; later requests: short answer (one retry expected)",
     "RETRY429": "1st request: HTTP 429 with retry-after: 1; later requests: short answer",
@@ -497,14 +497,20 @@ class Handler(BaseHTTPRequestHandler):
         log("REQ-SUMMARY #%d effort=%s max_tokens=%s documents=%d doc_chars=%d last_user_text=%r"
             % (n, effort, max_tokens, len(documents), doc_chars, (question or "")[:120]))
         model = body.get("model") if isinstance(body, dict) else None
-        if model in ("claude-sonnet-5-5", "claude-haiku-5-5"):
-            detailed = "in detail" in (question or "").lower()
+        # The expected answer style is marked in the question itself
+        # (SKEXPECT-DEEP / SKEXPECT-BRIEF), so this check does not have to
+        # copy the client's word rules (+[SKAskRequestBuilder answerStyleForQuestion:]).
+        marker = re.search(r"SKEXPECT-(DEEP|BRIEF)", question or "")
+        if marker is None:
+            log("REQ-INFO #%d effort/max_tokens %s/%s (no SKEXPECT marker: not checked)" % (n, effort, max_tokens))
+        elif model in ("claude-sonnet-5-5", "claude-haiku-5-5"):
+            detailed = marker.group(1) == "DEEP"
             want = ("medium", 16000) if detailed else ("low", 8192)
             if (effort, max_tokens) == want:
-                log("REQ-EXPECT PASS #%d effort/max_tokens %s/%s as expected for a %s question" % (n, effort, max_tokens, "detailed" if detailed else "normal"))
+                log("REQ-EXPECT PASS #%d effort/max_tokens %s/%s as expected for a %s question" % (n, effort, max_tokens, "detailed" if detailed else "brief"))
             else:
-                log("REQ-EXPECT FAIL #%d effort/max_tokens are %s/%s, expected %s/%s for a %s question (\"in detail\" %s)"
-                    % (n, effort, max_tokens, want[0], want[1], "detailed" if detailed else "normal", "present" if detailed else "absent"))
+                log("REQ-EXPECT FAIL #%d effort/max_tokens are %s/%s, expected %s/%s for a question marked %s"
+                    % (n, effort, max_tokens, want[0], want[1], marker.group(0)))
         for line in info:
             log("REQ-INFO #%d %s" % (n, line))
         if problems:
@@ -563,6 +569,10 @@ class Handler(BaseHTTPRequestHandler):
         total_chars = sum(len(b[0]) for b in blocks) or 1
         per_char = total_seconds / total_chars
         sent = 0
+        # Paced against the clock, not by summing sleeps: on the macOS runner
+        # every short sleep overshot by tens of milliseconds, which made the
+        # 8 s LONG answer take over 20 s.
+        start = time.time()
         for text, cites in blocks:
             idx = self.block_index
             self.block_index += 1
@@ -570,7 +580,9 @@ class Handler(BaseHTTPRequestHandler):
             for piece in split_deltas(text, awkward):
                 self.event("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": piece}})
                 sent += len(piece)
-                pause(per_char * len(piece))
+                delay = start + (per_char * sent) / SPEED - time.time()
+                if delay > 0:
+                    time.sleep(delay)
             for keyword in cites:
                 cit = citer.citation(keyword)
                 if cit is not None:
@@ -646,7 +658,7 @@ class Handler(BaseHTTPRequestHandler):
             sent = self.stream_answer(FOLLOWUP_ANSWER, citer, 1.2)
             self.finish_stream("end_turn", sent // 4)
         elif scenario in ("LONG", "SLOW"):
-            sent = self.stream_answer(LONG_PARAGRAPHS, citer, 8.0 if scenario == "LONG" else 16.0)
+            sent = self.stream_answer(LONG_PARAGRAPHS, citer, 8.0 if scenario == "LONG" else 12.0)
             self.finish_stream("end_turn", sent // 4)
         elif scenario == "MARKDOWN":
             sent = self.stream_answer(MARKDOWN_EDGE, citer, 2.0, awkward=True)

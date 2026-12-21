@@ -125,10 +125,18 @@ through about 40 scenarios (short and long answers, follow-ups, Esc, Done,
 swapping with the find bar, window resizing, citations, API errors and
 retries, key events and menu commands) against a local replay of the
 Messages API, and prints to the job log what the bar did. The step never
-fails the job; its last line is `SKASK SELFTEST VERDICT: ...`.
+fails the job; its last line is `SKASK SELFTEST VERDICT: ...` (it starts
+with `ALL SCENARIOS PASSED` when every scenario passed).
+
+The self-test adds about 4 minutes to a run, so it runs only when asked:
+put `[selftest]` anywhere in the message of the commit you push (the head
+commit of the push), or start the workflow by hand (Actions, "Find and Ask
+build", Run workflow) with the `selftest` box checked. Other pushes only
+build and package the app. Its output (app stderr, replay log, snapshots)
+is also in the `xcodebuild-log-*` artifact, under `selftest/`.
 
 Run it on a Mac (no API key, no Accessibility or Screen Recording
-permission needed; a Skim window appears for about six minutes):
+permission needed; a Skim window appears for about four minutes):
 
 ```sh
 bash FindAndAsk/tools/run-selftest.sh build/ci/Release/Skim.app build/selftest

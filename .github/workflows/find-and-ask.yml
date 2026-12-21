@@ -10,6 +10,11 @@ on:
   push:
     branches: [find-and-ask]
   workflow_dispatch:
+    inputs:
+      selftest:
+        description: Run the Find and Ask self-test (adds about 4 minutes)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -103,7 +108,11 @@ jobs:
       # conflicts and a few base64 snapshots to this log (see "Self-test" in
       # FindAndAsk/BUILDING.md). It never fails the job: read the line
       # "SKASK SELFTEST VERDICT:" at the end of the step.
+      # It runs only when asked, because it costs Actions minutes: on a push
+      # whose head commit message contains "[selftest]", or on a manual run
+      # with the "selftest" input checked.
       - name: Self-test (Find and Ask UI against a replay server)
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.selftest) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[selftest]')) }}
         continue-on-error: true
         timeout-minutes: 16
         env:
