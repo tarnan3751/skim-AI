@@ -7,7 +7,7 @@
 
 @implementation SKAskWorkPage
 
-@synthesize number = _number, title = _title, content = _content, question = _question, state = _state, PDFData = _PDFData, error = _error;
+@synthesize number = _number, title = _title, content = _content, question = _question, state = _state, PDFData = _PDFData, error = _error, figureReport = _figureReport;
 
 - (instancetype)initWithNumber:(NSUInteger)number title:(NSString *)title content:(NSString *)content question:(NSString *)question {
     self = [super init];
@@ -18,6 +18,7 @@
         _content = [content copy] ?: @"";
         _question = [question copy] ?: @"";
         _state = SKAskWorkPageStatePending;
+        _figureReport = @[];
     }
     return self;
 }
@@ -38,6 +39,10 @@
         return;
     _error = error;
     _state = SKAskWorkPageStateFailed;
+}
+
+- (void)setFigureReport:(NSArray<NSDictionary<NSString *, id> *> *)figureReport {
+    _figureReport = [figureReport copy] ?: @[];
 }
 
 - (NSString *)description {

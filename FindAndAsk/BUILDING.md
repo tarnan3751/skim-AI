@@ -163,7 +163,12 @@ instructions in the system prompt) and `SKEXPECT-HISTORYPAGE` /
 the older `SKEXPECT-BRIEF`/`DEEP` and `SKEXPECT-PIX…` ones.
 
 The page typesetter's web side has its own test, which needs only Chrome
-and Python Playwright: `python3 FindAndAsk/Tests/pagekit/run_pagekit_tests.py`.
+and Python Playwright: `python3 FindAndAsk/Tests/pagekit/run_pagekit_tests.py`
+(figures, the policy, hostile input, sample pages rendered to
+`Tests/pagekit/out/`) and `python3 FindAndAsk/Tests/pagekit/tikz/run_tikz_tests.py`
+(TikZ; `--quick` skips the four 15-second budget tests). The vendored
+libraries are rebuilt from pinned npm versions by
+`Tests/pagekit/update_vendor.sh` and `Tests/pagekit/tikz/update_tikzjax.sh`.
 
 The self-test adds about 6 minutes to a run, so it runs only when asked:
 put `[selftest]` anywhere in the message of the commit you push (the head

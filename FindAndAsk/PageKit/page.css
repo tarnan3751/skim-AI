@@ -11,6 +11,17 @@
     --skp-rule: #d4d4d4;
     --skp-faint: #f5f5f4;
     --skp-accent: #1f4e8c;
+    /* For figures (page.js hands these to every figure library, so diagrams,
+       charts and code share one palette with the text). */
+    --skp-accent-fill: #eef3f9;
+    --skp-line: #3d3d3d;
+    --skp-series-1: #1f4e8c;
+    --skp-series-2: #c0632b;
+    --skp-series-3: #3b7a57;
+    --skp-series-4: #8a3d74;
+    --skp-series-5: #b08a1e;
+    --skp-series-6: #5c5c5c;
+    --skp-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 }
 
 html, body {
@@ -109,7 +120,7 @@ hr {
 }
 
 code, kbd, pre {
-    font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    font-family: var(--skp-mono);
     font-size: 10.5px;
 }
 
@@ -209,3 +220,88 @@ small { font-size: 0.85em; }
 }
 
 .skp-image-alt { color: var(--skp-muted); font-style: italic; }
+
+/* Figures drawn by libraries (Mermaid, Graphviz, Vega-Lite, TikZ): a little
+   more air than a paragraph, centred, scaled down to the column, never up. */
+
+.skp-figure[class*="skp-figure-"] { margin: 14px 0 16px; }
+.skp-figure[class*="skp-figure-"] > svg { margin: 0 auto; }
+
+/* An algorithm (pseudocode): text, not a picture, so it reads left to right
+   at the page's own size; figures/pseudocode.css has the rest. */
+.skp-figure.skp-figure-html { text-align: left; }
+
+/* A figure that could not be drawn: a quiet note and its source. */
+.skp-figure-fallback { margin: 0 0 10px; }
+.skp-figure-note { margin: 0 0 4px; color: var(--skp-muted); font-size: 10.5px; font-style: italic; }
+.skp-figure-fallback > pre { margin: 0; }
+
+/* Where libraries measure text before a figure is placed: laid out, never seen. */
+.skp-stage {
+    position: absolute;
+    top: 0;
+    left: -30000px;
+    width: 4000px;
+    visibility: hidden;
+    pointer-events: none;
+}
+
+/* Callouts: > [!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION],
+   [!DEFINITION], [!THEOREM], [!EXAMPLE] */
+
+.skp-callout {
+    --skp-callout: var(--skp-accent);
+    margin: 0 0 12px;
+    padding: 7px 12px 8px;
+    border-left: 2.5px solid var(--skp-callout);
+    border-radius: 0 3px 3px 0;
+    background: var(--skp-faint);
+    break-inside: avoid;
+}
+.skp-callout > :last-child { margin-bottom: 0; }
+.skp-callout-title {
+    margin: 0 0 3px;
+    color: var(--skp-callout);
+    font-size: 10.5px;
+    font-weight: 650;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+.skp-callout-tip { --skp-callout: var(--skp-series-3); }
+.skp-callout-important, .skp-callout-theorem { --skp-callout: var(--skp-series-4); }
+.skp-callout-warning { --skp-callout: var(--skp-series-2); }
+.skp-callout-caution { --skp-callout: #a4001d; }
+.skp-callout-definition, .skp-callout-example { --skp-callout: var(--skp-text); }
+.skp-callout-definition, .skp-callout-theorem, .skp-callout-example { background: #fff; border: 0.5px solid var(--skp-rule); border-left-width: 2.5px; border-left-color: var(--skp-callout); }
+.skp-callout-theorem > p { font-style: italic; }
+.skp-callout-theorem .skp-callout-title, .skp-callout-definition .skp-callout-title, .skp-callout-example .skp-callout-title { text-transform: none; letter-spacing: 0; font-size: 11.5px; }
+
+/* Footnotes */
+
+.skp-fnref { margin-left: 1px; color: var(--skp-accent); font-size: 0.72em; font-weight: 600; font-variant-numeric: lining-nums; }
+.skp-footnotes {
+    display: flow-root;
+    margin: 20px 0 0;
+    padding-top: 8px;
+    border-top: 0.5px solid var(--skp-rule);
+    color: #333;
+    font-size: 10px;
+    line-height: 1.5;
+}
+.skp-footnotes ol { margin: 0; padding-left: 18px; }
+.skp-footnotes li { margin: 0 0 2px; }
+.skp-footnotes li > p { margin: 0; }
+
+/* Code colouring (highlight.js classes), quiet and in the page's palette. */
+
+.hljs-comment, .hljs-quote { color: #737373; font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-type, .hljs-built_in, .hljs-doctag, .hljs-meta .hljs-keyword { color: var(--skp-series-1); }
+.hljs-keyword, .hljs-selector-tag { font-weight: 600; }
+.hljs-string, .hljs-regexp, .hljs-addition, .hljs-char.escape_, .hljs-template-tag, .hljs-symbol { color: var(--skp-series-3); }
+.hljs-number, .hljs-variable.constant_, .hljs-bullet, .hljs-link { color: var(--skp-series-2); }
+.hljs-title, .hljs-section, .hljs-function .hljs-title, .hljs-title.function_, .hljs-title.class_ { color: var(--skp-series-4); }
+.hljs-attr, .hljs-attribute, .hljs-name, .hljs-tag, .hljs-selector-class, .hljs-selector-id, .hljs-property, .hljs-params .hljs-variable { color: #7a4a12; }
+.hljs-meta, .hljs-subst, .hljs-variable, .hljs-template-variable { color: #444; }
+.hljs-deletion { color: #a4001d; }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 650; }

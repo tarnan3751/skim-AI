@@ -41,10 +41,19 @@ typedef NS_ENUM(NSInteger, SKAskWorkPageState) {
 @property (nonatomic, readonly, copy, nullable) NSData *PDFData;
 /// Why typesetting failed; nil unless Failed.
 @property (nonatomic, readonly, strong, nullable) NSError *error;
+/// What happened to each figure on the page, in page order, as PageKit
+/// reported it: dictionaries with "kind" (NSString: svg, mermaid, dot,
+/// vega-lite, pseudocode, tikz, or highlight/mhchem for a library that did
+/// not load), "ok" (NSNumber BOOL), "ms" (NSNumber) and "note" (NSString,
+/// empty or why it fell back). Empty until the page has been typeset, and
+/// when the page has no figures.
+@property (nonatomic, readonly, copy) NSArray<NSDictionary<NSString *, id> *> *figureReport;
 
 /// For the session only. A page leaves Pending once; later calls are ignored.
 - (void)markReadyWithPDFData:(NSData *)PDFData;
 - (void)markFailedWithError:(nullable NSError *)error;
+/// For the session only: the report that came with the typeset page.
+- (void)setFigureReport:(nullable NSArray<NSDictionary<NSString *, id> *> *)figureReport;
 
 @end
 

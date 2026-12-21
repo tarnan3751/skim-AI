@@ -3,7 +3,9 @@
  *
  * The app calls SKPageKit.render(title, content) once, with both strings
  * passed as data (never spliced into script or HTML), and gets back
- * {height}: the height in CSS px (= PDF points) of the laid-out page.
+ * {height, figures}: the height in CSS px (= PDF points) of the laid-out
+ * page, and one {kind, ok, ms, note} per figure (note: empty, or a short
+ * plain line saying which step failed).
  *
  * The content is model output written after reading an arbitrary PDF, so it
  * is treated as hostile. Layers, each of which would be enough on its own
@@ -14,14 +16,29 @@
  *   2. Each ```svg fence is sanitized on its own with DOMPurify's SVG profile
  *      minus everything that can load or run anything; inline styles and
  *      <style> rules are turned into checked presentation attributes.
- *   3. The page's Content-Security-Policy allows scripts, styles and fonts
- *      from the bundle only and nothing else at all (no images, no
- *      connections), so a sanitizer miss still cannot run or fetch anything.
- *   4. The app serves the bundle from its own URL scheme and refuses every
+ *   3. Figure libraries (Mermaid, Graphviz, Vega-Lite, pseudocode, TikZ; see
+ *      figures/registry.js) are trusted code fed hostile input, so what they
+ *      return is untrusted: SVG goes through the same SVG profile (its <style>
+ *      rules, with real selectors and specificity, become presentation
+ *      attributes; classes go; ids are prefixed per figure), HTML through an
+ *      HTML profile whose style attributes are checked and re-applied
+ *      through the CSSOM. Libraries run with their loaders switched off and
+ *      never with eval (Vega uses its AST interpreter).
+ *   4. The page's Content-Security-Policy allows scripts, fonts, workers and
+ *      fetches from the bundle only, images from nowhere, and no eval (only
+ *      WebAssembly compilation), so a sanitizer miss still cannot run or
+ *      fetch anything from outside. Styles may be inline because Mermaid
+ *      lays text out with its own <style>; with every fetch closed a style
+ *      can only change how this page looks.
+ *   5. The app serves the bundle from its own URL scheme and refuses every
  *      other load and navigation.
  * Math never passes through the Markdown parser's text handling: it is cut
  * out as a token, carried in a data attribute, and handed to KaTeX (trust
  * off, expansion limited) after sanitizing.
+ *
+ * A page with no figure fences, no highlighted code and no \ce loads
+ * nothing beyond page.html's own files. A figure can fail; the page cannot:
+ * a broken, slow or unloadable figure becomes a one-line note and its source.
  */
 (function () {
     'use strict';
@@ -31,7 +48,9 @@
     var katex = window.katex;
     var markedLib = window.marked;
     var DOMPurify = window.DOMPurify;
+    var Figures = window.SKPageKitFigures;
     var doc = document;
+    var now = function () { return window.performance && performance.now ? performance.now() : Date.now(); };
 
     function publish(render) {
         Object.defineProperty(window, 'SKPageKit', {
@@ -46,7 +65,7 @@
     // app marks the page Failed (and shows its source) instead of a page
     // that silently lost its math or its formatting.
     if (!katex || typeof katex.render !== 'function' || !markedLib || typeof markedLib.Marked !== 'function' ||
-        typeof DOMPurify !== 'function' || !DOMPurify.isSupported) {
+        typeof DOMPurify !== 'function' || !DOMPurify.isSupported || !Figures || typeof Figures.kindFor !== 'function') {
         publish(function () { return Promise.reject(new Error('PageKit: a bundled library did not load')); });
         return;
     }
@@ -54,6 +73,20 @@
     var COLUMN_FONT_PX = 11.5;
     var MIN_FIT_SCALE = 0.45;
     var FONT_WAIT_MS = 5000;
+
+    // Budgets and limits for figures. Each figure has its module's budget
+    // (default 8 s) from the moment its render is called; the whole page has
+    // PAGE_BUDGET_MS for all of its figures together, after which the rest
+    // fall back. The app's own backstop (SKAskPageTimeout) is 60 s.
+    var PAGE_BUDGET_MS = 40000;
+    var LOAD_BUDGET_MS = 10000;     // loading one kind's module and libraries
+    var MAX_FIGURES = 12;           // library figures per page (```svg fences not counted)
+    var MAX_FIGURE_SOURCE = 30000;  // characters of one figure's source
+    var MAX_FALLBACK_SOURCE = 4000; // characters of source shown in place of a figure
+    var MAX_HIGHLIGHT_BLOCKS = 40;
+    var MAX_HIGHLIGHT_CHARS = 20000;
+    var HIGHLIGHT_SCRIPT = 'vendor/highlight/highlight.min.js';
+    var MHCHEM_SCRIPT = 'vendor/katex/contrib/mhchem.min.js';
 
     var rendered = false;
     var figureCount = 0;
@@ -68,6 +101,11 @@
         var bytes = new Uint8Array(8);
         window.crypto.getRandomValues(bytes);
         return Array.prototype.map.call(bytes, function (b) { return (b + 256).toString(16).slice(1); }).join('');
+    }
+
+    function oneLine(text, limit) {
+        text = String(text === undefined || text === null ? '' : text).replace(/\s+/g, ' ').trim();
+        return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
     }
 
     // ---------------------------------------------------------------------
@@ -161,25 +199,142 @@
         }
     };
 
+    // ---------------------------------------------------------------------
+    // Callouts: a blockquote whose first line is [!NOTE] (GitHub's five,
+    // plus three for study pages), optionally followed by a title.
+
+    var CALLOUTS = {
+        note: 'Note', tip: 'Tip', important: 'Important', warning: 'Warning', caution: 'Caution',
+        definition: 'Definition', theorem: 'Theorem', example: 'Example'
+    };
+    var CALLOUT_RE = /^ {0,3}> ?\[!([A-Za-z]{2,12})\][ \t]*([^\n]*)(?:\n|$)((?: {0,3}>[^\n]*(?:\n|$))*)/;
+
+    var callout = {
+        name: 'skpCallout',
+        level: 'block',
+        start: function (src) {
+            var m = /(?:^|\n) {0,3}> ?\[![A-Za-z]{2,12}\]/.exec(src);
+            if (!m)
+                return undefined;
+            return src.charAt(m.index) === '\n' ? m.index + 1 : m.index;
+        },
+        tokenizer: function (src) {
+            var m = CALLOUT_RE.exec(src);
+            if (!m || !Object.prototype.hasOwnProperty.call(CALLOUTS, m[1].toLowerCase()))
+                return undefined;
+            var body = m[3].split('\n').map(function (line) { return line.replace(/^ {0,3}> ?/, ''); }).join('\n');
+            var token = { type: 'skpCallout', raw: m[0], kind: m[1].toLowerCase(), title: [], tokens: [] };
+            if (m[2].trim())
+                this.lexer.inline(m[2].trim(), token.title);
+            this.lexer.blockTokens(body, token.tokens);
+            return token;
+        },
+        renderer: function (token) {
+            var title = token.title.length ? this.parser.parseInline(token.title) : escapeHTML(CALLOUTS[token.kind]);
+            return '<div class="skp-callout skp-callout-' + token.kind + '"><div class="skp-callout-title">' + title + '</div>' +
+                this.parser.parse(token.tokens) + '</div>\n';
+        },
+        childTokens: ['title', 'tokens']
+    };
+
+    // ---------------------------------------------------------------------
+    // Footnotes: [^id] in the text, "[^id]: text" anywhere (continued by
+    // indented lines). Numbered in the order they are first referred to and
+    // listed at the end of the page; a reference without a note stays text.
+
+    function makeFootnotes() {
+        var defined = Object.create(null);   // id -> tokens
+        var numbers = Object.create(null);   // id -> number
+        var order = [];
+        var DEF_RE = /^ {0,3}\[\^([^\]\s]{1,40})\]:[ \t]*([^\n]*(?:\n(?![ \t]*\n)(?! {0,3}\[\^[^\]\s]{1,40}\]:)[^\n]*)*(?:\n\n(?: {2,}|\t)[^\n]*(?:\n(?![ \t]*\n)[^\n]*)*)*)(?:\n+|$)/;
+
+        var definition = {
+            name: 'skpFootnoteDef',
+            level: 'block',
+            start: function (src) {
+                var m = /(?:^|\n) {0,3}\[\^[^\]\s]{1,40}\]:/.exec(src);
+                if (!m)
+                    return undefined;
+                return src.charAt(m.index) === '\n' ? m.index + 1 : m.index;
+            },
+            tokenizer: function (src) {
+                var m = DEF_RE.exec(src);
+                if (!m)
+                    return undefined;
+                var text = m[2].split('\n').map(function (line) { return line.replace(/^(?: {2,4}|\t)/, ''); }).join('\n');
+                var token = { type: 'skpFootnoteDef', raw: m[0], id: m[1].toLowerCase(), tokens: [] };
+                this.lexer.blockTokens(text, token.tokens);
+                return token;
+            },
+            renderer: function () { return ''; }
+        };
+
+        var reference = {
+            name: 'skpFootnoteRef',
+            level: 'inline',
+            start: function (src) {
+                var i = src.indexOf('[^');
+                return i >= 0 ? i : undefined;
+            },
+            tokenizer: function (src) {
+                var m = /^\[\^([^\]\s]{1,40})\]/.exec(src);
+                return m ? { type: 'skpFootnoteRef', raw: m[0], id: m[1].toLowerCase() } : undefined;
+            },
+            renderer: function (token) {
+                if (!defined[token.id])
+                    return escapeHTML(token.raw);
+                if (!numbers[token.id]) {
+                    order.push(token.id);
+                    numbers[token.id] = order.length;
+                }
+                return '<sup class="skp-fnref">' + numbers[token.id] + '</sup>';
+            }
+        };
+
+        return {
+            extensions: [definition, reference],
+            walkTokens: function (token) {
+                if (token.type === 'skpFootnoteDef' && !defined[token.id])
+                    defined[token.id] = token.tokens;
+            },
+            // Called once, after the page's own HTML: the notes, numbered.
+            // Notes are rendered here, so a reference inside a note gets a
+            // number too and is listed after the others.
+            notes: function (parser) {
+                if (!order.length)
+                    return '';
+                var items = [];
+                for (var i = 0; i < order.length && i < 200; i++)
+                    items.push('<li>' + parser.parse(defined[order[i]]) + '</li>');
+                return '<div class="skp-footnotes"><ol>' + items.join('') + '</ol></div>\n';
+            }
+        };
+    }
+
     function makeMarkdown(figures, nonce) {
-        function figurePlaceholder(source) {
-            figures.push(source);
+        var footnotes = makeFootnotes();
+        function figurePlaceholder(kind, source) {
+            figures.push({ kind: kind, source: String(source) });
             return '<div class="skp-figure" data-skp="' + nonce + '-' + (figures.length - 1) + '"></div>\n';
         }
         var md = new markedLib.Marked({ gfm: true, breaks: false, async: false, silent: false });
         md.use({
-            extensions: [blockMath, inlineMath],
+            extensions: [blockMath, inlineMath, callout].concat(footnotes.extensions),
+            walkTokens: footnotes.walkTokens,
             renderer: {
                 code: function (token) {
                     var lang = String(token.lang || '').trim().split(/\s+/)[0].toLowerCase();
                     if (lang === 'svg' || lang === 'image/svg+xml')
-                        return figurePlaceholder(token.text);
+                        return figurePlaceholder('svg', token.text);
+                    var kind = Figures.kindFor(lang);
+                    if (kind)
+                        return figurePlaceholder(kind, token.text);
                     return false;
                 },
                 // Claude sometimes writes the <svg> straight into the Markdown.
                 html: function (token) {
                     if (token.block && /^\s*<svg[\s>]/i.test(token.text))
-                        return figurePlaceholder(token.text);
+                        return figurePlaceholder('svg', token.text);
                     return false;
                 },
                 checkbox: function (token) {
@@ -192,7 +347,15 @@
                 }
             }
         });
-        return md;
+        return {
+            parse: function (content) {
+                var tokens = md.lexer(content);
+                md.walkTokens(tokens, footnotes.walkTokens);
+                var parser = new markedLib.Parser(md.defaults);
+                var html = parser.parse(tokens);
+                return html + footnotes.notes(parser);
+            }
+        };
     }
 
     // ---------------------------------------------------------------------
@@ -232,7 +395,7 @@
     };
 
     // ---------------------------------------------------------------------
-    // SVG sanitizer
+    // SVG sanitizer (```svg fences, and what figure libraries return)
 
     var SVG_FORBID_TAGS = ['script', 'style', 'foreignObject', 'image', 'feImage', 'iframe', 'object', 'embed', 'video',
         'audio', 'canvas', 'a', 'animate', 'animateMotion', 'animateTransform', 'animateColor', 'set', 'mpath', 'discard',
@@ -256,7 +419,7 @@
 
     function safePresentationValue(value) {
         value = String(value).trim().replace(/\s*!important\s*$/i, '');
-        if (!SAFE_CSS_VALUE.test(value) || !hasOnlyLocalURLs(value) || /expression|javascript|@/i.test(value))
+        if (!SAFE_CSS_VALUE.test(value) || !hasOnlyLocalURLs(value) || /expression|javascript|@|var\s*\(/i.test(value))
             return null;
         return value;
     }
@@ -298,12 +461,8 @@
     }
 
     var pendingStyleSheets = [];
-    var svgPurifier = DOMPurify(window);
-    svgPurifier.addHook('uponSanitizeElement', function (node, data) {
-        if (data.tagName === 'style')
-            pendingStyleSheets.push(node.textContent || '');
-    });
-    svgPurifier.addHook('uponSanitizeAttribute', function (node, data) {
+
+    function svgAttributeHook(node, data) {
         var name = data.attrName;
         var value = String(data.attrValue);
         if (name === 'style') {
@@ -322,6 +481,30 @@
         }
         if (/^on/i.test(name) || !hasOnlyLocalURLs(value) || /javascript:|data:/i.test(value))
             data.keepAttr = false;
+    }
+
+    function styleElementHook(node, data) {
+        if (data.tagName === 'style')
+            pendingStyleSheets.push(node.textContent || '');
+    }
+
+    var svgPurifier = DOMPurify(window);
+    svgPurifier.addHook('uponSanitizeElement', styleElementHook);
+    svgPurifier.addHook('uponSanitizeAttribute', svgAttributeHook);
+
+    // The library profile is the same, except that class tokens are kept
+    // (checked) until the figure's own style rules have been applied.
+    var LIBRARY_CLASS_TOKEN = /^[A-Za-z_][\w-]{0,80}$/;
+    var librarySvgPurifier = DOMPurify(window);
+    librarySvgPurifier.addHook('uponSanitizeElement', styleElementHook);
+    librarySvgPurifier.addHook('uponSanitizeAttribute', function (node, data) {
+        if (data.attrName === 'class') {
+            data.attrValue = String(data.attrValue).split(/\s+/).filter(function (t) { return LIBRARY_CLASS_TOKEN.test(t); }).join(' ');
+            if (!data.attrValue)
+                data.keepAttr = false;
+            return;
+        }
+        svgAttributeHook(node, data);
     });
 
     var SVG_CONFIG = {
@@ -336,6 +519,10 @@
         KEEP_CONTENT: true,
         RETURN_DOM_FRAGMENT: true
     };
+
+    // Library output may reuse its own shapes (<use href="#glyph">); the href
+    // hook keeps only #local references and prefixIds drops dangling ones.
+    var LIBRARY_SVG_CONFIG = Object.assign({}, SVG_CONFIG, { ADD_TAGS: ['use'] });
 
     function setPresentation(element, decls, locked) {
         decls.forEach(function (decl) {
@@ -355,6 +542,8 @@
             map[id] = fresh;
             el.setAttribute('id', fresh);
         });
+        if (svg.hasAttribute('id'))
+            svg.removeAttribute('id');
         var all = [svg].concat(Array.prototype.slice.call(svg.querySelectorAll('*')));
         all.forEach(function (el) {
             Array.prototype.slice.call(el.attributes).forEach(function (attr) {
@@ -384,28 +573,22 @@
         return div;
     }
 
-    function buildFigure(source) {
-        var text = String(source);
-        var start = text.search(/<svg[\s>]/i);
-        var end = text.toLowerCase().lastIndexOf('</svg>');
-        if (start < 0 || end < start)
-            return figureError('(This drawing could not be shown: it has no complete <svg> element.)');
-        text = text.slice(start, end + 6);
-
+    // The <svg> element of a sanitized fragment, or null.
+    function sanitizeSVGText(text, purifier, config) {
         pendingStyleSheets = [];
-        var fragment = svgPurifier.sanitize(text, SVG_CONFIG);
+        var fragment = purifier.sanitize(text, config || SVG_CONFIG);
         var sheets = pendingStyleSheets;
         pendingStyleSheets = [];
-        var svg = null;
         for (var node = fragment.firstChild; node; node = node.nextSibling) {
-            if (node.nodeType === 1 && node.localName === 'svg') {
-                svg = node;
-                break;
-            }
+            if (node.nodeType === 1 && node.localName === 'svg')
+                return { svg: node, sheets: sheets };
         }
-        if (!svg)
-            return figureError('(This drawing could not be shown.)');
+        return { svg: null, sheets: sheets };
+    }
 
+    // Inline styles become presentation attributes; returns which properties
+    // each element got from its own style (they beat normal <style> rules).
+    function applyInlineStyles(svg) {
         var styled = [svg].concat(Array.prototype.slice.call(svg.querySelectorAll('[data-skp-inline]')));
         var inlineLocks = new Map();
         styled.forEach(function (el) {
@@ -415,6 +598,8 @@
             el.removeAttribute('data-skp-inline');
             var decls;
             try { decls = JSON.parse(raw); } catch (e) { return; }
+            if (!Array.isArray(decls))
+                return;
             // The hook wrote these from checked values; check again rather than trust the attribute.
             decls = decls.filter(function (d) {
                 return Array.isArray(d) && PRESENTATION.indexOf(d[0]) >= 0 && safePresentationValue(d[1]) !== null;
@@ -422,8 +607,51 @@
             setPresentation(el, decls, null);
             inlineLocks.set(el, decls.map(function (d) { return d[0]; }));
         });
+        return inlineLocks;
+    }
+
+    // Without a viewBox the drawing cannot scale down to the column.
+    function finishSVG(svg, natural) {
+        var w = parseFloat(svg.getAttribute('width'));
+        var h = parseFloat(svg.getAttribute('height'));
+        var unitless = !/%|em|ex|rem|vw|vh/.test((svg.getAttribute('width') || '') + (svg.getAttribute('height') || ''));
+        if (!svg.hasAttribute('viewBox') && w > 0 && h > 0 && unitless)
+            svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+        if (natural) {
+            // A library's own width and height in px are its natural size (TikZ
+            // draws TeX points larger than 1 px each, so its text matches the
+            // page's math). Anything else ("100%", "200pt", none): the viewBox
+            // is the natural size. Never shown larger than that.
+            var plainPx = /^\s*\d+(?:\.\d+)?(?:px)?\s*$/;
+            var vb = String(svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
+            if (plainPx.test(svg.getAttribute('width') || '') && plainPx.test(svg.getAttribute('height') || '') && w > 0 && h > 0) {
+                svg.setAttribute('width', String(Math.round(w * 100) / 100));
+                svg.setAttribute('height', String(Math.round(h * 100) / 100));
+            } else if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) {
+                svg.setAttribute('width', String(Math.round(vb[2] * 100) / 100));
+                svg.setAttribute('height', String(Math.round(vb[3] * 100) / 100));
+            }
+        }
+        svg.removeAttribute('x');
+        svg.removeAttribute('y');
+    }
+
+    function buildFigure(source) {
+        var text = String(source);
+        var start = text.search(/<svg[\s>]/i);
+        var end = text.toLowerCase().lastIndexOf('</svg>');
+        if (start < 0 || end < start)
+            return figureError('(This drawing could not be shown: it has no complete <svg> element.)');
+        text = text.slice(start, end + 6);
+
+        var result = sanitizeSVGText(text, svgPurifier);
+        var svg = result.svg;
+        if (!svg)
+            return figureError('(This drawing could not be shown.)');
+
+        var inlineLocks = applyInlineStyles(svg);
         // <style> rules sit between presentation attributes and inline styles.
-        sheets.forEach(function (sheet) {
+        result.sheets.forEach(function (sheet) {
             parseStyleSheet(sheet).forEach(function (rule) {
                 var matches;
                 try { matches = svg.querySelectorAll(rule[0]); } catch (e) { return; }
@@ -437,21 +665,540 @@
 
         figureCount += 1;
         prefixIds(svg, 'skp' + figureCount + '-');
-
-        // Without a viewBox the drawing cannot scale down to the column.
-        if (!svg.hasAttribute('viewBox')) {
-            var w = parseFloat(svg.getAttribute('width'));
-            var h = parseFloat(svg.getAttribute('height'));
-            if (w > 0 && h > 0 && !/%/.test(svg.getAttribute('width') + svg.getAttribute('height')))
-                svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
-        }
-        svg.removeAttribute('x');
-        svg.removeAttribute('y');
+        finishSVG(svg, false);
 
         var figure = doc.createElement('div');
         figure.className = 'skp-figure';
         figure.appendChild(svg);
         return figure;
+    }
+
+    // ---- Library style sheets ----
+    // Libraries style their SVG with real CSS (classes, descendant
+    // selectors, :not(), !important) and some at-rules. Rules are parsed
+    // here, at-rules dropped, and each simple rule applied in cascade order
+    // (importance, specificity, order) as presentation attributes. Only
+    // presentation properties with checked values get through.
+
+    var LIB_SELECTOR = /^[\w\s.#,>+~*:()\[\]="'|^$-]{1,400}$/;
+    var LIB_DYNAMIC = /::|:(?:hover|focus|focus-within|focus-visible|active|visited|link|target|checked|root|host)\b/i;
+    var MAX_LIBRARY_RULES = 3000;
+
+    // Splits at `sep` outside brackets, parentheses and quotes.
+    function splitTopLevel(text, sep) {
+        var parts = [], depth = 0, quote = null, start = 0;
+        for (var i = 0; i < text.length; i++) {
+            var c = text.charAt(i);
+            if (quote) {
+                if (c === quote)
+                    quote = null;
+            } else if (c === '"' || c === "'") {
+                quote = c;
+            } else if (c === '(' || c === '[') {
+                depth++;
+            } else if (c === ')' || c === ']') {
+                depth = Math.max(0, depth - 1);
+            } else if (c === sep && depth === 0) {
+                parts.push(text.slice(start, i));
+                start = i + 1;
+            }
+        }
+        parts.push(text.slice(start));
+        return parts;
+    }
+
+    // Index just past the block that opens at text[open] === '{'.
+    function skipBlock(text, open) {
+        var depth = 0;
+        for (var i = open; i < text.length; i++) {
+            var c = text.charAt(i);
+            if (c === '{')
+                depth++;
+            else if (c === '}' && --depth === 0)
+                return i + 1;
+        }
+        return text.length;
+    }
+
+    function parseLibraryStyleSheet(text) {
+        var rules = [];
+        text = String(text).replace(/\/\*[\s\S]*?\*\//g, '');
+        // Escapes could spell anything; such a sheet is not used at all.
+        if (/\\/.test(text))
+            return rules;
+        var i = 0;
+        while (i < text.length && rules.length < MAX_LIBRARY_RULES) {
+            while (i < text.length && /\s/.test(text.charAt(i)))
+                i++;
+            if (i >= text.length)
+                break;
+            var open = text.indexOf('{', i);
+            if (text.charAt(i) === '@') {
+                // @import ...; or @keyframes/@media/@font-face {...}: dropped whole
+                var semi = text.indexOf(';', i);
+                if (semi >= 0 && (open < 0 || semi < open)) {
+                    i = semi + 1;
+                    continue;
+                }
+                if (open < 0)
+                    break;
+                i = skipBlock(text, open);
+                continue;
+            }
+            if (open < 0)
+                break;
+            var selector = text.slice(i, open).trim();
+            var end = skipBlock(text, open);
+            var body = text.slice(open + 1, end - 1);
+            i = end;
+            if (/[{}]/.test(body) || !LIB_SELECTOR.test(selector) || LIB_DYNAMIC.test(selector) || /url/i.test(selector))
+                continue;
+            var decls = [];
+            splitTopLevel(body, ';').forEach(function (decl) {
+                var colon = decl.indexOf(':');
+                if (colon < 0)
+                    return;
+                var name = decl.slice(0, colon).trim().toLowerCase();
+                var raw = decl.slice(colon + 1);
+                var important = /!\s*important\s*$/i.test(raw);
+                var value = safePresentationValue(raw.replace(/!\s*important\s*$/i, ''));
+                if (PRESENTATION.indexOf(name) >= 0 && value !== null && value !== '')
+                    decls.push([name, value, important]);
+            });
+            if (!decls.length)
+                continue;
+            splitTopLevel(selector, ',').forEach(function (single) {
+                single = single.trim();
+                if (single)
+                    rules.push({ selector: single, decls: decls, specificity: specificity(single), order: rules.length });
+            });
+        }
+        return rules;
+    }
+
+    function specificity(selector) {
+        var s = selector.replace(/"[^"]*"|'[^']*'/g, '""');
+        var ids = (s.match(/#[\w-]+/g) || []).length;
+        var classes = (s.match(/\.[\w-]+|\[[^\]]*\]|:(?!not\()[\w-]+(?:\([^)]*\))?/g) || []).length;
+        var types = (s.replace(/#[\w-]+|\.[\w-]+|\[[^\]]*\]|:[\w-]+(?:\([^)]*\))?/g, ' ').match(/[A-Za-z][\w-]*/g) || []).length;
+        return ids * 1e6 + classes * 1e3 + types;
+    }
+
+    function matchAll(svg, selector) {
+        var list;
+        try {
+            list = Array.prototype.slice.call(svg.querySelectorAll(selector));
+            if (svg.matches(selector))
+                list.unshift(svg);
+        } catch (e) {
+            return [];
+        }
+        return list;
+    }
+
+    function applyLibraryStyleSheets(svg, sheets, inlineLocks) {
+        var rules = [];
+        sheets.forEach(function (sheet) {
+            parseLibraryStyleSheet(sheet).forEach(function (rule) {
+                rule.order = rules.length;
+                rules.push(rule);
+            });
+        });
+        rules = rules.slice(0, MAX_LIBRARY_RULES);
+        rules.sort(function (a, b) { return a.specificity - b.specificity || a.order - b.order; });
+        var cache = new Map();
+        function matches(rule) {
+            if (!cache.has(rule.selector))
+                cache.set(rule.selector, matchAll(svg, rule.selector));
+            return cache.get(rule.selector);
+        }
+        [false, true].forEach(function (importantPass) {
+            rules.forEach(function (rule) {
+                var decls = rule.decls.filter(function (d) { return d[2] === importantPass; });
+                if (!decls.length)
+                    return;
+                matches(rule).forEach(function (el) {
+                    var locked = importantPass ? [] : (inlineLocks.get(el) || []);
+                    decls.forEach(function (d) {
+                        if (locked.indexOf(d[0]) < 0)
+                            el.setAttribute(d[0], d[1]);
+                    });
+                });
+            });
+        });
+    }
+
+    function buildLibrarySVG(text) {
+        text = String(text);
+        var start = text.search(/<svg[\s>]/i);
+        var end = text.toLowerCase().lastIndexOf('</svg>');
+        if (start < 0 || end < start)
+            throw new Error('the library returned no <svg>');
+        var result = sanitizeSVGText(text.slice(start, end + 6), librarySvgPurifier, LIBRARY_SVG_CONFIG);
+        var svg = result.svg;
+        if (!svg)
+            throw new Error('the library returned no usable <svg>');
+        var inlineLocks = applyInlineStyles(svg);
+        applyLibraryStyleSheets(svg, result.sheets, inlineLocks);
+        Array.prototype.forEach.call(svg.querySelectorAll('[class]'), function (el) { el.removeAttribute('class'); });
+        svg.removeAttribute('class');
+        figureCount += 1;
+        prefixIds(svg, 'skp' + figureCount + '-');
+        finishSVG(svg, true);
+        return svg;
+    }
+
+    // ---------------------------------------------------------------------
+    // Library HTML (pseudocode with KaTeX inside, highlighted code)
+
+    // CSS a library may set on its own HTML; applied through the CSSOM.
+    var LIBRARY_HTML_PROPERTIES = ['height', 'width', 'min-width', 'max-width', 'min-height', 'vertical-align', 'top', 'bottom',
+        'left', 'right', 'position', 'margin', 'margin-left', 'margin-right', 'margin-top', 'margin-bottom', 'padding',
+        'padding-left', 'padding-right', 'padding-top', 'padding-bottom', 'border-bottom-width', 'border-top-width',
+        'border-left-width', 'border-right-width', 'border-style', 'border-bottom-style', 'border-top-style', 'border-color',
+        'font-size', 'font-style', 'font-weight', 'color', 'text-indent', 'text-align', 'display', 'line-height', 'white-space'];
+    var LIBRARY_HTML_VALUE = /^[\w\s#.,%+()-]{0,120}$/;
+    var LIBRARY_HTML_TAGS = HTML_TAGS.filter(function (t) { return t !== 'a'; }).concat(['svg', 'path', 'line', 'g', 'rect']);
+    var LIBRARY_HTML_ATTRS = ['class', 'colspan', 'rowspan', 'align', 'width', 'height', 'viewBox', 'preserveAspectRatio',
+        'd', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'fill', 'stroke', 'stroke-width', 'transform', 'data-skp-css'];
+
+    function libraryDeclarations(text) {
+        var result = [];
+        String(text).split(';').forEach(function (decl) {
+            var colon = decl.indexOf(':');
+            if (colon < 0)
+                return;
+            var name = decl.slice(0, colon).trim().toLowerCase();
+            var value = decl.slice(colon + 1).trim();
+            if (LIBRARY_HTML_PROPERTIES.indexOf(name) >= 0 && LIBRARY_HTML_VALUE.test(value) &&
+                !/url|expression|javascript|var\s*\(|attr\s*\(|image/i.test(value))
+                result.push([name, value]);
+        });
+        return result;
+    }
+
+    var libraryHtmlPurifier = DOMPurify(window);
+    libraryHtmlPurifier.addHook('uponSanitizeAttribute', function (node, data) {
+        var name = data.attrName;
+        if (name === 'style') {
+            var decls = libraryDeclarations(data.attrValue);
+            if (decls.length)
+                node.setAttribute('data-skp-css', JSON.stringify(decls));
+            data.keepAttr = false;
+        } else if (name === 'class') {
+            data.attrValue = String(data.attrValue).split(/\s+/).filter(function (t) { return LIBRARY_CLASS_TOKEN.test(t); }).join(' ');
+            if (!data.attrValue)
+                data.keepAttr = false;
+        } else if (name !== 'data-skp-css' && (/^on/i.test(name) || /url\s*\(|javascript:|data:/i.test(String(data.attrValue)))) {
+            data.keepAttr = false;
+        }
+    });
+
+    var LIBRARY_HTML_CONFIG = {
+        ALLOWED_TAGS: LIBRARY_HTML_TAGS,
+        ALLOWED_ATTR: LIBRARY_HTML_ATTRS,
+        ADD_FORBID_CONTENTS: ['math', 'annotation', 'semantics', 'style', 'script'],
+        ALLOW_DATA_ATTR: false,
+        ALLOW_ARIA_ATTR: false,
+        ALLOW_UNKNOWN_PROTOCOLS: false,
+        SANITIZE_DOM: true,
+        KEEP_CONTENT: true,
+        RETURN_DOM_FRAGMENT: true
+    };
+
+    function buildLibraryHTML(html) {
+        var fragment = libraryHtmlPurifier.sanitize(String(html), LIBRARY_HTML_CONFIG);
+        Array.prototype.forEach.call(fragment.querySelectorAll('[data-skp-css]'), function (el) {
+            var raw = el.getAttribute('data-skp-css');
+            el.removeAttribute('data-skp-css');
+            var decls;
+            try { decls = JSON.parse(raw); } catch (e) { return; }
+            if (!Array.isArray(decls))
+                return;
+            decls.forEach(function (d) {
+                // Checked again: the attribute could have come from the library's output.
+                if (Array.isArray(d) && libraryDeclarations(d[0] + ':' + d[1]).length === 1)
+                    el.style.setProperty(d[0], d[1]);
+            });
+        });
+        return fragment;
+    }
+
+    var codePurifier = DOMPurify(window);
+    codePurifier.addHook('uponSanitizeAttribute', function (node, data) {
+        if (data.attrName === 'class') {
+            data.attrValue = String(data.attrValue).split(/\s+/).filter(function (t) { return /^(?:hljs-[\w-]{1,40}|[a-z]{1,20}_)$/.test(t); }).join(' ');
+            if (!data.attrValue)
+                data.keepAttr = false;
+        }
+    });
+    var CODE_CONFIG = { ALLOWED_TAGS: ['span'], ALLOWED_ATTR: ['class'], KEEP_CONTENT: true, ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false, RETURN_DOM_FRAGMENT: true };
+
+    // ---------------------------------------------------------------------
+    // Loading bundle files on demand
+
+    var loads = Object.create(null);
+
+    function loadAsset(path) {
+        if (loads[path])
+            return loads[path];
+        loads[path] = new Promise(function (resolve, reject) {
+            var el;
+            if (/\.css$/.test(path)) {
+                el = doc.createElement('link');
+                el.rel = 'stylesheet';
+                el.href = path;
+            } else {
+                el = doc.createElement('script');
+                el.async = false;
+                el.src = path;
+            }
+            el.onload = function () { resolve(); };
+            el.onerror = function () { reject(new Error('could not load ' + path)); };
+            doc.head.appendChild(el);
+        });
+        return loads[path];
+    }
+
+    function timeout(promise, ms, message, onTimeout) {
+        var timer = null;
+        return Promise.race([
+            promise,
+            new Promise(function (resolve, reject) {
+                timer = window.setTimeout(function () {
+                    if (onTimeout) {
+                        try { onTimeout(); } catch (e) {}
+                    }
+                    reject(new Error(message));
+                }, Math.max(0, ms));
+            })
+        ]).then(function (value) {
+            window.clearTimeout(timer);
+            return value;
+        }, function (error) {
+            window.clearTimeout(timer);
+            throw error;
+        });
+    }
+
+    var kindLoads = Object.create(null);
+
+    // The module's spec once its module, scripts and styles are in.
+    function loadKind(kind) {
+        if (kindLoads[kind])
+            return kindLoads[kind];
+        kindLoads[kind] = loadAsset(Figures.moduleURL(kind)).then(function () {
+            var spec = Figures.get(kind);
+            if (!spec)
+                throw new Error('figures/' + kind + '.js did not define ' + kind + (Figures.problems().length ? ' (' + Figures.problems().join('; ') + ')' : ''));
+            var chain = Promise.resolve();
+            spec.scripts.forEach(function (path) {
+                chain = chain.then(function () { return loadAsset(path); });
+            });
+            return Promise.all([chain].concat(spec.styles.map(loadAsset))).then(function () { return spec; });
+        });
+        return kindLoads[kind];
+    }
+
+    // ---------------------------------------------------------------------
+    // Figures
+
+    var KIND_NAMES = {
+        'svg': 'drawing', 'mermaid': 'Mermaid diagram', 'dot': 'Graphviz graph', 'vega-lite': 'chart',
+        'pseudocode': 'algorithm', 'tikz': 'TikZ figure'
+    };
+
+    function cssVar(name) {
+        return window.getComputedStyle(doc.documentElement).getPropertyValue(name).trim();
+    }
+
+    function makeEnv(contentEl) {
+        var palette = {
+            text: cssVar('--skp-text'), muted: cssVar('--skp-muted'), rule: cssVar('--skp-rule'),
+            faint: cssVar('--skp-faint'), accent: cssVar('--skp-accent'), accentFill: cssVar('--skp-accent-fill'),
+            line: cssVar('--skp-line'), series: []
+        };
+        for (var i = 1; i <= 8; i++) {
+            var c = cssVar('--skp-series-' + i);
+            if (c)
+                palette.series.push(c);
+        }
+        Object.freeze(palette.series);
+        return Object.freeze({
+            columnWidth: contentEl.clientWidth || 492,
+            fontFamily: window.getComputedStyle(doc.body).fontFamily,
+            monoFamily: cssVar('--skp-mono'),
+            fontSize: COLUMN_FONT_PX,
+            palette: Object.freeze(palette)
+        });
+    }
+
+    // What the reader sees in place of a figure that could not be drawn.
+    function figureFallback(kind, reason, source) {
+        var wrap = doc.createElement('div');
+        wrap.className = 'skp-figure-fallback';
+        var note = doc.createElement('div');
+        note.className = 'skp-figure-note';
+        note.textContent = 'This ' + (KIND_NAMES[kind] || 'figure') + ' could not be drawn (' + reason + '). Its source:';
+        var pre = doc.createElement('pre');
+        var code = doc.createElement('code');
+        code.textContent = source.length > MAX_FALLBACK_SOURCE ?
+            source.slice(0, MAX_FALLBACK_SOURCE) + '\n… (' + (source.length - MAX_FALLBACK_SOURCE) + ' more characters)' : source;
+        pre.appendChild(code);
+        wrap.appendChild(note);
+        wrap.appendChild(pre);
+        return wrap;
+    }
+
+    function placeLibraryFigure(kind, output) {
+        var figure = doc.createElement('div');
+        figure.className = 'skp-figure skp-figure-' + kind;
+        if (output && typeof output.svg === 'string') {
+            figure.appendChild(buildLibrarySVG(output.svg));
+        } else if (output && typeof output.html === 'string') {
+            figure.className += ' skp-figure-html';
+            figure.appendChild(buildLibraryHTML(output.html));
+            if (!figure.textContent.trim())
+                throw new Error('the library returned empty HTML');
+        } else {
+            throw new Error('the library returned neither svg nor html');
+        }
+        return figure;
+    }
+
+    // Runs one library figure; resolves (never rejects) to {node, ok, ms, note}.
+    function runFigure(entry, env, deadline) {
+        var started = now();
+        var kind = entry.kind;
+        function failed(reason, note) {
+            return { node: figureFallback(kind, reason, entry.source), ok: false, ms: Math.round(now() - started), note: oneLine(note, 300) };
+        }
+        if (entry.source.length > MAX_FIGURE_SOURCE)
+            return Promise.resolve(failed('it is too long', 'source is ' + entry.source.length + ' characters, the limit is ' + MAX_FIGURE_SOURCE));
+        if (deadline - now() < 250)
+            return Promise.resolve(failed('the page ran out of time', 'not started: the page budget of ' + PAGE_BUDGET_MS / 1000 + ' s was used up'));
+        var phase = 'load';
+        var spec = null;
+        return timeout(loadKind(kind), Math.min(LOAD_BUDGET_MS, deadline - now()),
+                       'loading the ' + kind + ' module and libraries timed out').then(function (loaded) {
+            spec = loaded;
+            phase = 'render';
+            var budget = Math.min(spec.budget, deadline - now());
+            var renderStart = now();
+            return timeout(Promise.resolve().then(function () { return spec.render(entry.source, env); }), budget,
+                           'timed out after ' + Math.round(budget / 100) / 10 + ' s' + (budget < spec.budget ? ' (page budget)' : ''),
+                           function () { spec.cancel(); }).then(function (output) {
+                phase = 'sanitize';
+                var node = placeLibraryFigure(kind, output);
+                // A module may say how it got there (e.g. Graphviz without its worker).
+                var note = output && typeof output.note === 'string' ? oneLine(output.note, 300) : '';
+                return { node: node, ok: true, ms: Math.round(now() - started), note: note, renderMs: Math.round(now() - renderStart) };
+            });
+        }).catch(function (error) {
+            var message = String(error && error.message || error || 'unknown error');
+            var reason = /timed out/.test(message) ? 'it took too long' :
+                         phase === 'load' ? 'the drawing library did not load' :
+                         phase === 'sanitize' ? 'its output was not usable' : 'there is an error in it';
+            if (phase === 'load' && !/^could not load|module|timed out/.test(message))
+                message = 'load: ' + message;
+            return failed(reason, message);
+        });
+    }
+
+    // ```svg fences are placed at once; the others are collected for runFigures.
+    function placeFigures(root, figures, nonce, report) {
+        var pending = [];
+        Array.prototype.forEach.call(root.querySelectorAll('.skp-figure[data-skp]'), function (el) {
+            var key = el.getAttribute('data-skp') || '';
+            var prefix = nonce + '-';
+            var index = key.indexOf(prefix) === 0 && /^\d{1,4}$/.test(key.slice(prefix.length)) ? parseInt(key.slice(prefix.length), 10) : -1;
+            if (!(index >= 0 && index < figures.length) || figures[index].placed) {
+                // Not one of ours: the content imitated a placeholder.
+                el.parentNode.removeChild(el);
+                return;
+            }
+            var entry = figures[index];
+            entry.placed = true;
+            if (entry.kind === 'svg') {
+                var started = now();
+                var node = buildFigure(entry.source);
+                var ok = node.className !== 'skp-figure-error';
+                el.parentNode.replaceChild(node, el);
+                entry.report = { kind: 'svg', ok: ok, ms: Math.round(now() - started), note: ok ? '' : oneLine(node.textContent, 200) };
+                report.push(entry.report);
+            } else {
+                entry.element = el;
+                el.removeAttribute('data-skp');
+                entry.report = { kind: entry.kind, ok: false, ms: 0, note: '' };
+                report.push(entry.report);
+                pending.push(entry);
+            }
+        });
+        return pending;
+    }
+
+    // One after another, in document order: libraries share global state
+    // and the report's times then mean something.
+    function runFigures(pending, env, deadline) {
+        var chain = Promise.resolve();
+        pending.forEach(function (entry, i) {
+            chain = chain.then(function () {
+                var result;
+                if (i >= MAX_FIGURES) {
+                    result = Promise.resolve({ node: figureFallback(entry.kind, 'the page has too many figures', entry.source), ok: false, ms: 0,
+                                               note: 'not started: more than ' + MAX_FIGURES + ' figures on the page' });
+                } else {
+                    result = runFigure(entry, env, deadline);
+                }
+                return result.then(function (outcome) {
+                    if (entry.element.parentNode)
+                        entry.element.parentNode.replaceChild(outcome.node, entry.element);
+                    entry.report.ok = outcome.ok;
+                    entry.report.ms = outcome.ms;
+                    entry.report.note = outcome.note;
+                });
+            });
+        });
+        return chain;
+    }
+
+    // ---------------------------------------------------------------------
+    // Code highlighting (any fence language that is not a figure)
+
+    var PLAIN_LANGUAGES = ['', 'text', 'txt', 'plain', 'plaintext', 'output', 'none', 'nohighlight'];
+
+    function highlightCode(root, report) {
+        var blocks = [];
+        Array.prototype.forEach.call(root.querySelectorAll('pre > code[class]'), function (code) {
+            var m = /(?:^|\s)language-([\w+#.-]{1,40})(?:\s|$)/.exec(code.className);
+            if (m && PLAIN_LANGUAGES.indexOf(m[1].toLowerCase()) < 0 && code.textContent.length <= MAX_HIGHLIGHT_CHARS)
+                blocks.push({ code: code, lang: m[1].toLowerCase() });
+        });
+        if (!blocks.length)
+            return Promise.resolve();
+        blocks = blocks.slice(0, MAX_HIGHLIGHT_BLOCKS);
+        var started = now();
+        return timeout(loadAsset(HIGHLIGHT_SCRIPT), LOAD_BUDGET_MS, 'loading highlight.js timed out').then(function () {
+            var hljs = window.hljs;
+            if (!hljs || typeof hljs.highlight !== 'function')
+                throw new Error('highlight.js did not define hljs');
+            hljs.configure({ ignoreUnescapedHTML: true, throwUnescapedHTML: false });
+            blocks.forEach(function (block) {
+                if (!hljs.getLanguage(block.lang))
+                    return;
+                try {
+                    var html = hljs.highlight(block.code.textContent, { language: block.lang, ignoreIllegals: true }).value;
+                    var fragment = codePurifier.sanitize(html, CODE_CONFIG);
+                    block.code.textContent = '';
+                    block.code.appendChild(fragment);
+                    block.code.classList.add('skp-hl');
+                } catch (e) {
+                    // the block stays plain
+                }
+            });
+        }).catch(function (error) {
+            report.push({ kind: 'highlight', ok: false, ms: Math.round(now() - started), note: oneLine(error && error.message, 200) });
+        });
     }
 
     // ---------------------------------------------------------------------
@@ -484,22 +1231,24 @@
         });
     }
 
-    function placeFigures(root, figures, nonce) {
-        Array.prototype.forEach.call(root.querySelectorAll('.skp-figure[data-skp]'), function (el) {
-            var key = el.getAttribute('data-skp') || '';
-            var prefix = nonce + '-';
-            var index = key.indexOf(prefix) === 0 ? parseInt(key.slice(prefix.length), 10) : -1;
-            if (!(index >= 0 && index < figures.length)) {
-                // Not one of ours: the content imitated a placeholder.
-                el.parentNode.removeChild(el);
-                return;
-            }
-            el.parentNode.replaceChild(buildFigure(figures[index]), el);
+    // \ce and \pu (chemistry) come from KaTeX's mhchem extension, loaded
+    // only for a page that uses them.
+    function loadChemistry(root, report) {
+        var needs = Array.prototype.some.call(root.querySelectorAll('.skp-math[data-tex]'), function (el) {
+            return /\\(?:ce|pu)\s*\{/.test(el.getAttribute('data-tex') || '');
+        });
+        if (!needs)
+            return Promise.resolve();
+        var started = now();
+        return timeout(loadAsset(MHCHEM_SCRIPT), LOAD_BUDGET_MS, 'loading mhchem timed out').catch(function (error) {
+            report.push({ kind: 'mhchem', ok: false, ms: Math.round(now() - started), note: oneLine(error && error.message, 200) });
         });
     }
 
     function wrapTables(root) {
         Array.prototype.forEach.call(root.querySelectorAll('table'), function (table) {
+            if (table.closest('.skp-figure'))
+                return;
             var wrap = doc.createElement('div');
             wrap.className = 'skp-table-wrap';
             table.parentNode.insertBefore(wrap, table);
@@ -534,12 +1283,30 @@
             }
         }
         Array.prototype.forEach.call(root.querySelectorAll('.katex-display'), function (el) {
+            if (el.closest('.skp-figure'))
+                return;
             var inner = el.querySelector('.katex') || el;
             shrink(el, function () { return Math.max(el.scrollWidth, inner.scrollWidth); });
         });
         Array.prototype.forEach.call(root.querySelectorAll('.skp-table-wrap > table'), function (table) {
             shrink(table, function () { return table.getBoundingClientRect().width; });
         });
+        // An HTML figure (an algorithm) that is too wide is scaled as a whole.
+        Array.prototype.forEach.call(root.querySelectorAll('.skp-figure-html'), function (figure) {
+            shrink(figure, function () { return figure.scrollWidth; });
+        });
+    }
+
+    // Font families used by text in figures (TikZ brings its own fonts).
+    function figureFontFamilies(root) {
+        var families = Object.create(null);
+        var texts = root.querySelectorAll('.skp-figure text, .skp-figure tspan');
+        for (var i = 0; i < texts.length && i < 5000; i++) {
+            window.getComputedStyle(texts[i]).fontFamily.split(',').forEach(function (f) {
+                families[f.trim().replace(/^["']|["']$/g, '').toLowerCase()] = true;
+            });
+        }
+        return families;
     }
 
     // The page is measured and captured once, so every font it uses must be
@@ -547,14 +1314,18 @@
     // a load a moment after the layout that needs it (WebKit batches font
     // loads), and ready read before that is already resolved. So when there
     // is math, every KaTeX face is loaded explicitly (they are local and
-    // small), then ready is awaited for anything else.
+    // small), likewise every face a figure's text names, then ready is
+    // awaited for anything else.
     function waitForFonts(root) {
         var loads = [];
         if (!doc.fonts || !doc.fonts.ready)
             return Promise.resolve();
-        if (root.querySelector('.katex') && typeof doc.fonts.forEach === 'function') {
+        var hasMath = !!root.querySelector('.katex');
+        var families = root.querySelector('.skp-figure text') ? figureFontFamilies(root) : Object.create(null);
+        if (typeof doc.fonts.forEach === 'function') {
             doc.fonts.forEach(function (face) {
-                if (/^["']?KaTeX_/.test(face.family) && face.status !== 'loaded')
+                var family = String(face.family).replace(/^["']|["']$/g, '');
+                if (face.status !== 'loaded' && ((hasMath && /^KaTeX_/.test(family)) || families[family.toLowerCase()]))
                     loads.push(face.load().catch(function () { return null; }));
             });
         }
@@ -571,15 +1342,20 @@
         return Math.ceil(rect.bottom + (window.scrollY || 0));
     }
 
-    function renderInto(contentEl, content) {
+    function renderInto(contentEl, content, report) {
         var figures = [];
         var nonce = makeNonce();
         var html = makeMarkdown(figures, nonce).parse(content);
         var fragment = htmlPurifier.sanitize(html, HTML_CONFIG);
         contentEl.appendChild(fragment);
-        placeFigures(contentEl, figures, nonce);
-        renderMath(contentEl);
-        wrapTables(contentEl);
+        return placeFigures(contentEl, figures, nonce, report);
+    }
+
+    function showSource(contentEl, content) {
+        contentEl.textContent = '';
+        var pre = doc.createElement('pre');
+        pre.textContent = content;
+        contentEl.appendChild(pre);
     }
 
     function render(title, content) {
@@ -589,23 +1365,38 @@
         title = typeof title === 'string' ? title : '';
         content = typeof content === 'string' ? content : '';
 
+        var deadline = now() + PAGE_BUDGET_MS;
         var titleEl = doc.getElementById('skp-title');
         var contentEl = doc.getElementById('skp-content');
+        var report = [];
+        var pending = [];
         titleEl.textContent = title.trim();
         try {
-            renderInto(contentEl, content);
+            pending = renderInto(contentEl, content, report);
             dropRepeatedTitle(contentEl, title);
         } catch (e) {
             // Better the source as plain text than no page at all.
-            contentEl.textContent = '';
-            var pre = doc.createElement('pre');
-            pre.textContent = content;
-            contentEl.appendChild(pre);
+            showSource(contentEl, content);
+            pending = [];
+            report.length = 0;
         }
-        void contentEl.offsetHeight;   // lay out now, so the fonts that are needed start loading
-        return waitForFonts(contentEl).then(function () {
+        var env = makeEnv(contentEl);
+        return loadChemistry(contentEl, report).then(function () {
+            renderMath(contentEl);
+            return highlightCode(contentEl, report);
+        }).then(function () {
+            return runFigures(pending, env, deadline);
+        }).then(function () {
+            wrapTables(contentEl);
+        }).catch(function () {
+            // Each step handles its own failures; this is the last resort.
+            showSource(contentEl, content);
+        }).then(function () {
+            void contentEl.offsetHeight;   // lay out now, so the fonts that are needed start loading
+            return waitForFonts(contentEl);
+        }).then(function () {
             fitToColumn(contentEl);
-            return { height: measure() };
+            return { height: measure(), figures: report.map(function (r) { return { kind: r.kind, ok: r.ok, ms: r.ms, note: r.note }; }) };
         });
     }
 

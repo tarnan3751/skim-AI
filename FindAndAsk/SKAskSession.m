@@ -1053,7 +1053,8 @@ static NSArray<SKAskCitation *> *SKAskShiftedCitations(NSArray<SKAskCitation *> 
 - (void)typesetWorkPage:(SKAskWorkPage *)page {
     __weak SKAskSession *weakSelf = self;
     NSDate *start = [NSDate date];
-    [SKAskPageTypesetter typesetTitle:[page title] content:[page content] completionHandler:^(NSData *PDFData, NSError *error) {
+    [SKAskPageTypesetter typesetTitle:[page title] content:[page content] figureReportHandler:^(NSData *PDFData, NSArray<NSDictionary<NSString *, id> *> *figureReport, NSError *error) {
+        [page setFigureReport:figureReport];
         if ([PDFData length] > 0)
             [page markReadyWithPDFData:PDFData];
         else
@@ -1061,6 +1062,13 @@ static NSArray<SKAskCitation *> *SKAskShiftedCitations(NSArray<SKAskCitation *> 
         SKAskSessionLog(@"work page %lu %@ in %.2f s (%lu bytes)%@", (unsigned long)[page number],
                         [page state] == SKAskWorkPageStateReady ? @"ready" : @"failed", -[start timeIntervalSinceNow],
                         (unsigned long)[[page PDFData] length], error ? [@" error " stringByAppendingString:SKAskErrorSummary(error)] : @"");
+        // one line per figure: on the Mac this is the only record of which step of a figure failed
+        [figureReport enumerateObjectsUsingBlock:^(NSDictionary<NSString *, id> *entry, NSUInteger idx, BOOL *stop) {
+            NSString *note = [entry objectForKey:@"note"];
+            SKAskSessionLog(@"work page %lu figure %lu %@ %@ in %ld ms%@", (unsigned long)[page number], (unsigned long)idx + 1,
+                            [entry objectForKey:@"kind"], [[entry objectForKey:@"ok"] boolValue] ? @"ok" : @"fell back",
+                            (long)[[entry objectForKey:@"ms"] doubleValue], [note length] > 0 ? [@": " stringByAppendingString:note] : @"");
+        }];
         SKAskSession *strongSelf = weakSelf;
         // a page of a conversation that was reset since is nobody's business
         if (strongSelf && [strongSelf->_workPages containsObject:page])

@@ -1,0 +1,81 @@
+TikZ for Claude's Pages: what this folder holds and under which licences.
+
+@drgrice1/tikzjax 1.0.0-beta24 (npm), https://github.com/drgrice1/tikzjax
+  Jim Fowler, Glenn Rice. GPL-3.0-or-later (package.json "GPL-3.0+"); the
+  licence text is LICENSE. run-tex.js bundles @drgrice1/dvi2html (GPL-3.0),
+  pako (MIT and Zlib), buffer, events, readable-stream, string_decoder,
+  base64-js, ieee754 (MIT) and threads (MIT). tex.wasm.gz is TeX (Knuth's
+  licence: free to use, changes only under another name) compiled by
+  web2js; core.dump.gz is a LaTeX format with standalone, xcolor and
+  PGF/TikZ 3.1.10 preloaded.
+
+run-tex.js IS A MODIFIED COPY of the published file. Changed by
+  Tests/pagekit/tikz/patch_run_tex.py (run from update_tikzjax.sh) in two
+  data strings of dvi2html only, the font metrics (JSON.parse('{"cmss10":"...)
+  and the glyph maps (JSON.parse('{"cmss10":{"0":...)): metrics were added
+  for the Euler fonts eufm, eufb, eurm, eurb, eusm, eusb (5 to 10) and
+  euex7 to euex10, from the TFM files of TeX Live 2023 amsfonts
+  (/usr/share/texlive/texmf-dist/fonts/tfm/public/amsfonts/euler/, Debian package
+  texlive-fonts-recommended; AMS fonts, SIL Open Font License 1.1,
+  LICENSE-OFL-1.1); glyph maps were added or completed for those fonts and
+  for lasy5 to lasy10 and lasyb10 (TeX character code to the private-use
+  code point of the BaKoMa-derived woff2 face). The script asserts that the
+  file outside those two strings is byte-identical to the published one.
+  Also added: metrics and glyph maps for rsfs5, rsfs7, rsfs10 (TFM files of
+  TeX Live 2023 package rsfs, /usr/share/texlive/texmf-dist/fonts/tfm/public/rsfs/; their header is
+  padded to 18 words and their parameter table to 7, with zeros, because
+  dvi2html's TFM reader assumes both; TeX reads them the same way).
+
+fonts/sk-rsfs5.woff2, sk-rsfs7.woff2, sk-rsfs10.woff2 (CSS families skrsfs5,
+  skrsfs7, skrsfs10; figures/tikz.js renames font-family="rsfsN" to
+  "skrsfsN" in the SVG): A MODIFIED FORM of Ralph Smith's Formal Script,
+  converted by Tests/pagekit/tikz/make_rsfs_faces.py from the Type 1 fonts
+  of TeX Live 2023 package rsfs (/usr/share/texlive/texmf-dist/fonts/type1/public/rsfs/rsfs5.pfb,
+  rsfs7.pfb, rsfs10.pfb; Debian package texlive-fonts-recommended): the same
+  outlines, re-encoded as CFF OpenType with each glyph at the private-use
+  code point dvi2html writes, then compressed to woff2. Named "SK RSFS <size>
+  (converted)" so they cannot be mistaken for the originals.
+  Copyright lines in the .pfb files: "Conversion from mf curves by Metafog
+  (c) 1995 Richard Kinch" and "Copyright (c) Taco Hoekwater, 1998. All rights
+  reserved." The METAFONT source is by Ralph A. Smith (1991).
+  Licence: CTAN's package page for rsfs, https://ctan.org/pkg/rsfs ("rsfs -
+  Ralph Smith's Formal Script font", version 1998-04-24, maintainers Taco
+  Hoekwater and Ralph Smith, in TeX Live as rsfs) lists the licence as "Free
+  license not otherwise listed". The package README on CTAN (fonts/rsfs)
+  begins its terms with "You are welcome to use and distribute these files;
+  if you modify them," (the rest of the sentence was not available to us; no
+  README is installed on the build machine, so it is not quoted in full).
+
+tex_files/: as shipped in the npm package (LaTeX, AMS, PGF/TikZ, pgfplots,
+  tikz-cd, tikz-3dplot, etoolbox, expl3/xparse, hf-tikz, array, ifthen; most
+  LPPL-1.3c, LICENSE-LPPL-1.3c; PGF also GPL-2.0; pgfplots GPL-3.0 / LPPL),
+  plus, gzip'd and otherwise unchanged:
+  - from pgfplots 1.18.1 (https://github.com/pgf-tikz/pgfplots, tag
+    1.18.1; GPL-3.0-or-later or LPPL-1.3): the libraries groupplots,
+    fillbetween, polar, statistics, dateplot, colormaps, units, ternary,
+    smithchart, patchplots, decorations.softclip, colorbrewer, colortol, and
+    pgfplotstable (pgfplotstable.sty, .code.tex, .coltype.code.tex);
+  - from TeX Live 2023 (Debian package texlive-base),
+    /usr/share/texlive/texmf-dist/tex/latex/amsfonts/: ueuf.fd, ueus.fd, ueur.fd, ueuex.fd,
+    euscript.sty, eufrak.sty, eucal.sty. Their header: "Copyright 2001, 2009,
+    2013 American Mathematical Society. ... Unlimited copying and
+    redistribution of this file are permitted as long as this file is not
+    modified. Modifications, and distribution of modified versions, are
+    permitted, but only if the resulting file is renamed."
+  - from TeX Live 2023 (Debian package texlive-latex-recommended,
+    jknapltx), /usr/share/texlive/texmf-dist/tex/latex/jknapltx/: mathrsfs.sty, ursfs.fd, by Jörg
+    Knappen, "Licence: GNU licence version 2" (LICENSE-GPL-2.0);
+  - from TeX Live 2023 (Debian package texlive-latex-base),
+    /usr/share/texlive/texmf-dist/tex/latex/base/: latexsym.sty, ulasy.fd (LPPL-1.3c or later).
+  Each file names its own terms in its header.
+fonts/: woff2 faces made by TikZJax's build from the BaKoMa TrueType versions
+  of Computer Modern, AMS (msam, msbm) and Euler fonts (Basil K. Malyshev;
+  Computer Modern by Donald Knuth; AMS and Euler fonts by the American
+  Mathematical Society).
+fonts.css: TikZJax's @font-face list for those faces.
+sk-extra-fonts.css: Find and Ask's @font-face lines for 12 faces TikZJax
+  ships with metrics but does not name (lasy*, lcmss*, cmbsy5, cmmib5) and
+  for the converted rsfs faces.
+sk-tikz-worker.js: Find and Ask's own worker shell around run-tex.js.
+
+Rebuilt by FindAndAsk/Tests/pagekit/tikz/update_tikzjax.sh.

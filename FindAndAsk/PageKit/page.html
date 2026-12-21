@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <!-- The same policy SKAskPageTypesetter.m sends as a header, so it holds even for a response served without one. Tests/pagekit checks that the two agree. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' skim-pagekit:; style-src 'self' skim-pagekit:; font-src 'self' skim-pagekit:; img-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' skim-pagekit: 'wasm-unsafe-eval'; style-src 'self' skim-pagekit: 'unsafe-inline'; font-src 'self' skim-pagekit:; img-src 'none'; connect-src 'self' skim-pagekit:; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'self' skim-pagekit:; manifest-src 'none'; form-action 'none'; base-uri 'none'">
 <meta name="color-scheme" content="light only">
 <meta name="referrer" content="no-referrer">
 <title>Claude's Page</title>
@@ -13,6 +13,7 @@
 <script src="vendor/katex/katex.min.js"></script>
 <script src="vendor/marked/marked.umd.js"></script>
 <script src="vendor/dompurify/purify.min.js"></script>
+<script src="figures/registry.js"></script>
 <script src="page.js"></script>
 </head>
 <body>

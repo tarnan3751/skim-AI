@@ -1,0 +1,5 @@
+Viz.js 3.31.0, Copyright (c) Michael Daines, MIT License (see the header of viz-global.js
+and https://github.com/mdaines/viz-js). viz-global.js contains, in object code form:
+  Graphviz (https://www.graphviz.org), Eclipse Public License 1.0, text in LICENSE-EPL-1.0;
+    its source is at https://gitlab.com/graphviz/graphviz
+  Expat (https://libexpat.github.io), MIT License.

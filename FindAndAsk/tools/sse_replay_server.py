@@ -268,12 +268,51 @@ def check_request(handler, body_bytes):
 PAGE_OPEN_RE = re.compile(r"<\s*skim_page\b", re.I)
 
 
+# What marks the system prompt's paragraph about pages (round 4; the round-8
+# prompt text will be pinned here too): every marker must occur in it.
+PAGE_PROMPT_MARKERS = ("skim_page", "```mermaid", "```dot", "```vega-lite", "```tikz", "```pseudocode", "[!THEOREM]", "At most 12 figures")
+
+# Round 8: SKTEST-PAGEFIGURES answers with two pages, each read from its file
+# on every request: the coverage page (--figures-page, one figure of every
+# kind) and the showcase page (--showcase-page, a real study page). The
+# figure kinds the app reports in SKAskWorkPage.figureReport are a page's
+# fences of these languages, in order.
+SAMPLES = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "Tests", "pagekit", "samples")
+FIGURES_PAGE = os.path.join(SAMPLES, "selftest-figures.md")
+SHOWCASE_PAGE = os.path.join(SAMPLES, "everything.md")
+FIGURES_TITLE = "Figures self-test page"
+SHOWCASE_TITLE = "Dijkstra with figures"
+FIGURE_KINDS = ("svg", "mermaid", "dot", "vega-lite", "pseudocode", "tikz")
+FENCE_RE = re.compile(r"^```[ \t]*([A-Za-z0-9_+-]+)", re.M)
+
+
+def read_figures_page(path):
+    """(file name, content, expected figure kinds in order); content None if unreadable."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            content = f.read()
+    except OSError as exc:
+        log("WARN figures page %s unreadable: %s" % (path, exc))
+        return os.path.basename(path), None, []
+    kinds = [m.group(1).lower() for m in FENCE_RE.finditer(content) if m.group(1).lower() in FIGURE_KINDS]
+    return os.path.basename(path), content, kinds
+
+
+def figure_pages():
+    """[(title, file name, content, kinds)] in the order they are sent."""
+    out = []
+    for title, path in ((FIGURES_TITLE, FIGURES_PAGE), (SHOWCASE_TITLE, SHOWCASE_PAGE)):
+        name, content, kinds = read_figures_page(path)
+        out.append((title, name, content, kinds))
+    return out
+
+
 def page_prompt_present(body):
     """The system prompt explains <skim_page> sections (Automatic, WhenAsked)."""
     system = body.get("system") if isinstance(body, dict) else None
     if isinstance(system, list):
         system = " ".join(b.get("text", "") for b in system if isinstance(b, dict))
-    return isinstance(system, str) and "skim_page" in system
+    return isinstance(system, str) and all(marker in system for marker in PAGE_PROMPT_MARKERS)
 
 
 def history_sections(body):
@@ -657,6 +696,7 @@ SCENARIOS = {
     "PAGETWO": "chat answer, then two <skim_page> sections, cut awkwardly",
     "PAGEMID": "a <skim_page> section in the middle of the chat text (text before and after it)",
     "PAGECUT": "chat answer, then a section cut off by stop_reason max_tokens (no page; the chat text stands)",
+    "PAGEFIGURES": "chat answer, then two <skim_page> sections: the --figures-page file (a figure of every kind), then the --showcase-page file",
     "PAGEHOSTILE": "chat answer, then a section full of script, event handlers, images and CSS url() aimed at this server's /beacon",
 }
 
@@ -1484,6 +1524,7 @@ class Handler(BaseHTTPRequestHandler):
                 page_prompt = QUESTION_PAGE_PROMPT.get(prompt_key) if prompt_key is not None else None
                 history_pages = QUESTION_HISTORY_PAGES.get(prompt_key) if prompt_key is not None else None
                 beacons = len(BEACONS)
+                figure_list = [{"title": title, "file": name, "kinds": kinds} for title, name, _, kinds in figure_pages()]
                 loop_key = next((k for k in TOOL_LOOPS if needle and needle in k), None)
                 loop = TOOL_LOOPS.get(loop_key) if loop_key is not None else None
                 tool_loop = None if loop is None else {"rounds": loop["rounds_seen"], "forced_round": loop["forced_round"], "map": loop["map"],
@@ -1492,7 +1533,7 @@ class Handler(BaseHTTPRequestHandler):
             data = json.dumps({"contains": needle, "count": count, "images": images or [],
                                "image_problems": image_problems or [], "image_sizes": image_sizes or [],
                                "page_prompt": page_prompt, "history_pages": history_pages, "beacons": beacons,
-                               "tool_loop": tool_loop}).encode("utf-8")
+                               "tool_loop": tool_loop, "figure_pages": figure_list}).encode("utf-8")
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(data)))
@@ -1747,6 +1788,15 @@ class Handler(BaseHTTPRequestHandler):
             blocks = [(words("The period of a pendulum depends on its length; the details follow on a page."), ["seconds pendulum"]),
                       (section[:len(section) // 2], [])]
             titles = []
+        elif scenario == "PAGEFIGURES":
+            blocks = [(words("Here are two pages: one figure of every kind, and a study page on Dijkstra's algorithm."), [])]
+            titles = []
+            for title, name, content, kinds in figure_pages():
+                if content is None:
+                    content = "The replay server could not read %s." % name
+                blocks.append((section_pieces(title, content, 2, chunk=60), []))
+                titles.append(title)
+                log("FIGURES-SENT #%d page \"%s\" file=%s chars=%d expected kinds=[%s]" % (n, title, name, len(content), ", ".join(kinds)))
         elif scenario == "PAGEHOSTILE":
             port = self.server.server_address[1]
             blocks = [(words("Here is the page you asked for, titled Harmless looking page."), []),
@@ -1995,7 +2045,7 @@ class V6Server(ThreadingHTTPServer):
 
 
 def main():
-    global LOG_FILE, SPEED, SAVE_IMAGES_DIR
+    global LOG_FILE, SPEED, SAVE_IMAGES_DIR, FIGURES_PAGE, SHOWCASE_PAGE
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0] if __doc__ else None)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=0)
@@ -2005,6 +2055,8 @@ def main():
     ap.add_argument("--no-ipv6", action="store_true")
     ap.add_argument("--save-images", metavar="DIR", help="write every received page image to DIR as <request>-page-<label>.jpg")
     ap.add_argument("--list", action="store_true", help="list the scenarios and exit")
+    ap.add_argument("--figures-page", metavar="FILE", help="SKTEST-PAGEFIGURES's first page (default: Tests/pagekit/samples/selftest-figures.md)")
+    ap.add_argument("--showcase-page", metavar="FILE", help="SKTEST-PAGEFIGURES's second page (default: Tests/pagekit/samples/everything.md)")
     args = ap.parse_args()
 
     if args.list:
@@ -2013,6 +2065,10 @@ def main():
         return 0
 
     SPEED = max(args.speed, 0.01)
+    if args.figures_page:
+        FIGURES_PAGE = os.path.abspath(args.figures_page)
+    if args.showcase_page:
+        SHOWCASE_PAGE = os.path.abspath(args.showcase_page)
     if args.save_images:
         os.makedirs(args.save_images, exist_ok=True)
         SAVE_IMAGES_DIR = args.save_images

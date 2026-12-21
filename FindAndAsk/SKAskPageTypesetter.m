@@ -15,8 +15,12 @@
 //  addition to page.js's sanitizer:
 //  - Everything is served by SKAskPageKitSchemeHandler from the PageKit
 //    folder (fixed file types, no path escapes) with a Content-Security-Policy
-//    that allows scripts, styles and fonts from the bundle and nothing else:
-//    no images, no connections, no frames, no forms.
+//    that allows scripts, styles, fonts, workers and fetches from the bundle
+//    and nothing else: no images, no frames, no forms, no eval (only
+//    WebAssembly compilation, for Graphviz and TikZ). Styles may be inline
+//    because Mermaid measures text with its own <style>; with every fetch
+//    closed a style can only change how the page looks. The same header
+//    goes on every response, so a worker gets the policy too.
 //  - The navigation delegate allows exactly one navigation, the initial load
 //    of page.html, and cancels everything else.
 //  - A non-persistent website data store, no UI delegate (so no new windows
@@ -63,12 +67,17 @@ static NSString * const SKAskPageKitEntryPath = @"/page.html";
 // Must stay identical to the <meta> policy in PageKit/page.html;
 // Tests/pagekit checks that it is. The scheme source next to 'self' is
 // there in case WebKit does not treat a custom scheme's origin as 'self'.
-static NSString * const SKAskPageKitContentSecurityPolicy = @"default-src 'none'; script-src 'self' skim-pagekit:; style-src 'self' skim-pagekit:; font-src 'self' skim-pagekit:; img-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none'";
+static NSString * const SKAskPageKitContentSecurityPolicy = @"default-src 'none'; script-src 'self' skim-pagekit: 'wasm-unsafe-eval'; style-src 'self' skim-pagekit: 'unsafe-inline'; font-src 'self' skim-pagekit:; img-src 'none'; connect-src 'self' skim-pagekit:; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'self' skim-pagekit:; manifest-src 'none'; form-action 'none'; base-uri 'none'";
 
 static const CGFloat SKAskPageWidth = 612.0;
 static const CGFloat SKAskPageMinimumHeight = 200.0;
 static const CGFloat SKAskPageMaximumHeight = 14400.0;
-static const NSTimeInterval SKAskPageTimeout = 20.0;
+// PageKit gives each figure its own budget and all figures together 40 s,
+// then falls back; this is the backstop for a web view that never answers.
+static const NSTimeInterval SKAskPageTimeout = 60.0;
+// At most this many entries of the figure report are kept, notes cut to this.
+static const NSUInteger SKAskPageMaximumFigureReports = 64;
+static const NSUInteger SKAskPageMaximumFigureNoteLength = 300;
 
 #pragma mark - Scheme handler
 
@@ -97,7 +106,10 @@ static const NSTimeInterval SKAskPageTimeout = 20.0;
         contentTypes = @{@"html": @"text/html; charset=utf-8",
                          @"css": @"text/css; charset=utf-8",
                          @"js": @"text/javascript; charset=utf-8",
-                         @"woff2": @"font/woff2"};
+                         @"woff2": @"font/woff2",
+                         // TikZ's TeX core and files, fetched as bytes and gunzipped in its worker:
+                         // never sent with Content-Encoding, so WebKit leaves them compressed.
+                         @"gz": @"application/gzip"};
     });
     return contentTypes;
 }
@@ -175,7 +187,7 @@ static const NSTimeInterval SKAskPageTimeout = 20.0;
 
 #pragma mark - One page
 
-typedef void (^SKAskPageTypesetterHandler)(NSData *PDFData, NSError *error);
+typedef void (^SKAskPageTypesetterHandler)(NSData *PDFData, NSArray<NSDictionary<NSString *, id> *> *figureReport, NSError *error);
 
 typedef NS_ENUM(NSInteger, SKAskPageJobPhase) {
     SKAskPageJobPhaseIdle,
@@ -202,6 +214,7 @@ API_AVAILABLE(macos(11.0))
     SKAskPageJobPhase _phase;
     BOOL _allowedEntryNavigation;
     NSTimeInterval _startTime;
+    NSArray<NSDictionary<NSString *, id> *> *_figureReport;
 }
 
 - (instancetype)initWithTitle:(NSString *)title content:(NSString *)content handler:(SKAskPageTypesetterHandler)handler {
@@ -211,6 +224,7 @@ API_AVAILABLE(macos(11.0))
         _content = [content copy] ?: @"";
         _handler = [handler copy];
         _phase = SKAskPageJobPhaseIdle;
+        _figureReport = @[];
     }
     return self;
 }
@@ -273,6 +287,7 @@ API_AVAILABLE(macos(11.0))
 
 - (void)finishWithPDFData:(NSData *)PDFData error:(NSError *)error {
     SKAskPageTypesetterHandler handler = _handler;
+    NSArray<NSDictionary<NSString *, id> *> *figureReport = _figureReport ?: @[];
     void (^finished)(void) = _finished;
     WKWebView *webView = _webView;
     if (_phase == SKAskPageJobPhaseDone)
@@ -285,7 +300,8 @@ API_AVAILABLE(macos(11.0))
     [webView stopLoading];
 
     if (PDFData)
-        NSLog(@"SKAskPageTypesetter: typeset \"%@\": %lu bytes in %.2f s", _title, (unsigned long)[PDFData length], [NSDate timeIntervalSinceReferenceDate] - _startTime);
+        NSLog(@"SKAskPageTypesetter: typeset \"%@\": %lu bytes in %.2f s, %lu figure(s), %lu fell back", _title, (unsigned long)[PDFData length], [NSDate timeIntervalSinceReferenceDate] - _startTime,
+              (unsigned long)[figureReport count], (unsigned long)[[figureReport indexesOfObjectsPassingTest:^BOOL(NSDictionary<NSString *, id> *entry, NSUInteger idx, BOOL *stop) { return [[entry objectForKey:@"ok"] boolValue] == NO; }] count]);
     else
         NSLog(@"SKAskPageTypesetter: could not typeset \"%@\" (%ld): %@", _title, (long)[error code], [error localizedFailureReason] ?: [error localizedDescription]);
 
@@ -293,7 +309,7 @@ API_AVAILABLE(macos(11.0))
     // unwind first.
     dispatch_async(dispatch_get_main_queue(), ^{
         if (handler)
-            handler(PDFData, PDFData ? nil : error);
+            handler(PDFData, figureReport, PDFData ? nil : error);
         if (finished)
             finished();
     });
@@ -317,6 +333,41 @@ API_AVAILABLE(macos(11.0))
     }];
 }
 
+// PageKit's {figures: [{kind, ok, ms, note}]}, checked and bounded: it comes
+// from the page, which ran hostile content.
++ (NSArray<NSDictionary<NSString *, id> *> *)figureReportFromResult:(id)result {
+    id figures = [result isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)result objectForKey:@"figures"] : nil;
+    NSMutableArray<NSDictionary<NSString *, id> *> *report = [NSMutableArray array];
+    if ([figures isKindOfClass:[NSArray class]] == NO)
+        return report;
+    for (id entry in (NSArray *)figures) {
+        id kind, ok, ms, note;
+        double milliseconds;
+        if ([report count] >= SKAskPageMaximumFigureReports)
+            break;
+        if ([entry isKindOfClass:[NSDictionary class]] == NO)
+            continue;
+        kind = [(NSDictionary *)entry objectForKey:@"kind"];
+        ok = [(NSDictionary *)entry objectForKey:@"ok"];
+        ms = [(NSDictionary *)entry objectForKey:@"ms"];
+        note = [(NSDictionary *)entry objectForKey:@"note"];
+        if ([kind isKindOfClass:[NSString class]] == NO || [(NSString *)kind length] == 0 || [(NSString *)kind length] > 20)
+            continue;
+        milliseconds = [ms isKindOfClass:[NSNumber class]] ? [(NSNumber *)ms doubleValue] : 0.0;
+        if (isfinite(milliseconds) == 0 || milliseconds < 0.0)
+            milliseconds = 0.0;
+        if ([note isKindOfClass:[NSString class]] == NO)
+            note = @"";
+        if ([(NSString *)note length] > SKAskPageMaximumFigureNoteLength)
+            note = [(NSString *)note substringToIndex:SKAskPageMaximumFigureNoteLength];
+        [report addObject:@{@"kind": kind,
+                            @"ok": @([ok isKindOfClass:[NSNumber class]] && [(NSNumber *)ok boolValue]),
+                            @"ms": @(round(milliseconds)),
+                            @"note": note}];
+    }
+    return report;
+}
+
 - (void)didRenderWithResult:(id)result error:(NSError *)renderError webView:(WKWebView *)webView {
     id heightValue = [result isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)result objectForKey:@"height"] : nil;
     double height;
@@ -326,6 +377,7 @@ API_AVAILABLE(macos(11.0))
 
     if (_phase != SKAskPageJobPhaseRendering || webView == nil || webView != _webView)
         return;
+    _figureReport = [[self class] figureReportFromResult:result];
     if (renderError || [heightValue isKindOfClass:[NSNumber class]] == NO) {
         [self finishWithPDFData:nil error:[[self class] errorWithCode:SKAskPageTypesetterErrorFailed reason:@"PageKit did not render the page." underlyingError:renderError]];
         return;
@@ -427,7 +479,8 @@ static id SKAskPageTypesetterCurrentJob = nil;
         NSURL *url = [[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:SKAskPageKitFolderName isDirectory:YES];
         NSFileManager *fileManager = [NSFileManager defaultManager];
         BOOL complete = url != nil;
-        for (NSString *file in @[@"page.html", @"page.css", @"page.js", @"polyfills.js", @"vendor/katex/katex.min.js", @"vendor/katex/katex.min.css", @"vendor/marked/marked.umd.js", @"vendor/dompurify/purify.min.js"]) {
+        // what every page loads; figure libraries load only when a page needs them, and fall back if missing
+        for (NSString *file in @[@"page.html", @"page.css", @"page.js", @"polyfills.js", @"figures/registry.js", @"vendor/katex/katex.min.js", @"vendor/katex/katex.min.css", @"vendor/marked/marked.umd.js", @"vendor/dompurify/purify.min.js"]) {
             if (complete && [fileManager isReadableFileAtPath:[[url path] stringByAppendingPathComponent:file]] == NO)
                 complete = NO;
         }
@@ -465,9 +518,17 @@ static id SKAskPageTypesetterCurrentJob = nil;
 }
 
 + (void)typesetTitle:(NSString *)title content:(NSString *)content completionHandler:(void (^)(NSData *PDFData, NSError *error))handler {
+    if (handler == nil)
+        return;
+    [self typesetTitle:title content:content figureReportHandler:^(NSData *PDFData, NSArray<NSDictionary<NSString *, id> *> *figureReport, NSError *error) {
+        handler(PDFData, error);
+    }];
+}
+
++ (void)typesetTitle:(NSString *)title content:(NSString *)content figureReportHandler:(void (^)(NSData *PDFData, NSArray<NSDictionary<NSString *, id> *> *figureReport, NSError *error))handler {
     if ([NSThread isMainThread] == NO) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [SKAskPageTypesetter typesetTitle:title content:content completionHandler:handler];
+            [SKAskPageTypesetter typesetTitle:title content:content figureReportHandler:handler];
         });
         return;
     }
@@ -476,7 +537,7 @@ static id SKAskPageTypesetterCurrentJob = nil;
     if ([self isAvailable] == NO) {
         NSError *unavailableError = [NSError errorWithDomain:SKAskPageTypesetterErrorDomain code:SKAskPageTypesetterErrorUnavailable userInfo:@{NSLocalizedDescriptionKey: NSLocalizedString(@"Pages cannot be typeset on this Mac.", @"Find and Ask error description")}];
         dispatch_async(dispatch_get_main_queue(), ^{
-            handler(nil, unavailableError);
+            handler(nil, @[], unavailableError);
         });
         return;
     }

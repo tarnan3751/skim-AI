@@ -1,0 +1,61 @@
+/* Find and Ask additions: faces TikZJax ships with metrics but does not name, and our conversions of rsfs (see LICENSE-NOTES). */
+@font-face {
+    font-family: cmbsy5;
+    src: url('fonts/cmbsy5.woff2') format('woff2');
+}
+@font-face {
+    font-family: cmmib5;
+    src: url('fonts/cmmib5.woff2') format('woff2');
+}
+@font-face {
+    font-family: lasy10;
+    src: url('fonts/lasy10.woff2') format('woff2');
+}
+@font-face {
+    font-family: lasy5;
+    src: url('fonts/lasy5.woff2') format('woff2');
+}
+@font-face {
+    font-family: lasy6;
+    src: url('fonts/lasy6.woff2') format('woff2');
+}
+@font-face {
+    font-family: lasy7;
+    src: url('fonts/lasy7.woff2') format('woff2');
+}
+@font-face {
+    font-family: lasy8;
+    src: url('fonts/lasy8.woff2') format('woff2');
+}
+@font-face {
+    font-family: lasy9;
+    src: url('fonts/lasy9.woff2') format('woff2');
+}
+@font-face {
+    font-family: lasyb10;
+    src: url('fonts/lasyb10.woff2') format('woff2');
+}
+@font-face {
+    font-family: lcmss8;
+    src: url('fonts/lcmss8.woff2') format('woff2');
+}
+@font-face {
+    font-family: lcmssb8;
+    src: url('fonts/lcmssb8.woff2') format('woff2');
+}
+@font-face {
+    font-family: lcmssi8;
+    src: url('fonts/lcmssi8.woff2') format('woff2');
+}
+@font-face {
+    font-family: skrsfs5;
+    src: url('fonts/sk-rsfs5.woff2') format('woff2');
+}
+@font-face {
+    font-family: skrsfs7;
+    src: url('fonts/sk-rsfs7.woff2') format('woff2');
+}
+@font-face {
+    font-family: skrsfs10;
+    src: url('fonts/sk-rsfs10.woff2') format('woff2');
+}

@@ -345,7 +345,11 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 @property (nonatomic, strong) SKSTValueRecorder *paneCollapseRecorder;   // round 7: the left split view item's collapsed
 @property (nonatomic, strong) NSTimer *paneWatchTimer;
 @property (nonatomic) NSUInteger paneWatchSamples;
-@property (nonatomic) NSUInteger paneWatchClosedSamples;   // round 6: the text may get shorter (a note taken back)
+@property (nonatomic) NSUInteger paneWatchClosedSamples;
+@property (nonatomic, copy) NSArray *serverFigurePages;     // round 8: [{title, file, kinds}] of the replay server's figure pages
+@property (nonatomic) CFAbsoluteTime figuresWaitStart;
+@property (nonatomic) CFAbsoluteTime figuresFirstDone;
+@property (nonatomic) NSUInteger figureNotesOnRenderedFigures;   // rendered figures that carried a note   // round 6: the text may get shorter (a note taken back)
 // page images: what the replay server saw for the last question
 @property (nonatomic, copy) NSArray<NSString *> *serverImages;
 @property (nonatomic, copy) NSArray<NSString *> *serverImageProblems;
@@ -2298,6 +2302,8 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
         [t setServerPagePrompt:[prompt respondsToSelector:@selector(boolValue)] ? [prompt boolValue] : NO];
         [t setServerHistoryPages:[history respondsToSelector:@selector(integerValue)] ? [history integerValue] : -1];
         [t setServerBeacons:[beacons respondsToSelector:@selector(integerValue)] ? [beacons integerValue] : -1];
+        id figurePages = [json isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)json objectForKey:@"figure_pages"] : nil;
+        [t setServerFigurePages:[figurePages isKindOfClass:[NSArray class]] ? figurePages : nil];
         id loop = [json isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)json objectForKey:@"tool_loop"] : nil;
         [t setServerToolLoop:[loop isKindOfClass:[NSDictionary class]] ? loop : nil];
         if (error)
@@ -4375,6 +4381,9 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
 
     // six pages: the pinned section reaches its cap and scrolls on its own
     [self buildManyPinnedPagesScenario];
+
+    // round 8: a page with a figure of every kind (WKWebView's WebAssembly, worker and fetch)
+    [self buildFiguresPageScenario];
 }
 
 #pragma mark Round 5: twin bars, flush pane, combined tab
@@ -6062,6 +6071,199 @@ static NSInteger SKSTLargestColourDifference(NSArray<NSString *> *a, NSArray<NSS
         [t check:NSEqualRects([[t window] frame], [t streamWindowFrame]) name:@"window-frame-unchanged-by-far-drags" detail:[NSString stringWithFormat:@"%@ -> %@", NSStringFromRect([t streamWindowFrame]), NSStringFromRect([[t window] frame])]];
     }]];
     return steps;
+}
+
+#pragma mark Round 8: figures on Claude's pages
+
+// A band of a (tall) PDF page, `topPoints` from its top and `bandPoints`
+// high, rendered `pixelWidth` wide on white.
+static NSBitmapImageRep *SKSTRenderPDFBand(PDFPage *page, CGFloat pixelWidth, CGFloat topPoints, CGFloat bandPoints) {
+    NSRect box = [page boundsForBox:kPDFDisplayBoxMediaBox];
+    if (page == nil || NSWidth(box) < 1.0 || bandPoints < 1.0)
+        return nil;
+    CGFloat scale = pixelWidth / NSWidth(box);
+    NSInteger width = (NSInteger)round(pixelWidth);
+    NSInteger height = (NSInteger)round(bandPoints * scale);
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:width pixelsHigh:height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    NSGraphicsContext *context = rep ? [NSGraphicsContext graphicsContextWithBitmapImageRep:rep] : nil;
+    CGContextRef cg = [context CGContext];
+    if (cg == NULL)
+        return nil;
+    CGContextSaveGState(cg);
+    CGContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 1.0);
+    CGContextFillRect(cg, CGRectMake(0.0, 0.0, (CGFloat)width, (CGFloat)height));
+    // the band's top edge (page y = maxY - topPoints) at the top of the bitmap
+    CGContextTranslateCTM(cg, 0.0, (CGFloat)height - (NSMaxY(box) - topPoints - NSMinY(box)) * scale);
+    CGContextScaleCTM(cg, scale, scale);
+    CGContextTranslateCTM(cg, -NSMinX(box), -NSMinY(box));
+    [page drawWithBox:kPDFDisplayBoxMediaBox toContext:cg];
+    CGContextRestoreGState(cg);
+    return rep;
+}
+
+// Evidence images: written whatever the snapshot limit says.
+- (BOOL)writeEvidenceRep:(NSBitmapImageRep *)rep name:(NSString *)name {
+    if (rep == nil)
+        return NO;
+    NSData *data = [rep representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @0.55}];
+    [self setSnapshotCount:[self snapshotCount] + 1];
+    NSString *file = [NSString stringWithFormat:@"%02lu-%@.jpg", (unsigned long)[self snapshotCount], name];
+    BOOL written = [data writeToFile:[[self outputDirectory] stringByAppendingPathComponent:file] atomically:YES];
+    SKSTLog(@"SNAPSHOT %@ file=%@ written=%d bytes=%lu size=%ldx%ld source=work page PDF", name, file, written, (unsigned long)[data length], (long)[rep pixelsWide], (long)[rep pixelsHigh]);
+    return written;
+}
+
+- (NSArray *)figureReportOf:(SKAskWorkPage *)page {
+    @try {
+        id report = [page valueForKey:@"figureReport"];
+        return [report isKindOfClass:[NSArray class]] ? report : nil;
+    }
+    @catch (id exception) {
+        SKSTLog(@"WARN %@ the work page has no figureReport (%@)", [self scn], SKSTOneLine([exception description], 120));
+        return nil;
+    }
+}
+
+- (NSString *)stateName:(SKAskWorkPage *)page {
+    return page == nil ? @"none" : ([page state] == SKAskWorkPageStateReady ? @"Ready" : ([page state] == SKAskWorkPageStateFailed ? @"Failed" : @"Pending"));
+}
+
+// One FIGURE line per entry (the evidence from WKWebView), then the checks.
+- (void)checkFigureReport:(SKAskWorkPage *)page expected:(NSArray *)expected file:(NSString *)file tag:(NSString *)tag {
+    NSArray *report = [self figureReportOf:page];
+    expected = expected ?: @[];
+    NSMutableArray *kinds = [NSMutableArray array];
+    for (NSUInteger i = 0; i < [report count]; i++) {
+        NSDictionary *entry = [[report objectAtIndex:i] isKindOfClass:[NSDictionary class]] ? [report objectAtIndex:i] : @{};
+        NSString *kind = [[entry objectForKey:@"kind"] description] ?: @"?";
+        [kinds addObject:kind];
+        SKSTLog(@"FIGURE %@ %@ #%lu kind=%@ ok=%@ ms=%@ note=\"%@\"", [self scn], tag, (unsigned long)i + 1, kind, [entry objectForKey:@"ok"] ?: @"?", [entry objectForKey:@"ms"] ?: @"?", SKSTOneLine([[entry objectForKey:@"note"] description] ?: @"", 300));
+    }
+    SKSTLog(@"FIGURE %@ %@ \"%@\" %@: report of %lu entries [%@]; expected from %@: [%@]", [self scn], tag, [page title] ?: @"-", [self stateName:page], (unsigned long)[report count], [kinds componentsJoinedByString:@", "], file ?: @"?", [expected componentsJoinedByString:@", "]);
+    [self check:[expected count] > 0 && [kinds isEqualToArray:expected] name:[NSString stringWithFormat:@"figure-report-kinds-in-order-%@", tag] detail:[NSString stringWithFormat:@"[%@], expected [%@]", [kinds componentsJoinedByString:@", "], [expected componentsJoinedByString:@", "]]];
+    // one check per expected figure, so one kind failing hides no other
+    NSMutableDictionary *seen = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < [expected count]; i++) {
+        NSString *kind = [expected objectAtIndex:i];
+        NSUInteger occurrence = [[seen objectForKey:kind] unsignedIntegerValue] + 1;
+        [seen setObject:@(occurrence) forKey:kind];
+        NSString *name = occurrence == 1 ? [NSString stringWithFormat:@"figure-%@-%@-rendered", tag, kind] : [NSString stringWithFormat:@"figure-%@-%@-%lu-rendered", tag, kind, (unsigned long)occurrence];
+        NSDictionary *entry = i < [report count] && [[report objectAtIndex:i] isKindOfClass:[NSDictionary class]] ? [report objectAtIndex:i] : nil;
+        NSString *note = [[entry objectForKey:@"note"] description] ?: @"";
+        BOOL ok = entry && [[entry objectForKey:@"kind"] isEqual:kind] && [[entry objectForKey:@"ok"] boolValue];
+        // a figure that rendered may still carry a note (Graphviz laid out on
+        // the main thread when the worker could not start): logged, not failed
+        if (ok && [note length] > 0) {
+            [self setFigureNotesOnRenderedFigures:[self figureNotesOnRenderedFigures] + 1];
+            SKSTLog(@"WARN %@ FIGURE-NOTE %@ #%lu kind=%@ note=\"%@\"", [self scn], tag, (unsigned long)i + 1, kind, SKSTOneLine(note, 300));
+        }
+        [self check:ok name:name detail:entry ? [NSString stringWithFormat:@"kind %@ ok %@ ms %@ note \"%@\"", [entry objectForKey:@"kind"], [entry objectForKey:@"ok"], [entry objectForKey:@"ms"], SKSTOneLine([[entry objectForKey:@"note"] description] ?: @"", 200)] : [NSString stringWithFormat:@"no report entry %lu (page %@)", (unsigned long)i + 1, [self stateName:page]]];
+    }
+    // highlight / mhchem appear only when that library failed to load
+    for (NSString *kind in kinds) {
+        if ([expected containsObject:kind] == NO)
+            [self fail:[NSString stringWithFormat:@"figure-%@-%@-library-loaded", tag, kind] detail:@"the report lists it, which it does only when the library failed to load"];
+    }
+}
+
+// The typeset PDF: its height, and the whole page as bitmaps of about 800 pt
+// (printed first by run-selftest.sh).
+- (void)checkAndPrintFiguresPDF:(SKAskWorkPage *)page tag:(NSString *)tag minimumHeight:(CGFloat)minimumHeight {
+    NSData *data = [page PDFData];
+    PDFDocument *document = [data length] > 0 ? [[PDFDocument alloc] initWithData:data] : nil;
+    PDFPage *pdfPage = [document pageCount] > 0 ? [document pageAtIndex:0] : nil;
+    NSRect box = [pdfPage boundsForBox:kPDFDisplayBoxMediaBox];
+    SKSTLog(@"WORKPAGE %@ figures page \"%@\" %@: %lu bytes of PDF, %lu page(s), %.1f x %.1f pt", [self scn], [page title] ?: @"-", [self stateName:page], (unsigned long)[data length], (unsigned long)[document pageCount], NSWidth(box), NSHeight(box));
+    [self check:pdfPage && NSHeight(box) > minimumHeight && NSHeight(box) <= 14401.0 name:[NSString stringWithFormat:@"figures-page-pdf-height-%@", tag] detail:[NSString stringWithFormat:@"%.1f pt (more than %.0f for this content, at most 14,400)", NSHeight(box), minimumHeight]];
+    if (pdfPage == nil)
+        return;
+    NSUInteger parts = (NSUInteger)ceil(NSHeight(box) / 800.0);
+    for (NSUInteger i = 0; i < parts && i < 18; i++) {
+        CGFloat top = 800.0 * (CGFloat)i;
+        [self writeEvidenceRep:SKSTRenderPDFBand(pdfPage, 700.0, top, MIN(800.0, NSHeight(box) - top)) name:[NSString stringWithFormat:@"work-page-figures-%@-part-%02lu", tag, (unsigned long)i + 1]];
+    }
+}
+
+- (void)buildFiguresPageScenario {
+    NSMutableArray *steps = [NSMutableArray arrayWithObject:[SKAskSelfTest requireTypesetter]];
+    [steps addObjectsFromArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
+    [steps addObjectsFromArray:[SKAskSelfTest askAndWait:@"SKTEST-PAGEFIGURES SKEXPECT-PAGEPROMPT Make me a page with one figure of every kind, and a study page on Dijkstra's algorithm." label:@"two pages of figures" timeout:25.0]];
+    [steps addObject:[SKAskSelfTest action:@"the pages are being typeset" run:^(SKAskSelfTest *t) {
+        [t setFiguresWaitStart:CFAbsoluteTimeGetCurrent()];
+        [t setFiguresFirstDone:0.0];
+        SKSTLog(@"FIGURE %@ answer done; work pages: %@", [t scn], [t describeWorkPages]);
+    }]];
+    // SKAskPageTimeout is 60 s; the runner may be slow
+    // pages are typeset one at a time: 75 s for each
+    [steps addObject:[SKAskSelfTest wait:@"both pages Ready or Failed (up to 150 s)" timeout:150.0 required:NO until:^BOOL(SKAskSelfTest *t) {
+        NSArray *pages = [t sessionWorkPages];
+        if ([pages count] >= 1 && [[pages objectAtIndex:0] state] != SKAskWorkPageStatePending && [t figuresFirstDone] <= 0.0)
+            [t setFiguresFirstDone:CFAbsoluteTimeGetCurrent()];
+        return [t workPagesSettled:2];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest serverCheck:^(SKAskSelfTest *t) {
+        NSArray *pages = [t sessionWorkPages];
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        SKSTLog(@"FIGURE %@ %lu page(s) %.1f s after the answer ended (the first settled after %.1f s): %@", [t scn], (unsigned long)[pages count], now - [t figuresWaitStart], [t figuresFirstDone] > 0.0 ? [t figuresFirstDone] - [t figuresWaitStart] : -1.0, [t describeWorkPages]);
+        // p1: the coverage page, p2: the showcase; matched by title, else by position
+        NSArray *expectedPages = [t serverFigurePages] ?: @[];
+        [t setFigureNotesOnRenderedFigures:0];
+        SKAskWorkPage *showcase = nil;
+        NSMutableArray *checked = [NSMutableArray array];
+        for (NSUInteger i = 0; i < 2; i++) {
+            NSDictionary *info = i < [expectedPages count] && [[expectedPages objectAtIndex:i] isKindOfClass:[NSDictionary class]] ? [expectedPages objectAtIndex:i] : @{};
+            NSString *title = [info objectForKey:@"title"];
+            SKAskWorkPage *page = nil;
+            for (SKAskWorkPage *candidate in pages) {
+                if (title && [[candidate title] isEqualToString:title])
+                    page = candidate;
+            }
+            if (page == nil && i < [pages count])
+                page = [pages objectAtIndex:i];
+            NSString *tag = i == 0 ? @"p1" : @"p2";
+            [t check:page && [page state] == SKAskWorkPageStateReady name:[NSString stringWithFormat:@"figures-page-ready-%@", tag] detail:[NSString stringWithFormat:@"\"%@\" %@; %@", [page title] ?: title ?: @"-", [t stateName:page], [t describeWorkPages]]];
+            [t checkFigureReport:page expected:[info objectForKey:@"kinds"] file:[info objectForKey:@"file"] tag:tag];
+            if (i == 1)
+                showcase = page;
+            if (page)
+                [checked addObject:page];
+        }
+        SKSTLog(@"FIGURE %@ summary: %lu rendered figure(s) carried a note (FIGURE-NOTE lines; logged, not failed)", [t scn], (unsigned long)[t figureNotesOnRenderedFigures]);
+        // the showcase's bands first (it is the page shown to the user), then the coverage page's
+        if (showcase)
+            [t checkAndPrintFiguresPDF:showcase tag:@"p2" minimumHeight:1200.0];
+        if ([checked count] > 0 && [checked firstObject] != showcase)
+            [t checkAndPrintFiguresPDF:[checked firstObject] tag:@"p1" minimumHeight:400.0];
+        [t setPageUnderTest:showcase];
+        [t check:[t serverBeacons] == 0 name:@"figures-page-nothing-left-the-app" detail:[NSString stringWithFormat:@"%ld request(s) to /beacon", (long)[t serverBeacons]]];
+    }]];
+    // the page opens in the overlay from its row
+    [steps addObject:[SKAskSelfTest action:@"left pane open, the third tab" run:^(SKAskSelfTest *t) {
+        if ([t leftPaneOpen] == NO)
+            [t toggleLeftPane];
+    }]];
+    [steps addObject:[SKAskSelfTest wait:@"left pane open" timeout:3.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t leftPaneOpen]; }]];
+    [steps addObject:[SKAskSelfTest action:@"select the third tab" run:^(SKAskSelfTest *t) { if ([[t leftPaneTabs] selectedSegment] != 2) [t selectLeftPaneTab:2]; }]];
+    [steps addObject:[SKAskSelfTest sleep:0.6]];
+    [steps addObject:[SKAskSelfTest action:@"click the showcase page's row" run:^(SKAskSelfTest *t) {
+        NSUInteger index = [t pageUnderTest] ? [[t sessionWorkPages] indexOfObject:[t pageUnderTest]] : NSNotFound;
+        if (index == NSNotFound || [t clickPagesRow:(NSInteger)index] == NO)
+            [t fail:@"figures-page-row-present" detail:[NSString stringWithFormat:@"%ld rows, showcase page at %ld", (long)[t pagesRowCount], index == NSNotFound ? -1L : (long)index]];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:1.2]];
+    [steps addObject:[SKAskSelfTest action:@"the page in the overlay" run:^(SKAskSelfTest *t) {
+        [t check:[t overlayIsShown] && [t displayedWorkPage] == [t pageUnderTest] name:@"figures-page-opens-in-overlay" detail:[NSString stringWithFormat:@"shown=%d displayed %@", [t overlayIsShown], [[t displayedWorkPage] title] ?: @"nil"]];
+        if ([t overlayIsShown])
+            [t checkOverlayShownForPage:[t pageUnderTest] how:@"row click (figures page)"];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"pages-figures-overlay"]];
+    [steps addObject:[SKAskSelfTest action:@"close the overlay; clean up" run:^(SKAskSelfTest *t) {
+        if ([t overlayIsShown])
+            SKSTCallVoid([t windowController], @"hideAskWorkPage", nil);
+        [t newConversationSkippingIfMissing:NO];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    [self addScenario:@"pages-figures" timeout:240.0 steps:steps];
 }
 
 @end

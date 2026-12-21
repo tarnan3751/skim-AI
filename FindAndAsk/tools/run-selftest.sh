@@ -251,6 +251,10 @@ grep -aE ' TOOL-CALLS #| TOOL-ANSWER #' "$REPLAY_LOG" || echo "(no tool rounds w
 grep -aE ' TOOLS #[0-9]+ round=[1-9]' "$REPLAY_LOG" | head -60 || true
 grep -aE '^SKASK-SELFTEST t=[0-9.]+ (TOOLS|STATUS|READ|NOTE) ' "$SELFTEST_LINES" || echo "(no tool lines from the self-test)"
 
+section "Figures on Claude's pages (round 8: what rendered in WKWebView)"
+grep -aE ' FIGURES-SENT #' "$REPLAY_LOG" || echo "(no figures page was sent)"
+grep -aE '^SKASK-SELFTEST t=[0-9.]+ (FIGURE |WARN [^ ]+ FIGURE-NOTE )' "$SELFTEST_LINES" || echo "(no FIGURE lines from the self-test)"
+
 section "Claude's pages (replay server and self-test)"
 grep -aE ' PAGES #| PAGES-SENT #| BEACON | REQ-EXPECT (PASS|FAIL) #[0-9]+ (page instructions|an earlier)' "$REPLAY_LOG" || echo "(no page lines from the replay server)"
 grep -aE '^SKASK-SELFTEST t=[0-9.]+ (PAGES|WORKPAGE|OVERLAY|PANE|HEIGHT|FRACTION|PAINT|SCREEN|TWIN|BARS|TAB|MENU) ' "$SELFTEST_LINES" || echo "(no page lines from the self-test)"
@@ -351,10 +355,12 @@ done
 # window captures, the typeset page, the whole-screen capture, the page
 # images sent to Claude, then the in-app snapshots (which cannot show PDF
 # content or the side pane) as long as there is room
-BUDGET=500000
+# bytes of image files printed (as base64, about 4/3 as many characters);
+# raised from 500,000 in round 8 for the figures page printed whole
+BUDGET=${SKASK_PRINT_BUDGET:-1000000}
 PRINTED=" "
-# the newest features' captures first (the drag range, many pages, tools)
-for F in "$OUT"/screens-small/*-screen-answer-height-*.jpg "$OUT"/screens-small/*-screen-pages-many-*.jpg "$OUT"/screens-small/*-screen-tool-*.jpg "$OUT"/screens-small/*.jpg "$OUT"/snapshots/*-work-page-*.jpg "$OUT"/snapshots/99-*.jpg \
+# the newest features' images first (the figures page, the drag range, many pages, tools)
+for F in "$OUT"/snapshots/*-work-page-figures-*.jpg "$OUT"/screens-small/*-screen-pages-figures-*.jpg "$OUT"/screens-small/*-screen-answer-height-*.jpg "$OUT"/screens-small/*-screen-pages-many-*.jpg "$OUT"/screens-small/*-screen-tool-*.jpg "$OUT"/screens-small/*.jpg "$OUT"/snapshots/*-work-page-*.jpg "$OUT"/snapshots/99-*.jpg \
          "$OUT"/sent/*.jpg "$OUT"/snapshots/[0-9]*.jpg "$OUT"/snapshots/*.png; do
     [ -f "$F" ] || continue
     # the first globs repeat files of the later ones: print each once

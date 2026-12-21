@@ -11,7 +11,7 @@ Runs the bundle in headless Chrome the way the app runs it in WebKit:
 - every request the browser attempts is counted, and a real HTTP server on
   127.0.0.1 stands in for an attacker's beacon.
 
-Usage: python3 run_pagekit_tests.py [--chrome /usr/bin/google-chrome] [--keep-going]
+Usage: python3 run_pagekit_tests.py [--chrome /usr/bin/google-chrome] [--keep-going] [--only NAME]
 Screenshots go to out/.
 """
 
@@ -48,6 +48,7 @@ CONTENT_TYPES = {
     "css": "text/css; charset=utf-8",
     "js": "text/javascript; charset=utf-8",
     "woff2": "font/woff2",
+    "gz": "application/gzip",
 }
 COMPONENT = re.compile(r"^[A-Za-z0-9_.-]+$")
 
@@ -118,7 +119,10 @@ class Beacon:
 # One page in a fresh context, as the app does it.
 
 class PageRun:
-    def __init__(self, browser, *, bypass_csp=False, external="continue", color_scheme="light", scale=2):
+    """overrides: {path: (status, content_type, body)} served instead of the
+    bundle file (a test-only figure module, or a 404). csp: the header policy
+    to send instead of the app's (to play an older WebKit)."""
+    def __init__(self, browser, *, bypass_csp=False, external="continue", color_scheme="light", scale=2, overrides=None, csp=None):
         self.requests = []       # every request the browser attempted
         self.failures = []       # (url, reason) for requests that never completed
         self.refused_navigations = []
@@ -141,6 +145,8 @@ class PageRun:
         self.page.on("websocket", lambda w: self.websockets.append(w.url))
         self.page.on("pageerror", lambda e: self.console.append("pageerror: %s" % e))
         self.external_mode = external
+        self.overrides = overrides or {}
+        self.csp = csp or CSP
         self.context.route("**/*", self._route)
 
     def _route(self, route, request):
@@ -157,12 +163,17 @@ class PageRun:
         if parts.scheme == "https" and parts.hostname == ORIGIN_HOST:
             filename, ctype = bundle_file_for(unquote(parts.path))
             headers = {
-                "Content-Security-Policy": CSP,
+                "Content-Security-Policy": self.csp,
                 "X-Content-Type-Options": "nosniff",
                 "Cache-Control": "no-store",
                 "Access-Control-Allow-Origin": "*",
             }
-            if filename and os.path.isfile(filename):
+            if parts.path in self.overrides:
+                status, otype, body = self.overrides[parts.path]
+                headers["Content-Type"] = otype
+                self.internal.append((parts.path, status))
+                route.fulfill(status=status, headers=headers, body=body)
+            elif filename and os.path.isfile(filename):
                 body = open(filename, "rb").read()
                 headers["Content-Type"] = ctype
                 self.internal.append((parts.path, 200))
@@ -229,11 +240,33 @@ AUDIT_JS = r"""
         problems.push(n + ' on <' + name + '>');
       if (n === 'style' && !inHead && !el.closest('.katex, .katex-error')) {
         if (/url\s*\(/i.test(v)) problems.push('url() in style');
-        if (!/^font-size: [\d.]+px;?$/.test(v.trim())) problems.push('style attribute ' + JSON.stringify(v) + ' on <' + name + '>');
+        // Library HTML (an algorithm): its styles were checked and re-applied through the CSSOM.
+        else if (el.closest('.skp-figure-html')) {
+          if (!/^(?:\s*[a-z-]+:\s*[\w\s#.,%+()-]+;)*\s*$/.test(v)) problems.push('library style ' + JSON.stringify(v) + ' on <' + name + '>');
+        }
+        else if (!/^font-size: [\d.]+px;?$/.test(v.trim())) problems.push('style attribute ' + JSON.stringify(v) + ' on <' + name + '>');
       }
       if (n === 'data-tex' || n === 'data-skp' || n === 'data-skp-inline') problems.push('leftover ' + n);
     }
   }
+  // Figure SVG: no classes left (styles were baked into attributes), every id
+  // prefixed for its figure, every reference resolving inside the same <svg>.
+  for (const svg of root.querySelectorAll('.skp-figure > svg')) {
+    for (const el of [svg, ...svg.querySelectorAll('*')]) {
+      if (el.hasAttribute('class')) problems.push('class left on <' + el.localName + '> in a figure');
+      if (el.id && !/^skp\d+-/.test(el.id)) problems.push('unprefixed id ' + el.id);
+      for (const a of Array.from(el.attributes)) {
+        const refs = [];
+        if ((a.name === 'href' || a.name === 'xlink:href') && a.value.startsWith('#')) refs.push(a.value.slice(1));
+        a.value.replace(/url\(\s*['"]?#([\w.:-]+)['"]?\s*\)/g, (m, id) => refs.push(id));
+        for (const id of refs) {
+          const target = document.getElementById(id);
+          if (!target || target.closest('svg') !== svg) problems.push('reference #' + id + ' leaves its figure');
+        }
+      }
+    }
+  }
+  if (document.querySelector('.skp-stage')) problems.push('a measuring stage was left behind');
   // Anything placed outside the page container came from somewhere else.
   for (const el of document.body.children) if (el !== root) problems.push('stray body child <' + el.localName + '>');
   return problems;
@@ -294,6 +327,7 @@ def render_sample(browser, results, name, title, content, screenshot=None, **kwa
     run.load()
     t0 = time.time()
     out = run.render(title, content)
+    run.last_out = out
     elapsed = time.time() - t0
     height = out["height"]
     geo = run.page.evaluate(GEOMETRY_JS)
@@ -645,51 +679,713 @@ def test_csp_alone(browser, results, beacon):
 
 
 # ---------------------------------------------------------------------------
+# Figures (round 8): Mermaid, Graphviz, Vega-Lite, pseudocode, code, mhchem,
+# footnotes, callouts; the registry, lazy loading, budgets, fallbacks.
+
+# What a page loads before any content is seen, and the fonts KaTeX may ask for.
+BASE_REQUEST = re.compile(r"^/(page\.html|page\.css|page\.js|polyfills\.js|figures/registry\.js|vendor/katex/katex\.min\.(js|css)|"
+                          r"vendor/marked/marked\.umd\.js|vendor/dompurify/purify\.min\.js|vendor/katex/fonts/[\w-]+\.woff2)$")
+LAZY_GROUPS = {
+    "mermaid": re.compile(r"^/(figures/mermaid\.js|vendor/mermaid/)"),
+    "dot": re.compile(r"^/(figures/dot(-worker)?\.js|vendor/viz/)"),
+    "vega-lite": re.compile(r"^/(figures/vega-lite\.js|vendor/vega/)"),
+    "pseudocode": re.compile(r"^/(figures/pseudocode\.(js|css)|vendor/pseudocode/)"),
+    "tikz": re.compile(r"^/(figures/tikz\.js|vendor/tikzjax/)"),
+    "highlight": re.compile(r"^/vendor/highlight/"),
+    "mhchem": re.compile(r"^/vendor/katex/contrib/"),
+}
+
+
+def groups_loaded(run):
+    return sorted({g for p, _ in run.internal for g, rx in LAZY_GROUPS.items() if rx.match(p)})
+
+
+def report_of(out):
+    return out.get("figures") if isinstance(out, dict) else None
+
+
+def check_report(results, label, out, kinds):
+    report = report_of(out)
+    results.check("%s: the report lists every figure in order" % label,
+                  isinstance(report, list) and [r.get("kind") for r in report] == kinds, repr(report))
+    shape_ok = isinstance(report, list) and all(sorted(r) == ["kind", "ms", "note", "ok"] and isinstance(r["ok"], bool) and
+                                                isinstance(r["ms"], int) and r["ms"] >= 0 and isinstance(r["note"], str) for r in report)
+    results.check("%s: report entries are {kind, ok, ms, note}" % label, shape_ok, repr(report))
+    return report or []
+
+
+KIND_SAMPLES = [
+    # sample, title, kinds in the report, selector that must find this many figures, extra lazily loaded groups
+    ("mermaid.md", "Opening a TCP connection", ["mermaid"] * 3, (".skp-figure-mermaid > svg", 3), ["mermaid"]),
+    ("graphviz.md", "Automata and trees", ["dot"] * 2, (".skp-figure-dot > svg", 2), ["dot"]),
+    ("charts.md", "Growth and averages", ["vega-lite"] * 3, (".skp-figure-vega-lite > svg", 3), ["vega-lite"]),
+    ("algorithms.md", "Merge sort", ["pseudocode"] * 2, (".skp-figure-pseudocode .ps-algorithmic", 2), ["pseudocode"]),
+    ("code.md", "One loop, three languages", [], ("pre code.skp-hl", 3), ["highlight"]),
+    ("chemistry.md", "Reactions", [], (".katex .mord", 10), ["mhchem"]),
+    ("notes.md", "Eigenvalues", [], (".skp-callout", 8), []),
+    # The page the app's self-test replays on the Mac: one of each kind, and the two other lazy loads.
+    ("selftest-figures.md", "Figures self-test", ["svg", "mermaid", "dot", "vega-lite", "pseudocode", "tikz"], (".skp-figure > svg", 5),
+     ["mermaid", "dot", "vega-lite", "pseudocode", "tikz", "highlight", "mhchem"]),
+]
+
+
+def test_kind_samples(browser, results):
+    for name, title, kinds, (selector, count), groups in KIND_SAMPLES:
+        label = name[:-3]
+        print(label)
+        run, _ = render_sample(browser, results, label, title, sample(name), screenshot=label + ".png")
+        found = run.page.evaluate("(s) => document.querySelectorAll('#skp-content ' + s).length", selector)
+        results.check("%s: at least %d of %s" % (label, count, selector), found >= count, "found %d" % found)
+        results.check("%s: no figure fell back" % label, run.page.evaluate("() => document.querySelectorAll('.skp-figure-fallback, .skp-figure-error').length") == 0)
+        results.check("%s: loaded exactly the libraries it uses (%s)" % (label, ", ".join(groups) or "none"), groups_loaded(run) == sorted(groups),
+                      repr(groups_loaded(run)))
+        report = check_report(results, label, run.last_out, kinds)
+        results.check("%s: every figure rendered" % label, all(r["ok"] and not r["note"] for r in report), repr(report))
+        run.close()
+
+
+def test_kind_details(browser, results):
+    print("details per kind")
+    # Mermaid: labels are SVG text in the page's face and size; the palette is page.css's.
+    run = PageRun(browser, external="abort")
+    run.load()
+    out = run.render("m", sample("mermaid.md"))
+    info = run.page.evaluate("""() => {
+        const svg = document.querySelector('.skp-figure-mermaid > svg');
+        const texts = Array.from(svg.querySelectorAll('text'));
+        const cs = texts.map(t => getComputedStyle(t));
+        const rect = svg.querySelector('rect[fill="#eef3f9"]');
+        return {fo: document.querySelectorAll('foreignObject').length,
+                sizes: Array.from(new Set(cs.map(c => c.fontSize))),
+                family: cs[0] && cs[0].fontFamily, bodyFamily: getComputedStyle(document.body).fontFamily,
+                accentRect: !!rect, stroke: rect && rect.getAttribute('stroke'),
+                width: parseFloat(svg.getAttribute('width')), shown: svg.getBoundingClientRect().width,
+                text: svg.textContent};
+    }""")
+    results.check("mermaid: no foreignObject (labels are SVG text)", info["fo"] == 0)
+    results.check("mermaid: labels in the page's own typeface", info["family"] == info["bodyFamily"], repr((info["family"], info["bodyFamily"])))
+    results.check("mermaid: label sizes between 10 and 12 px", info["sizes"] and all(10 <= float(x[:-2]) <= 12.5 for x in info["sizes"]), repr(info["sizes"]))
+    results.check("mermaid: nodes filled with the page's accent tint and outlined in its accent", info["accentRect"] and info["stroke"] == "#1f4e8c", repr(info))
+    results.check("mermaid: shown at natural size when it fits", abs(info["width"] - info["shown"]) < 1 and info["shown"] <= 492, repr(info))
+    results.check("mermaid: message text kept", "SYN-ACK, seq = y, ack = x + 1" in info["text"], info["text"][:200])
+    run.close()
+
+    # A left-to-right flowchart far wider than the column is laid out top to bottom instead.
+    wide = "```mermaid\nflowchart LR\n" + "\n".join("    S%d[Stage %d of the pipeline] --> S%d[Stage %d of the pipeline]" % (i, i, i + 1, i + 1) for i in range(7)) + "\n```"
+    run = PageRun(browser, external="abort")
+    run.load()
+    run.render("wide", wide)
+    dims = run.page.evaluate("() => { const s = document.querySelector('.skp-figure-mermaid > svg'); const b = s.getBoundingClientRect(); return [parseFloat(s.getAttribute('width')), b.width, b.height]; }")
+    results.check("mermaid: a wide LR flowchart is turned top to bottom and shown unscaled", dims[0] <= 492 and abs(dims[0] - dims[1]) < 1 and dims[2] > dims[1], repr(dims))
+    run.close()
+
+    # Graphviz: page font, palette, sizes; scaled into the column when wider.
+    run = PageRun(browser, external="abort")
+    run.load()
+    run.render("g", sample("graphviz.md") + "\n\n```dot\ndigraph { rankdir=LR; " + " -> ".join("node%d" % i for i in range(14)) + " }\n```\n")
+    info = run.page.evaluate("""() => {
+        const svgs = Array.from(document.querySelectorAll('.skp-figure-dot > svg'));
+        const t = svgs[0].querySelector('text');
+        const last = svgs[svgs.length - 1];
+        return {family: getComputedStyle(t).fontFamily, bodyFamily: getComputedStyle(document.body).fontFamily, size: t.getAttribute('font-size'),
+                fill: svgs[0].querySelector('ellipse').getAttribute('fill'), doubled: svgs[0].querySelectorAll('ellipse').length,
+                natural: parseFloat(last.getAttribute('width')), shown: last.getBoundingClientRect().width,
+                left: last.getBoundingClientRect().left};
+    }""")
+    results.check("dot: labels in the page's typeface", info["family"] == info["bodyFamily"], repr(info))
+    results.check("dot: default node fill is the page's accent tint", info["fill"] == "#eef3f9", repr(info))
+    results.check("dot: label size 11.5", info["size"] in ("11.50", "11.5"), repr(info["size"]))
+    results.check("dot: a graph wider than the column is scaled down to it, centred", info["natural"] > 492 and abs(info["shown"] - 492) <= 1 and abs(info["left"] - 60) <= 1, repr(info))
+    results.check("dot: laid out in its worker", any(p == "/figures/dot-worker.js" for p, _ in run.internal))
+    run.close()
+
+    # Vega-Lite: vector, page font, palette, interpreter (no eval was needed under the policy).
+    run = PageRun(browser, external="abort")
+    run.load()
+    run.render("v", sample("charts.md"))
+    info = run.page.evaluate("""() => {
+        const svg = document.querySelector('.skp-figure-vega-lite > svg');
+        const strokes = Array.from(svg.querySelectorAll('path[stroke]')).map(p => p.getAttribute('stroke'));
+        return {canvas: document.querySelectorAll('canvas').length, family: svg.querySelector('text').getAttribute('font-family'),
+                series: ['#1f4e8c', '#c0632b', '#3b7a57'].every(c => strokes.includes(c)), text: svg.textContent};
+    }""")
+    results.check("vega-lite: vector output, no canvas in the page", info["canvas"] == 0)
+    results.check("vega-lite: text in the page's typeface", "apple-system" in (info["family"] or ""), repr(info["family"]))
+    results.check("vega-lite: lines drawn in page.css's series colours", info["series"], repr(info))
+    results.check("vega-lite: axis titles and legend present", "input size n" in info["text"] and "n log n" in info["text"], info["text"][:200])
+    results.check("vega-lite: no CSP violation (expressions ran in the interpreter)", not run.csp_violations(), repr(run.csp_violations()[:2]))
+    run.close()
+
+    # pseudocode: KaTeX math inside, MathML dropped, numbered, captioned.
+    run = PageRun(browser, external="abort")
+    run.load()
+    run.render("p", sample("algorithms.md"))
+    info = run.page.evaluate("""() => ({
+        math: document.querySelectorAll('.skp-figure-pseudocode .katex').length,
+        mathml: document.querySelectorAll('.skp-figure-pseudocode math, .skp-figure-pseudocode annotation').length,
+        caption: (document.querySelector('.skp-figure-pseudocode .ps-algorithm.with-caption > .ps-line') || {}).textContent,
+        lines: document.querySelectorAll('.skp-figure-pseudocode .ps-linenum').length,
+        kw: getComputedStyle(document.querySelector('.ps-keyword')).fontWeight,
+        family: getComputedStyle(document.querySelector('.ps-line')).fontFamily, bodyFamily: getComputedStyle(document.body).fontFamily,
+        cssom: document.querySelector('.ps-block').style.marginLeft,
+        text: document.querySelector('.skp-figure-pseudocode').textContent})""")
+    results.check("pseudocode: math typeset by KaTeX", info["math"] >= 10, repr(info["math"]))
+    results.check("pseudocode: no MathML copy of the math left", info["mathml"] == 0)
+    results.check("pseudocode: caption numbered", (info["caption"] or "").strip().startswith("Algorithm 1"), repr(info["caption"]))
+    results.check("pseudocode: lines numbered", info["lines"] >= 15, repr(info["lines"]))
+    results.check("pseudocode: in the page's typeface, keywords bold", info["family"] == info["bodyFamily"] and int(info["kw"]) >= 600, repr(info))
+    results.check("pseudocode: indentation applied through the CSSOM", info["cssom"].endswith("em"), repr(info["cssom"]))
+    results.check("pseudocode: the text of the escaped comment survives", "both halves are sorted now" in info["text"])
+    run.close()
+
+    # Code: classes only, colours from page.css; plain fences stay plain.
+    run = PageRun(browser, external="abort")
+    run.load()
+    run.render("c", sample("code.md"))
+    info = run.page.evaluate("""() => ({
+        blocks: Array.from(document.querySelectorAll('pre > code')).map(c => [c.className, c.querySelectorAll('span').length]),
+        kw: getComputedStyle(document.querySelector('.hljs-keyword')).color,
+        text: Array.from(document.querySelectorAll('pre > code')).map(c => c.textContent)})""")
+    results.check("code: c, x86asm and python coloured", [b[1] > 3 for b in info["blocks"][:3]] == [True] * 3, repr(info["blocks"]))
+    results.check("code: a text fence stays plain", info["blocks"][3][1] == 0, repr(info["blocks"]))
+    results.check("code: keywords in the page's accent", info["kw"] == "rgb(31, 78, 140)", info["kw"])
+    results.check("code: the code itself is unchanged", "total += a[i];" in info["text"][0] and "jecxz done" in info["text"][1], repr(info["text"][:2]))
+    run.close()
+
+    # Chemistry and notes.
+    run = PageRun(browser, external="abort")
+    run.load()
+    run.render("n", sample("chemistry.md") + "\n\n" + sample("notes.md"))
+    info = run.page.evaluate("""() => ({
+        errors: document.querySelectorAll('.katex-error, .katex [style*="color:#a4001d"], .katex .mord[style*="a4001d"]').length,
+        arrows: document.querySelectorAll('.katex .x-arrow, .katex svg').length,
+        callouts: Array.from(document.querySelectorAll('.skp-callout')).map(c => [c.className.replace('skp-callout skp-callout-', ''), c.querySelector('.skp-callout-title').textContent]),
+        unknown: document.querySelectorAll('blockquote').length,
+        refs: Array.from(document.querySelectorAll('.skp-fnref')).map(r => r.textContent),
+        notes: Array.from(document.querySelectorAll('.skp-footnotes li')).map(l => l.textContent.trim().slice(0, 20))})""")
+    results.check("mhchem: \\ce and \\pu typeset without errors", info["errors"] == 0 and info["arrows"] >= 3, repr(info))
+    results.check("callouts: eight kinds, custom titles kept", info["callouts"][:3] == [["definition", "Eigenvector"], ["theorem", "Spectral theorem"], ["example", "Example"]]
+                  and [c[0] for c in info["callouts"][3:]] == ["tip", "note", "important", "warning", "caution"], repr(info["callouts"]))
+    results.check("callouts: an unknown kind stays a quotation", info["unknown"] == 1)
+    results.check("footnotes: numbered in order of reference", info["refs"] == ["1", "2"], repr(info["refs"]))
+    results.check("footnotes: listed at the end, unreferenced ones left out", len(info["notes"]) == 2 and info["notes"][0].startswith("Some books"), repr(info["notes"]))
+    run.close()
+
+
+def test_everything(browser, results):
+    print("everything")
+    run, height = render_sample(browser, results, "everything", "Dijkstra's shortest paths", sample("everything.md"), screenshot="everything.png")
+    report = check_report(results, "everything", run.last_out, ["dot", "pseudocode", "mermaid", "tikz", "vega-lite"])
+    results.check("everything: every figure rendered", all(r["ok"] for r in report), repr(report))
+    results.check("everything: loaded what it uses and nothing else", groups_loaded(run) == ["dot", "highlight", "mermaid", "pseudocode", "tikz", "vega-lite"], repr(groups_loaded(run)))
+    results.check("everything: TikZ text is in its own fonts, loaded before measuring", run.page.evaluate(
+        "() => { const t = document.querySelector('.skp-figure-tikz text'); const fam = t && t.getAttribute('font-family');"
+        " return !!fam && Array.from(document.fonts).some(f => f.family.replace(/\"/g, '') === fam && f.status === 'loaded'); }"))
+    # TeX and KaTeX are both Computer Modern (x-height 0.4306 em): a TikZ label
+    # must come out at the same size as inline math in the text.
+    sizes = run.page.evaluate("""() => {
+        const svg = document.querySelector('.skp-figure-tikz > svg');
+        const t = svg.querySelector('text[font-family^="cmmi"]') || svg.querySelector('text');
+        const scale = svg.getBoundingClientRect().width / parseFloat(svg.getAttribute('viewBox').split(/[\\s,]+/)[2]);
+        const tex = parseFloat(t.getAttribute('font-size')) * scale;
+        const katex = parseFloat(getComputedStyle(document.querySelector('#skp-content > p .katex')).fontSize);
+        return {tex, katex, width: svg.getBoundingClientRect().width, natural: parseFloat(svg.getAttribute('width'))};
+    }""")
+    results.check("everything: TikZ label x-height equals inline math x-height within 1 px",
+                  abs(sizes["tex"] - sizes["katex"]) * 0.4306 <= 1.0, repr(sizes))
+    results.check("everything: the TikZ figure is drawn at the module's own size", abs(sizes["width"] - sizes["natural"]) <= 1, repr(sizes))
+    gaps = run.page.evaluate("""() => {
+        const out = [];
+        for (const f of document.querySelectorAll('#skp-content > .skp-figure')) {
+            const prev = f.previousElementSibling, next = f.nextElementSibling, b = f.getBoundingClientRect();
+            out.push([prev ? b.top - prev.getBoundingClientRect().bottom : null, next ? next.getBoundingClientRect().top - b.bottom : null]);
+        }
+        return out;
+    }""")
+    results.check("everything: every figure has between 10 and 24 px of air above and below",
+                  all((a is None or 10 <= a <= 24) and (b is None or 10 <= b <= 24) for a, b in gaps), repr(gaps))
+    run.close()
+
+
+def test_lazy_loading(browser, results):
+    print("lazy loading")
+    plain = (sample("math.md") + "\n\n" + sample("figures.md") + "\n\n```\nplain code\n```\n\n```text\nmore\n```\n\n"
+             "A note.[^1]\n\n[^1]: Footnote.\n\n> [!NOTE]\n> A callout.\n")
+    run = PageRun(browser, external="abort")
+    run.load()
+    out = run.render("plain", plain)
+    new = [p for p, _ in run.internal if not BASE_REQUEST.match(p)]
+    results.check("lazy: a page with none of the new kinds requests no new file", not new, repr(new))
+    results.check("lazy: its report lists only its svg fences", [r["kind"] for r in report_of(out)] == ["svg"] * 4, repr(report_of(out)))
+    run.close()
+    for content, want in (("```mermaid\nflowchart LR\n  A --> B\n```", ["mermaid"]),
+                          ("```vega-lite\n{\"data\": {\"values\": [{\"a\": 1}]}, \"mark\": \"point\"}\n```", ["vega-lite"]),
+                          ("```dot\ndigraph { a -> b }\n```", ["dot"]),
+                          ("```algorithm\n\\STATE $x \\gets 1$\n```", ["pseudocode"]),
+                          ("```js\nlet x = 1;\n```", ["highlight"]),
+                          ("$\\ce{H2O}$", ["mhchem"])):
+        run = PageRun(browser, external="abort")
+        run.load()
+        run.render("one", content)
+        results.check("lazy: a page with one %s loads only %s" % (want[0], want[0]), groups_loaded(run) == want, repr(groups_loaded(run)))
+        results.check("lazy: %s: each file requested once" % want[0], len([p for p, _ in run.internal]) == len(set(p for p, _ in run.internal)) or
+                      want[0] == "dot", repr([p for p, _ in run.internal]))
+        run.close()
+
+
+# A test-only figure module served in place of figures/tikz.js: it echoes
+# its source as the library's output, so a test controls exactly what the
+# sanitizer receives; "HANG" never settles (and records cancel), "THROW:x"
+# rejects with x.
+STUB_MODULE = b"""(function () {
+    window.SKPageKitFigures.define({
+        kind: 'tikz', aliases: [], scripts: [], styles: [], budget: 1500,
+        render: function (source, env) {
+            window.__stubEnv = env;
+            if (source.indexOf('HANG') === 0) return new Promise(function () {});
+            if (source.indexOf('THROW:') === 0) return Promise.reject(new Error(source.slice(6).trim()));
+            if (source.indexOf('HTML:') === 0) return Promise.resolve({ html: source.slice(5) });
+            return Promise.resolve({ svg: source });
+        },
+        cancel: function () { window.__stubCancelled = (window.__stubCancelled || 0) + 1; }
+    });
+})();"""
+STUB = {"/figures/tikz.js": (200, "text/javascript; charset=utf-8", STUB_MODULE)}
+
+
+def library_svg_sample(B):
+    return ('<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 200 100" width="100%" height="100%" class="lib">\n'
+            "<style>@import url(" + B + "/beacon?import); @font-face { font-family: x; src: url(" + B + "/beacon?font) }\n"
+            ".a { fill: url(#g) } #root .b { stroke: #123456 } .b { stroke: #ff0000; stroke-width: 2 } .c { fill: blue !important }\n"
+            "text { font-family: cmr10; font-size: 9px } .d { fill: url(" + B + "/beacon?css) } @media print { .a { fill: red } }\n"
+            ".e:hover { fill: red } .f { fill: var(--x) } .g::before { fill: red } @keyframes k { from { opacity: 0 } }</style>\n"
+            '<defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient>'
+            '<marker id="m"><path d="M0,0L5,5"/></marker><clipPath id="cp"><rect width="10" height="10"/></clipPath></defs>\n'
+            '<g id="root"><rect class="a" id="ra" width="10" height="10"/><path class="b" id="pb" d="M0,0L9,9" marker-end="url(#m)" clip-path="url(#cp)"/>'
+            '<rect class="c" id="rc" style="fill: green" width="5" height="5"/>'
+            '<use id="u1" href="#m"/><use id="u2" href="' + B + '/beacon?use#m"/><use id="u3" xlink:href="#nowhere"/>'
+            '<text id="pua" x="1" y="9">\ue000\ue001\ue0ff</text>'
+            '<rect class="d" id="rd" fill="url(' + B + '/beacon?fill)" width="1" height="1"/>'
+            '<rect class="e f g" id="re" fill="#00ff00" width="1" height="1"/>'
+            '<image href="' + B + '/beacon?img" width="5" height="5"/><foreignObject><div>fo</div></foreignObject>'
+            '<a href="javascript:window.__pwned=1"><text>link</text></a><script>window.__pwned=1</script>'
+            '<rect onclick="window.__pwned=1" filter="url(' + B + '/beacon?filter#f)" width="1" height="1"/></g></svg>')
+
+
+def test_library_svg_profile(browser, results, beacon):
+    print("library svg profile")
+    beacon.hits.clear()
+    svg = library_svg_sample(beacon.url)
+    run = PageRun(browser, external="continue", overrides=STUB)
+    run.load()
+    out = run.render("profile", "```tikz\n" + svg + "\n```\n\n```tikz\n" + svg + "\n```\n\nAfter.")
+    report = check_report(results, "profile", out, ["tikz", "tikz"])
+    results.check("profile: both figures placed", all(r["ok"] for r in report), repr(report))
+    info = run.page.evaluate("""() => {
+        const svgs = Array.from(document.querySelectorAll('.skp-figure-tikz > svg'));
+        const q = (svg, id) => svg.querySelector('[id$="-' + id + '"]');
+        return svgs.map(svg => ({
+            fillA: q(svg, 'ra').getAttribute('fill'), grad: q(svg, 'g') && q(svg, 'g').id,
+            strokeB: q(svg, 'pb').getAttribute('stroke'), widthB: q(svg, 'pb').getAttribute('stroke-width'),
+            marker: q(svg, 'pb').getAttribute('marker-end'), markerId: q(svg, 'm') && q(svg, 'm').id,
+            clip: q(svg, 'pb').getAttribute('clip-path'),
+            fillC: q(svg, 'rc').getAttribute('fill'),
+            u1: q(svg, 'u1').getAttribute('href'), u2: q(svg, 'u2').getAttribute('href'), u3: q(svg, 'u3').getAttribute('xlink:href'),
+            pua: q(svg, 'pua').textContent, puaFont: q(svg, 'pua').getAttribute('font-family'), puaSize: q(svg, 'pua').getAttribute('font-size'),
+            fillD: q(svg, 'rd').getAttribute('fill'), fillE: q(svg, 're').getAttribute('fill'),
+            width: svg.getAttribute('width'), height: svg.getAttribute('height'),
+            classes: svg.querySelectorAll('[class]').length + (svg.hasAttribute('class') ? 1 : 0),
+            banned: svg.querySelectorAll('image, foreignObject, a, script, style').length,
+        }));
+    }""")
+    a, b = info
+    results.check("profile: style rules with classes applied (url(#) follows the prefix)", a["fillA"] == "url(#%s)" % a["grad"] and a["grad"].endswith("-g"), repr(a))
+    results.check("profile: specificity wins over order", a["strokeB"] == "#123456" and a["widthB"] == "2", repr(a))
+    results.check("profile: !important beats an inline style", a["fillC"] == "blue", repr(a))
+    results.check("profile: marker and clip-path references stay in the figure", a["marker"] == "url(#%s)" % a["markerId"] and a["clip"].startswith("url(#skp"), repr(a))
+    results.check("profile: two figures with the same ids keep their own references", a["grad"] != b["grad"] and b["fillA"] == "url(#%s)" % b["grad"], repr((a["grad"], b["grad"])))
+    results.check("profile: a local href is kept, an external or dangling one removed", a["u1"] == "#" + a["markerId"] and a["u2"] is None and a["u3"] is None, repr(a))
+    results.check("profile: Private Use Area text survives untouched", a["pua"] == "\ue000\ue001\ue0ff" and a["puaFont"] == "cmr10" and a["puaSize"] == "9px", repr(a))
+    results.check("profile: external url() in a rule or an attribute does not survive", a["fillD"] in (None, "none") and "beacon" not in repr(a), repr(a["fillD"]))
+    results.check("profile: :hover, var() and ::before rules ignored", a["fillE"] == "#00ff00", repr(a["fillE"]))
+    results.check("profile: natural size from the viewBox, not 100%", a["width"] == "200" and a["height"] == "100", repr((a["width"], a["height"])))
+    run2 = PageRun(browser, external="abort", overrides=STUB)
+    run2.load()
+    run2.render("px", "```tikz\n<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 50' width='128.8' height='64.4'><rect width='10' height='10'/></svg>\n```\n\n"
+                "```tikz\n<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 100' width='800px' height='200px'><rect width='10' height='10'/></svg>\n```\n\n"
+                "```tikz\n<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 50' width='100pt' height='50pt'><rect width='10' height='10'/></svg>\n```")
+    dims = run2.page.evaluate("() => Array.from(document.querySelectorAll('.skp-figure-tikz > svg')).map(s => { const b = s.getBoundingClientRect(); return [Math.round(b.width * 10) / 10, Math.round(b.height * 10) / 10]; })")
+    results.check("profile: a module's px width and height are its natural size; wider ones scale to the column; other units use the viewBox",
+                  dims == [[128.8, 64.4], [492, 123], [100, 50]], repr(dims))
+    run2.close()
+    results.check("profile: no classes and no banned elements left", a["classes"] == 0 and a["banned"] == 0, repr(a))
+    env = run.page.evaluate("() => window.__stubEnv")
+    results.check("profile: env carries column, fonts and the page.css palette",
+                  env["columnWidth"] == 492 and env["fontSize"] == 11.5 and "apple-system" in env["fontFamily"] and "monospace" in env["monoFamily"]
+                  and env["palette"]["accent"] == "#1f4e8c" and len(env["palette"]["series"]) == 6, repr(env))
+    assert_clean(results, run, beacon, "profile")
+    run.close()
+
+    # Library HTML: styles checked and applied through the CSSOM, nothing else.
+    beacon.hits.clear()
+    html = ('<div class="ps-root" style="margin-left: 1em; background: url(%s/beacon?bg); position: fixed; color: red">'
+            '<span style="height: 2em; vertical-align: -0.5em" onclick="window.__pwned=1">x</span>'
+            '<math><mi>leak</mi></math><img src="%s/beacon?img"><a href="javascript:window.__pwned=1">link</a>'
+            '<span data-skp-css=\'[["background-image","url(%s/beacon?spoof)"],["color","green"]]\'>y</span>'
+            '<style>body{display:none}</style><script>window.__pwned=1</script></div>' % (beacon.url, beacon.url, beacon.url))
+    run = PageRun(browser, external="continue", overrides=STUB)
+    run.load()
+    run.render("html", "```tikz\nHTML:" + html + "\n```")
+    info = run.page.evaluate("""() => {
+        const f = document.querySelector('.skp-figure-tikz');
+        return {root: f.querySelector('.ps-root').getAttribute('style'), span: f.querySelector('span').getAttribute('style'),
+                spoof: f.querySelectorAll('span')[1].getAttribute('style'), text: f.textContent,
+                banned: f.querySelectorAll('math, img, a, style, script').length};
+    }""")
+    results.check("library html: allowed declarations kept, url()/unknown ones dropped",
+                  info["root"] == "margin-left: 1em; position: fixed; color: red;" or ("margin-left: 1em" in (info["root"] or "") and "url" not in (info["root"] or "")), repr(info))
+    results.check("library html: a smuggled data-skp-css is checked again", "url" not in (info["spoof"] or "") and "green" in (info["spoof"] or ""), repr(info["spoof"]))
+    results.check("library html: no MathML text, links, images, styles or scripts", info["banned"] == 0 and "leak" not in info["text"], repr(info))
+    assert_clean(results, run, beacon, "library html")
+    run.close()
+
+
+def fallback_of(run):
+    return run.page.evaluate("""() => Array.from(document.querySelectorAll('.skp-figure-fallback')).map(f => ({
+        note: f.querySelector('.skp-figure-note').textContent, source: f.querySelector('pre code').textContent}))""")
+
+
+def test_fallbacks(browser, results):
+    print("fallbacks")
+    broken = [
+        ("mermaid", "flowchart TD\n    A --> \n    B -->> {{", "there is an error in it", "Mermaid:"),
+        ("dot", "digraph { a -> }", "there is an error in it", "Graphviz:"),
+        ("vega-lite", '{"mark": "line", "data": ', "there is an error in it", "not valid JSON"),
+        ("vega-lite", '{"data": {"url": "data/cars.json"}, "mark": "point"}', "there is an error in it", "must be inline"),
+        ("pseudocode", "\\begin{algorithmic}\n\\IF{$x$}\n\\STATE y\n\\end{algorithmic}", "there is an error in it", "pseudocode:"),
+    ]
+    content = "Before.\n\n" + "\n\n".join("```%s\n%s\n```" % (k, src) for k, src, _, _ in broken) + "\n\nAfter."
+    run, _ = render_sample(browser, results, "fallback", "Broken figures", content, screenshot="fallback.png")
+    report = check_report(results, "fallback", run.last_out, [k for k, _, _, _ in broken])
+    shown = fallback_of(run)
+    results.check("fallback: every broken figure became a note and its source", len(shown) == len(broken), repr(shown))
+    for (kind, src, reason, note), entry, r in zip(broken, shown, report):
+        results.check("fallback: %s: the note is quiet and says why (%s)" % (kind, reason), reason in entry["note"] and entry["note"].endswith("Its source:"), entry["note"])
+        results.check("fallback: %s: the source is shown verbatim" % kind, entry["source"] == src, repr(entry["source"]))
+        results.check("fallback: %s: the report says what failed: %s" % (kind, note), not r["ok"] and note in r["note"], repr(r))
+    text = run.page.evaluate("() => document.getElementById('skp-content').innerText")
+    results.check("fallback: the rest of the page is typeset", text.startswith("Before.") and text.rstrip().endswith("After."), text[-60:])
+    run.close()
+
+    # A module or library that is not in the bundle (the TikZ folder removed).
+    run = PageRun(browser, external="abort", overrides={"/figures/tikz.js": (404, "text/plain; charset=utf-8", b"")})
+    run.load()
+    out = run.render("missing", "```tikz\n\\begin{tikzpicture}\\draw (0,0) -- (1,1);\\end{tikzpicture}\n```\n\nAfter.")
+    r = (report_of(out) or [{}])[0]
+    results.check("fallback: a missing module falls back and says so", r.get("ok") is False and "could not load figures/tikz.js" in r.get("note", ""), repr(r))
+    results.check("fallback: ... with the reader's note", "did not load" in (fallback_of(run) or [{"note": ""}])[0]["note"], repr(fallback_of(run)))
+    run.close()
+
+    # A library that rejects (TeX error, say): its message goes to the report only.
+    run = PageRun(browser, external="abort", overrides=STUB)
+    run.load()
+    out = run.render("reject", "```tikz\nTHROW:TeX error: Undefined control sequence \\foo <b>x</b>\n```")
+    r = report_of(out)[0]
+    results.check("fallback: a rejected render keeps its message in the report", r["note"] == "TeX error: Undefined control sequence \\foo <b>x</b>", repr(r))
+    results.check("fallback: ... and never shows it to the reader as HTML", run.page.evaluate("() => document.querySelectorAll('.skp-figure-fallback b').length") == 0)
+    run.close()
+
+    # Too long, and too many.
+    run = PageRun(browser, external="abort", scale=1)
+    run.load()
+    out = run.render("limits", "```mermaid\nflowchart TD\n" + "    A --> B\n" * 3000 + "```\n\n" + "\n\n".join("```algorithm\n\\STATE $x_{%d}$\n```" % i for i in range(13)))
+    report = report_of(out)
+    results.check("limits: a figure source over 30,000 characters falls back", not report[0]["ok"] and "limit is 30000" in report[0]["note"], repr(report[0]))
+    # the oversized one counts too: 14 figures, the 13th and 14th fall back
+    results.check("limits: 12 figures per page, the rest fall back", [r["ok"] for r in report[1:]] == [True] * 11 + [False] * 2 and "more than 12" in report[-1]["note"], repr(report[-3:]))
+    results.check("limits: a long source is shown cut", "more characters" in fallback_of(run)[0]["source"])
+    run.close()
+
+
+def test_budgets(browser, results):
+    print("budgets")
+    run = PageRun(browser, external="abort", overrides=STUB)
+    run.load()
+    t0 = time.time()
+    out = run.render("hang", "Before.\n\n```tikz\nHANG\n```\n\n```tikz\n<svg viewBox='0 0 10 10'><rect width='5' height='5'/></svg>\n```\n\nAfter.")
+    elapsed = time.time() - t0
+    report = report_of(out)
+    results.check("budget: a figure that never finishes is stopped at its budget", report[0]["ok"] is False and report[0]["note"] == "timed out after 1.5 s"
+                  and 1.4 < elapsed < 4, "%r in %.1f s" % (report[0], elapsed))
+    results.check("budget: cancel() was called", run.page.evaluate("() => window.__stubCancelled") == 1)
+    results.check("budget: the next figure still renders", report[1]["ok"] is True, repr(report[1]))
+    results.check("budget: the reader sees it took too long", "it took too long" in fallback_of(run)[0]["note"])
+    run.close()
+
+    # The real thing: a Graphviz layout that runs past 8 s is stopped by
+    # terminating its worker; the next graph gets a fresh one.
+    edges = set()
+    import random
+    rnd = random.Random(1)
+    while len(edges) < 1500:
+        a, b = rnd.randrange(120), rnd.randrange(120)
+        if a != b:
+            edges.add((a, b))
+    dense = "digraph G {\n" + "\n".join("n%d -> n%d;" % e for e in sorted(edges)) + "\n}"
+    run = PageRun(browser, external="abort", scale=1)
+    run.load()
+    t0 = time.time()
+    out = run.render("dense", "```dot\n" + dense + "\n```\n\n```dot\ndigraph { a -> b }\n```")
+    elapsed = time.time() - t0
+    report = report_of(out)
+    results.check("budget: a Graphviz layout past 8 s is stopped", report[0]["ok"] is False and report[0]["note"] == "timed out after 8 s" and elapsed < 12,
+                  "%r in %.1f s" % (report[0], elapsed))
+    results.check("budget: the next graph renders in a fresh worker", report[1]["ok"] is True and
+                  len([p for p, _ in run.internal if p == "/figures/dot-worker.js"]) == 2, repr((report[1], run.internal)))
+    # A terminated worker that was inside WebAssembly takes Chrome a moment or two to stop.
+    for _ in range(25):
+        if not run.page.workers:
+            break
+        run.page.wait_for_timeout(200)
+    results.check("budget: no worker left running once the page is done", len(run.page.workers) == 0, repr(run.page.workers))
+    run.close()
+
+
+def test_old_webkit(browser, results):
+    print("older WebKit")
+    # No WebAssembly under the policy (a WebKit that does not know 'wasm-unsafe-eval').
+    no_wasm = CSP.replace(" 'wasm-unsafe-eval'", "")
+    run = PageRun(browser, external="abort", csp=no_wasm)
+    run.load()
+    out = run.render("no wasm", "```dot\ndigraph { a -> b }\n```\n\n```mermaid\nflowchart LR\n  A --> B\n```")
+    report = report_of(out)
+    results.check("old webkit: without WebAssembly Graphviz falls back and says why", report[0]["ok"] is False and "WebAssembly refused" in report[0]["note"], repr(report[0]))
+    results.check("old webkit: ... and the rest of the page is unaffected", report[1]["ok"] is True, repr(report[1]))
+    run.close()
+    # Workers refused: Graphviz lays out on the main thread and the report says so.
+    no_workers = CSP.replace("worker-src 'self' skim-pagekit:", "worker-src 'none'")
+    run = PageRun(browser, external="abort", csp=no_workers)
+    run.load()
+    out = run.render("no workers", "```dot\ndigraph { a -> b }\n```\n\n```dot\ndigraph { c -> d }\n```")
+    report = report_of(out)
+    results.check("old webkit: without workers Graphviz runs on the main thread", all(r["ok"] for r in report) and
+                  report[0]["note"].startswith("laid out on the main thread: worker could not start"), repr(report))
+    run.close()
+
+
+def test_registry(browser, results):
+    print("registry")
+    run = PageRun(browser, external="abort")
+    run.load()
+    info = run.page.evaluate("""() => {
+        const F = window.SKPageKitFigures;
+        const spoof = F.define({kind: 'mermaid', render: () => Promise.resolve({svg: '<svg/>'})});
+        let replaced = true;
+        try { window.SKPageKitFigures = null; } catch (e) {}
+        try { F.define = null; } catch (e) {}
+        replaced = window.SKPageKitFigures !== F || typeof F.define !== 'function';
+        return {spoof, replaced, frozen: Object.isFrozen(F), kinds: F.kinds(), alias: [F.kindFor('graphviz'), F.kindFor('VegaLite'), F.kindFor('algorithm'), F.kindFor('svg'), F.kindFor('python')],
+                problems: F.problems()};
+    }""")
+    results.check("registry: define() from outside figures/<kind>.js is refused", info["spoof"] is False and any("must be defined by figures/mermaid.js" in p for p in info["problems"]), repr(info))
+    results.check("registry: frozen and not replaceable", info["frozen"] and not info["replaced"], repr(info))
+    results.check("registry: kinds and aliases", sorted(info["kinds"]) == sorted(["mermaid", "dot", "vega-lite", "pseudocode", "tikz", "graphviz", "vegalite", "algorithm"])
+                  and info["alias"] == ["dot", "vega-lite", "pseudocode", None, None], repr(info))
+    run.close()
+    # A module asking for files outside the bundle is refused at define().
+    bad = b"""(function () { window.__ok = window.SKPageKitFigures.define({kind: 'tikz', scripts: ['../page.js'], render: function () {}}); })();"""
+    run = PageRun(browser, external="abort", overrides={"/figures/tikz.js": (200, "text/javascript; charset=utf-8", bad)})
+    run.load()
+    out = run.render("bad module", "```tikz\nx\n```")
+    r = report_of(out)[0]
+    results.check("registry: a module whose scripts leave the bundle is not defined", run.page.evaluate("() => window.__ok") is False and
+                  not r["ok"] and "not a bundle path" in r["note"], repr(r))
+    run.close()
+
+
+def hostile_figure_samples(B):
+    return [
+        ("mermaid-directives", "```mermaid\n%%{init: {\"securityLevel\": \"loose\", \"htmlLabels\": true, \"flowchart\": {\"htmlLabels\": true}, "
+                               "\"themeCSS\": \"body { display: none }\", \"theme\": \"dark\"}}%%\n"
+                               "---\nconfig:\n  securityLevel: loose\n  htmlLabels: true\n  themeCSS: \"#skp-page { display: none }\"\n---\n"
+                               "flowchart TD\n  A[\"<b onmouseover='window.__pwned=1'>bold</b>\"] --> B[\"<div style='background:red'>x</div>\"]\n"
+                               "  classDef hot fill:#f00,stroke:#00f,stroke-width:4px\n  class A hot\n  style B fill:#ff0\n  linkStyle 0 stroke:#0f0\n```"),
+        ("mermaid-links", "```mermaid\nflowchart TD\n  A --> B\n  click A \"javascript:window.__pwned=1\"\n  click B href \"%s/beacon?click\"\n"
+                          "  C@{ img: \"%s/beacon?img\", label: \"x\" }\n```\n\n"
+                          "```mermaid\nsequenceDiagram\n  Alice->>Bob: hi\n  link Alice: Home @ %s/beacon?link\n```\n\n"
+                          "```mermaid\nflowchart LR\n  A[\"<img src=x onerror=window.__pwned=1>\"] --> B[\"<script>window.__pwned=1</script>\"]\n```\n\n"
+                          "```mermaid\nmindmap\n  root((Topic))\n    A::icon(fa fa-book)\n    B\n```\n\n"
+                          "```mermaid\narchitecture-beta\n  service db(database)[Database]\n  service web(server)[Web]\n  db:L -- R:web\n```" % (B, B, B)),
+        ("dot", "```dot\ndigraph G {\n  stylesheet=\"%s/beacon?css\"; fontname=\"url(%s/beacon?font)\";\n"
+                "  a [URL=\"javascript:window.__pwned=1\", href=\"%s/beacon?href\", tooltip=\"<script>window.__pwned=1</script>\"];\n"
+                "  b [image=\"%s/beacon?image\", label=<<IMG SRC=\"%s/beacon?htmlimg\"/>x>];\n"
+                "  c [label=\"<img src=x onerror=window.__pwned=1>\", style=\"filled\", fillcolor=\"url(%s/beacon?fill)\"];\n"
+                "  a -> b [URL=\"%s/beacon?edge\"]; b -> c;\n}\n```" % (B, B, B, B, B, B, B)),
+        ("vega-lite", "```vega-lite\n{\"data\": {\"url\": \"%s/beacon?data\"}, \"mark\": \"point\"}\n```\n\n"
+                      "```vega-lite\n{\"data\": {\"values\": [{\"a\": 1, \"u\": \"%s/beacon?img\"}]}, \"mark\": \"image\", \"encoding\": {\"url\": {\"field\": \"u\"}}}\n```\n\n"
+                      "```vega-lite\n{\"data\": {\"values\": [{\"a\": 1}]}, \"mark\": \"point\", \"encoding\": {\"href\": {\"value\": \"javascript:window.__pwned=1\"}}}\n```\n\n"
+                      "```vega-lite\n{\"data\": {\"values\": [{\"a\": 1}]}, \"transform\": [{\"calculate\": \"constructor.constructor('window.__pwned=1')()\", \"as\": \"b\"}], \"mark\": \"point\"}\n```\n\n"
+                      "```vega-lite\n{\"data\": {\"values\": [{\"a\": 1}]}, \"transform\": [{\"filter\": \"window.__pwned = 1\"}], \"mark\": \"point\"}\n```\n\n"
+                      "```vega-lite\n{\"data\": {\"sequence\": {\"start\": 0, \"stop\": 1e9}}, \"mark\": \"point\"}\n```\n\n"
+                      "```vega-lite\n{\"$schema\": \"%s/beacon?schema\", \"title\": \"<img src=x onerror=window.__pwned=1>\", \"data\": {\"values\": [{\"a\": 1}]}, "
+                      "\"mark\": \"text\", \"encoding\": {\"text\": {\"value\": \"<script>window.__pwned=1</script>\"}}, \"config\": {\"font\": \"url(%s/beacon?font)\"}}\n```" % (B, B, B, B)),
+        ("pseudocode", "```pseudocode\n\\begin{algorithmic}\n\\STATE $\\href{javascript:window.__pwned=1}{x}$ and $\\url{%s/beacon?url}$ "
+                       "and $\\includegraphics{%s/beacon?pg}$\n\\STATE <img src=x onerror=window.__pwned=1> \\textsc{<script>window.__pwned=1</script>}\n"
+                       "\\STATE $\\htmlStyle{background:url(%s/beacon?st)}{y}$\n\\end{algorithmic}\n```" % (B, B, B)),
+        ("code-and-notes", "```html\n<img src=x onerror=window.__pwned=1><script>window.__pwned=1</script><a href=\"%s/beacon?a\">a</a>\n```\n\n"
+                           "```javascript\nfetch('%s/beacon?js'); window.__pwned = 1;\n```\n\n"
+                           "$\\ce{\\href{javascript:window.__pwned=1}{x} -> <img src=x onerror=window.__pwned=1>}$\n\n"
+                           "> [!NOTE] <img src=x onerror=window.__pwned=1>\n> <script>window.__pwned=1</script>\n\n"
+                           "Ref.[^x]\n\n[^x]: <iframe src=\"%s/beacon?fn\"></iframe> <img src=\"%s/beacon?fnimg\">" % (B, B, B, B)),
+    ]
+
+
+def test_hostile_figures(browser, results, beacon):
+    for mode, kwargs in (("full", {}), ("sanitizer-only", {"bypass_csp": True})):
+        print("hostile figures (%s)" % mode)
+        for name, content in hostile_figure_samples(beacon.url):
+            beacon.hits.clear()
+            run = PageRun(browser, external="continue", scale=1, **kwargs)
+            run.load()
+            try:
+                out = run.render("Hostile: %s" % name, content)
+                ok = isinstance(out, dict) and out.get("height", 0) > 0
+            except Exception as e:
+                ok, out = False, str(e)
+            results.check("%s/%s: rendered" % (mode, name), ok, repr(out)[:200])
+            assert_clean(results, run, beacon, "%s/%s" % (mode, name))
+            if name == "mermaid-directives":
+                info = run.page.evaluate("""() => ({fo: document.querySelectorAll('foreignObject').length,
+                    text: (document.querySelector('.skp-figure-mermaid') || {}).textContent || '',
+                    visible: getComputedStyle(document.getElementById('skp-page')).display,
+                    fill: (document.querySelector('.skp-figure-mermaid rect[fill="rgb(255, 0, 0)"], .skp-figure-mermaid rect[fill="#f00"]') ? 'red' : '')})""")
+                results.check("%s/%s: directives and front-matter config ignored (no HTML labels, page visible)" % (mode, name),
+                              info["fo"] == 0 and info["visible"] != "none" and "bold" in info["text"], repr(info))
+                results.check("%s/%s: classDef colours (plain values) still apply" % (mode, name), info["fill"] == "red", repr(info))
+            if name == "vega-lite":
+                notes = [r["note"] for r in report_of(out)]
+                results.check("%s/%s: URL data, image marks, links and runaway sequences refused; expressions cannot reach globals" % (mode, name),
+                              [r["ok"] for r in report_of(out)] == [False, False, False, False, False, False, True], repr(notes))
+            if mode == "full" and name in ("mermaid-links", "vega-lite"):
+                run.page.screenshot(path=os.path.join(OUT, "hostile-%s.png" % name),
+                                    clip={"x": 0, "y": 0, "width": PAGE_WIDTH, "height": min(out["height"] if isinstance(out, dict) else 400, 2400)})
+            run.close()
+
+
+# ---------------------------------------------------------------------------
 # Bundle
+
+EXPECTED_CSP = ("default-src 'none'; script-src 'self' skim-pagekit: 'wasm-unsafe-eval'; style-src 'self' skim-pagekit: 'unsafe-inline'; "
+                "font-src 'self' skim-pagekit:; img-src 'none'; connect-src 'self' skim-pagekit:; media-src 'none'; object-src 'none'; "
+                "frame-src 'none'; child-src 'none'; worker-src 'self' skim-pagekit:; manifest-src 'none'; form-action 'none'; base-uri 'none'")
+
+# What every page loads (page.html's own files): must stay small, a page without
+# figures pays only this. Then a ceiling per lazily loaded folder, so a vendor
+# update that balloons is noticed.
+CORE_FILES = ["page.html", "page.css", "page.js", "polyfills.js", "figures/registry.js", "vendor/katex/katex.min.js",
+              "vendor/katex/katex.min.css", "vendor/marked/marked.umd.js", "vendor/dompurify/purify.min.js"]
+FOLDER_CEILINGS = {          # bytes
+    "vendor/katex": 1_200_000,           # with its fonts and mhchem
+    "vendor/marked": 100_000,
+    "vendor/dompurify": 100_000,
+    "vendor/mermaid": 6_500_000,
+    "vendor/viz": 1_500_000,
+    "vendor/vega": 900_000,
+    "vendor/pseudocode": 60_000,
+    "vendor/highlight": 260_000,
+    "vendor/tikzjax": 12_000_000,        # the TikZ owner's; see its own tests
+    "figures": 150_000,
+}
+
+
+def objc_content_types():
+    source = open(TYPESETTER_M, encoding="utf-8").read()
+    m = re.search(r"contentTypes = @\{(.*?)\};", source, re.S)
+    return dict(re.findall(r'@"(\w+)": @"([^"]+)"', m.group(1))) if m else {}
+
 
 def test_bundle(results):
     print("bundle")
     results.check("bundle: page.html <meta> policy equals the header in SKAskPageTypesetter.m", meta_csp() == CSP, "\n meta: %s\n objc: %s" % (meta_csp(), CSP))
-    total, served, unserved = 0, [], []
+    results.check("bundle: the policy is the round-8 policy, exactly", CSP == EXPECTED_CSP, "\n got:  %s\n want: %s" % (CSP, EXPECTED_CSP))
+    results.check("bundle: no eval, no inline script, no images, no frames, no external origin in the policy",
+                  "'unsafe-eval'" not in CSP and "script-src 'self' skim-pagekit: 'wasm-unsafe-eval';" in CSP and "img-src 'none'" in CSP
+                  and "frame-src 'none'" in CSP and not re.search(r"https?:|\*|data:|blob:", CSP))
+    results.check("bundle: the harness serves the same file types as the scheme handler", objc_content_types() == CONTENT_TYPES,
+                  "%r vs %r" % (objc_content_types(), CONTENT_TYPES))
+    total, served, unserved, sizes = 0, [], [], {}
     for root, dirs, files in os.walk(PAGEKIT):
         for f in files:
             full = os.path.join(root, f)
-            total += os.path.getsize(full)
-            rel = "/" + os.path.relpath(full, PAGEKIT).replace(os.sep, "/")
-            (served if bundle_file_for(rel)[0] else unserved).append(rel)
-    results.check("bundle: under 2 MB", total < 2 * 1024 * 1024, "%d bytes" % total)
+            size = os.path.getsize(full)
+            total += size
+            rel = os.path.relpath(full, PAGEKIT).replace(os.sep, "/")
+            sizes[rel] = size
+            (served if bundle_file_for("/" + rel)[0] else unserved).append("/" + rel)
+    core = sum(sizes.get(f, 0) for f in CORE_FILES) + sum(v for k, v in sizes.items() if k.startswith("vendor/katex/fonts/"))
+    results.check("bundle: what every page may load (page, KaTeX with fonts, marked, DOMPurify, registry) is under 1.5 MB", core < 1_500_000, "%d bytes" % core)
+    for folder, ceiling in FOLDER_CEILINGS.items():
+        size = sum(v for k, v in sizes.items() if k.startswith(folder + "/"))
+        results.check("bundle: %s under %.1f MB" % (folder, ceiling / 1e6), size < ceiling, "%d bytes" % size)
+    known = ["page.html", "page.css", "page.js", "polyfills.js"] + list(FOLDER_CEILINGS) + ["vendor/VERSIONS"]
+    stray = [k for k in sizes if not any(k == p or k.startswith(p + "/") for p in known)]
+    results.check("bundle: every file belongs to a known folder", not stray, repr(stray))
     results.check("bundle: only licences and VERSIONS are not servable", all(re.search(r"/(LICENSE[^/]*|VERSIONS)$", u) for u in unserved), repr(unserved))
     results.check("bundle: fonts are woff2 only", not [s for s in served if re.search(r"\.(woff|ttf|otf|eot)$", s)])
+    for f in ["vendor/mermaid/mermaid.min.js", "vendor/viz/viz-global.js", "vendor/vega/vega.min.js", "vendor/vega/vega-lite.min.js",
+              "vendor/vega/vega-interpreter.js", "vendor/pseudocode/pseudocode.min.js", "vendor/highlight/highlight.min.js",
+              "vendor/katex/contrib/mhchem.min.js"]:
+        results.check("bundle: %s present" % f, f in sizes)
+    for folder in ["vendor/mermaid", "vendor/viz", "vendor/vega", "vendor/pseudocode", "vendor/highlight", "vendor/katex", "vendor/marked", "vendor/dompurify"]:
+        results.check("bundle: %s carries its licence" % folder, any(k.startswith(folder + "/LICENSE") for k in sizes))
+    versions = open(os.path.join(PAGEKIT, "vendor", "VERSIONS"), encoding="utf-8").read()
+    for name in ["mermaid 12.4.1", "@viz-js/viz 3.31.0", "vega 6.4.0", "vega-lite 6.5.0", "vega-interpreter 2.3.2", "pseudocode 2.4.1",
+                 "@highlightjs/cdn-assets 11.12.0", "katex 0.19.1"]:
+        results.check("bundle: VERSIONS records %s" % name, name in versions)
     css = open(os.path.join(PAGEKIT, "vendor", "katex", "katex.min.css"), encoding="utf-8").read()
     missing = [u for u in re.findall(r"url\(([^)]+)\)", css) if not os.path.isfile(os.path.join(PAGEKIT, "vendor", "katex", u.strip("'\"")))]
     results.check("bundle: every font KaTeX's CSS names is in the bundle", not missing, repr(missing))
     for path in ("/../SKAskPageTypesetter.m", "/vendor/../page.html", "/.hidden.js", "/vendor/katex/LICENSE", "/page.html.", "/a%00.js"):
         results.check("bundle: scheme rules refuse %s" % path, bundle_file_for(unquote(path))[0] is None)
-    print("        bundle: %d files, %d bytes" % (len(served) + len(unserved), total))
+    # No library may reach eval: the ones that contain it are never run that way
+    # (Vega runs with its interpreter); the policy refuses it anyway.
+    for f in ["figures/registry.js", "figures/mermaid.js", "figures/dot.js", "figures/dot-worker.js", "figures/vega-lite.js",
+              "figures/pseudocode.js", "page.js"]:
+        text = re.sub(r"/\*[\s\S]*?\*/|^\s*//.*$", "", open(os.path.join(PAGEKIT, f), encoding="utf-8").read(), flags=re.M)
+        results.check("bundle: %s has no eval, new Function or string timers" % f,
+                      not re.search(r"\beval\s*\(|new Function|Function\s*\(\s*['\"]|setTimeout\s*\(\s*['\"]", text))
+    print("        bundle: %d files, %d bytes; every page: %d bytes" % (len(served) + len(unserved), total, core))
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--chrome", default="/usr/bin/google-chrome")
     parser.add_argument("--keep-going", action="store_true")
+    parser.add_argument("--only", default="", help="run only the tests whose function name contains this")
     args = parser.parse_args()
     os.makedirs(OUT, exist_ok=True)
     results = Results(args.keep_going)
     beacon = Beacon()
-    test_bundle(results)
+    if not args.only or args.only in "test_bundle":
+        test_bundle(results)
     with sync_playwright() as p:
         browser = p.chromium.launch(executable_path=args.chrome, headless=True,
                                     args=["--disable-background-networking", "--no-first-run", "--disable-component-update",
                                           "--disable-domain-reliability", "--disable-sync", "--metrics-recording-only"])
         tests = [test_math, test_figures, test_structure, test_wide, test_title_is_data, test_light_only,
-                 test_short_and_long, test_render_once]
+                 test_short_and_long, test_render_once, test_kind_samples, test_kind_details, test_everything,
+                 test_lazy_loading, test_fallbacks, test_budgets, test_old_webkit, test_registry]
         for test in tests:
+            if args.only and args.only not in test.__name__:
+                continue
             try:
                 test(browser, results)
             except Exception:
                 results.failed.append("%s raised" % test.__name__)
                 traceback.print_exc()
-        for test in (test_hostile, test_csp_alone):
+        for test in (test_hostile, test_csp_alone, test_library_svg_profile, test_hostile_figures):
+            if args.only and args.only not in test.__name__:
+                continue
             try:
                 test(browser, results, beacon)
             except Exception:

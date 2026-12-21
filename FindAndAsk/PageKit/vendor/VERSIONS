@@ -1,3 +1,11 @@
-katex 0.19.1 (MIT) https://github.com/KaTeX/KaTeX
+katex 0.19.1 (MIT) https://github.com/KaTeX/KaTeX (with contrib/mhchem)
 marked 18.4.1 (MIT) https://github.com/markedjs/marked
 dompurify 3.5.1 (MPL-2.0 OR Apache-2.0) https://github.com/cure53/DOMPurify
+mermaid 12.4.1 (MIT) https://github.com/mermaid-js/mermaid (dist/mermaid.min.js)
+@viz-js/viz 3.31.0 (MIT; contains Graphviz, EPL-1.0, and Expat, MIT) https://github.com/mdaines/viz-js (dist/viz-global.js)
+vega 6.4.0 (BSD-3-Clause) https://github.com/vega/vega (build/vega.min.js)
+vega-lite 6.5.0 (BSD-3-Clause) https://github.com/vega/vega-lite (build/vega-lite.min.js)
+vega-interpreter 2.3.2 (BSD-3-Clause) https://github.com/vega/vega (build/vega-interpreter.js, wrapped as a classic script)
+pseudocode 2.4.1 (MIT) https://github.com/SaswatPadhi/pseudocode.js (build/pseudocode.min.js; its CSS is not used)
+@highlightjs/cdn-assets 11.12.0 (BSD-3-Clause) https://github.com/highlightjs/highlight.js (highlight.min.js, common set, plus: x86asm armasm mipsasm matlab haskell latex scheme lisp ocaml verilog vhdl prolog julia fortran scala elixir dart)
+@drgrice1/tikzjax 1.0.0-beta24 (GPL-3.0-or-later; run-tex.js MODIFIED: font-table data added by Tests/pagekit/tikz/patch_run_tex.py; bundles @drgrice1/dvi2html GPL-3.0, pako MIT AND Zlib, threads MIT; tex_files mostly LPPL-1.3c, plus pgfplots 1.18.1 libraries and pgfplotstable from github.com/pgf-tikz/pgfplots amsfonts/latexsym/mathrsfs files from TeX Live 2023; Euler TFM data OFL-1.1; fonts/sk-rsfs*.woff2 converted from TeX Live rsfs Type 1 (CTAN: free license not otherwise listed); fonts from BaKoMa Computer Modern/AMS/Euler; see tikzjax/LICENSE-NOTES) https://github.com/drgrice1/tikzjax (dist/run-tex.js, tex.wasm.gz, core.dump.gz, tex_files/, fonts.css and the fonts/*.woff2 the CSS names; not tikzjax.js, bakoma/, source maps)

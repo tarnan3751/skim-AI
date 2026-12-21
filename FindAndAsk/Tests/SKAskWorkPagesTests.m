@@ -56,6 +56,18 @@ SKASK_TEST(work_pages_prompt_per_mode) {
         SKAskAssertTrue([paragraph rangeOfString:@"no scripts"].location != NSNotFound);
         SKAskAssertTrue([paragraph rangeOfString:@"no raster images"].location != NSNotFound);
         SKAskAssertTrue([paragraph rangeOfString:@"no LaTeX inside SVG"].location != NSNotFound);
+        // round 8: one fence per figure library, and the rules that make a figure fall back
+        for (NSString *fence in @[@"```mermaid", @"```dot", @"```vega-lite", @"```tikz", @"```pseudocode", @"```python"])
+            SKAskAssertTrue([paragraph rangeOfString:fence].location != NSNotFound);
+        SKAskAssertTrue([paragraph rangeOfString:@"\\ce{...}"].location != NSNotFound);
+        SKAskAssertTrue([paragraph rangeOfString:@"[!THEOREM]"].location != NSNotFound);
+        SKAskAssertTrue([paragraph rangeOfString:@"[^1]: text"].location != NSNotFound);
+        SKAskAssertTrue([paragraph rangeOfString:@"never a \"url\""].location != NSNotFound);
+        SKAskAssertTrue([paragraph rangeOfString:@"\\usetikzlibrary"].location != NSNotFound);
+        SKAskAssertTrue([paragraph rangeOfString:@"shown to the reader as its source"].location != NSNotFound);
+        SKAskAssertTrue([paragraph rangeOfString:@"At most 12 figures"].location != NSNotFound);
+        // a format specifier that slipped into the text would have been eaten by stringWithFormat:
+        SKAskAssertTrue([paragraph rangeOfString:@"(null)"].location == NSNotFound);
     }
     SKAskAssertTrue([automatic rangeOfString:@"clearly needs a figure, a worked derivation, a table or a summary sheet"].location != NSNotFound);
     SKAskAssertTrue([automatic rangeOfString:@"Do not make a page for an ordinary answer"].location != NSNotFound);

@@ -2,7 +2,8 @@
 //  SKAskPageTypesetter.h
 //  Skim Find and Ask
 //
-//  Turns the content of a work page (Markdown, LaTeX math, svg fences) into
+//  Turns the content of a work page (Markdown, LaTeX math, svg and figure
+//  fences: mermaid, dot, vega-lite, pseudocode, tikz) into
 //  a PDF, in memory, with a hidden web view and the bundled PageKit. The
 //  content is untrusted: nothing in it may run, load anything from the
 //  network or read a file.
@@ -33,6 +34,15 @@ typedef NS_ERROR_ENUM(SKAskPageTypesetterErrorDomain, SKAskPageTypesetterErrorCo
 + (void)typesetTitle:(NSString *)title
              content:(NSString *)content
    completionHandler:(void (^)(NSData * _Nullable PDFData, NSError * _Nullable error))handler;
+
+/// The same, and the figure report PageKit returned with the page: one
+/// dictionary per figure, in page order, with "kind" (NSString), "ok"
+/// (NSNumber BOOL), "ms" (NSNumber) and "note" (NSString, empty or why the
+/// figure fell back to its source). Never nil; empty when the page has no
+/// figures or did not get as far as rendering.
++ (void)typesetTitle:(NSString *)title
+             content:(NSString *)content
+ figureReportHandler:(void (^)(NSData * _Nullable PDFData, NSArray<NSDictionary<NSString *, id> *> *figureReport, NSError * _Nullable error))handler;
 
 @end
 

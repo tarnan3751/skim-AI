@@ -325,6 +325,45 @@ confuse it with page images, which are document pages sent *to* Claude.
   refused; `Tests/pagekit/run_pagekit_tests.py` (headless Chrome) and the
   self-test's `/beacon` check hold that line. Needs macOS 11; without it no
   page instructions are sent at all.
+- **Figures.** Besides Markdown, KaTeX math (with `\ce{}` chemistry),
+  footnotes and callout boxes, a page can hold fenced figures that a bundled
+  library lays out, so Claude describes a figure instead of placing
+  coordinates: ```` ```mermaid ````, ```` ```dot ```` (Graphviz, compiled to
+  WebAssembly), ```` ```vega-lite ```` (charts; run with Vega's AST
+  interpreter, never `eval`), ```` ```pseudocode ````, ```` ```tikz ````
+  (TeX itself in WebAssembly, in a worker; TikZ, tikz-cd, pgfplots), and
+  syntax colouring for any other fence language. ```` ```svg ```` stays for
+  what none of them can draw. The rules (`PageKit/figures/registry.js`,
+  `page.js`):
+  - A library is trusted code, its input is hostile, its output is
+    untrusted: every figure goes through the same sanitizer as an svg fence
+    (local references only, ids prefixed per figure, CSS checked and baked
+    into attributes) before it enters the page.
+  - Each library's own loaders are closed (no data or image URLs, no links,
+    no icon packs), and the policy is the backstop: scripts, styles, fonts,
+    workers and fetches from the bundle only, no images, no `eval`
+    (`'wasm-unsafe-eval'` alone), inline styles allowed because Mermaid
+    measures text against its own `<style>` (with every fetch closed a style
+    can only change how the page looks).
+  - A figure can fail; a page cannot. A figure with an error, one whose
+    library did not load, or one that runs past its budget (8 s; TikZ 15 s;
+    40 s for a page) becomes a one-line note and its source. TeX is a
+    programming language, so it runs in a worker that is terminated.
+  - A page that uses none of this loads none of it: libraries are fetched
+    lazily, per kind.
+  - One look: every library is configured from the palette and type sizes in
+    `page.css`; TikZ keeps Computer Modern at the size of the page's math.
+  - `SKPageKit.render` reports each figure (`kind`, `ok`, `ms`, `note`);
+    the report is kept on the work page (`figureReport`) and logged with
+    `-SKAskDebugLog YES`. It is the only way to see, on a Mac, which step of
+    a figure failed.
+  - Licences: the libraries are MIT or BSD except Graphviz (EPL-1.0, inside
+    viz.js) and TikZJax (GPL-3.0-or-later), which is why TikZ lives wholly
+    in `PageKit/vendor/tikzjax/` with its notices: remove the folder and
+    TikZ figures fall back while everything else works. Its `run-tex.js` is
+    a modified copy (font tables only; `Tests/pagekit/tikz/patch_run_tex.py`).
+    `PageKit/vendor/VERSIONS` lists every version and source. This matters
+    if the app is ever given to anyone else.
 - Nothing is written to disk: a page is `NSData` that lives as long as the
   conversation. The overlay's "Save as PDF…" panel is the one exception.
 - Modes (`SKAskWorkPagesMode`): Automatic, Only When Asked, Off. Off with no
@@ -437,8 +476,12 @@ test Makefile builds from the same lists.
 - What Claude fetched for one question is not carried into the next; it
   fetches again if it needs to.
 - `search_document` is coarse (keyword hits first, at most 12 passages).
-- Claude's pages are drawn and typeset, not computed: a plot is a sketch.
-  They are not kept after the window closes.
+- Claude's pages are drawn and typeset, not computed: a chart plots the
+  numbers or the formula Claude wrote, nothing is calculated from the
+  document. They are not kept after the window closes.
+- The figure libraries were tested in Chrome; in the app only the self-test's
+  `pages-figures` scenario exercises them. The published TikZ build has no
+  Lua, no file output and only the packages listed in the page prompt.
 - A typeset page is one continuous PDF page (612 pt wide, as tall as its
   content), which suits the screen better than a printer.
 - The new strings are English only.
