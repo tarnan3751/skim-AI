@@ -1090,6 +1090,60 @@ def test_legibility(browser, results):
     run.close()
 
 
+def test_band_sizes(browser, results):
+    """Discrete axes with no size in the spec get bands sized to the category count."""
+    print("band sizes")
+    def chart(n, ch, facet=False, width=None, labels=None):
+        other = "y" if ch == "x" else "x"
+        vals = []
+        for i in range(n):
+            for g in (["north", "south"] if facet else [None]):
+                d = {"k": labels[i] if labels else (str(1950 + 3 * i) if n <= 5 else "Year %d" % i), "v": (i * 7) % 11 + 2}
+                if g:
+                    d["g"] = g
+                vals.append(d)
+        spec = {"data": {"values": vals}, "mark": "bar",
+                "encoding": {ch: {"field": "k", "type": "nominal", "title": "category"}, other: {"field": "v", "type": "quantitative"}}}
+        if facet:
+            spec["encoding"]["column"] = {"field": "g", "title": None}
+        if width:
+            spec["width"] = width
+        return "```vega-lite\n" + json.dumps(spec) + "\n```"
+    long_labels = ["Vellan glacier (thickness at centre, m)", "Orrin ice field (thickness at margin, m)"]
+    cases = [("2 vertical", chart(2, "x")), ("5 vertical", chart(5, "x")), ("20 vertical", chart(20, "x")),
+             ("2 horizontal", chart(2, "y")), ("5 horizontal", chart(5, "y")), ("20 horizontal", chart(20, "y")),
+             ("faceted", chart(3, "x", facet=True)), ("explicit width", chart(2, "x", width=100)),
+             ("long labels", chart(2, "x", labels=long_labels))]
+    run = PageRun(browser, external="abort", scale=1)
+    run.load()
+    out = run.render("bands", "\n\n".join(src for _, src in cases))
+    info = run.page.evaluate(r"""() => Array.from(document.querySelectorAll('.skp-figure-vega-lite > svg')).map(svg => {
+        const bars = Array.from(svg.querySelectorAll('path[fill="#1f4e8c"]')).map(p => p.getBBox());
+        const xs = bars.map(b => b.x), ys = bars.map(b => b.y);
+        return {n: bars.length, w: Math.min(...bars.map(b => b.width)), h: Math.min(...bars.map(b => b.height)),
+                spanX: Math.max(...bars.map(b => b.x + b.width)) - Math.min(...xs), spanY: Math.max(...bars.map(b => b.y + b.height)) - Math.min(...ys),
+                natural: parseFloat(svg.getAttribute('width')), shown: svg.getBoundingClientRect().width,
+                text: Array.from(svg.querySelectorAll('text')).map(t => t.textContent).join(' | '),
+                multi: Array.from(svg.querySelectorAll('text')).filter(t => t.querySelectorAll('tspan').length > 1).length};
+    })""")
+    c = dict(zip([name for name, _ in cases], info))
+    results.check("band sizes: all nine charts render with nothing to report", all(r["ok"] and not r["note"] for r in report_of(out)), repr(report_of(out)))
+    results.check("band sizes: two categories make a chart, not a sliver (bars spanning at least 120 px, each at least 40 px wide)",
+                  c["2 vertical"]["spanX"] >= 120 and c["2 vertical"]["w"] >= 40, repr(c["2 vertical"]))
+    results.check("band sizes: five categories fill a normal plot", 300 <= c["5 vertical"]["spanX"] <= 420, repr(c["5 vertical"]))
+    results.check("band sizes: twenty categories stay inside the column, unscaled, bars still bars",
+                  c["20 vertical"]["natural"] <= 492 and abs(c["20 vertical"]["natural"] - c["20 vertical"]["shown"]) < 1 and c["20 vertical"]["w"] >= 12, repr(c["20 vertical"]))
+    results.check("band sizes: horizontal bars, two categories, bars at least 25 px tall", c["2 horizontal"]["h"] >= 25, repr(c["2 horizontal"]))
+    results.check("band sizes: horizontal bars, twenty categories, every label shown", all("Year %d" % i in c["20 horizontal"]["text"] for i in range(20)) and c["20 horizontal"]["h"] >= 12,
+                  c["20 horizontal"]["text"][:200])
+    results.check("band sizes: a faceted chart fits the column unscaled, its bars at least 30 px", c["faceted"]["n"] == 6 and c["faceted"]["natural"] <= 492 and c["faceted"]["w"] >= 30, repr(c["faceted"]))
+    results.check("band sizes: an explicit width still wins", c["explicit width"]["spanX"] <= 100, repr(c["explicit width"]))
+    results.check("band sizes: long labels at the new default size wrap onto lines, never cut",
+                  c["long labels"]["multi"] == 2 and "…" not in c["long labels"]["text"] and all(w in c["long labels"]["text"].replace(" | ", " ") for l in long_labels for w in l.split()),
+                  c["long labels"]["text"][:200])
+    run.close()
+
+
 def test_lazy_loading(browser, results):
     print("lazy loading")
     plain = (sample("math.md") + "\n\n" + sample("figures.md") + "\n\n```\nplain code\n```\n\n```text\nmore\n```\n\n"
@@ -1557,7 +1611,7 @@ def main():
                                           "--disable-domain-reliability", "--disable-sync", "--metrics-recording-only"])
         tests = [test_math, test_figures, test_structure, test_wide, test_title_is_data, test_light_only,
                  test_short_and_long, test_render_once, test_kind_samples, test_kind_details, test_everything,
-                 test_lazy_loading, test_fallbacks, test_budgets, test_old_webkit, test_registry, test_punctuation_with_math, test_legibility]
+                 test_lazy_loading, test_fallbacks, test_budgets, test_old_webkit, test_registry, test_punctuation_with_math, test_legibility, test_band_sizes]
         for test in tests:
             if args.only and args.only not in test.__name__:
                 continue

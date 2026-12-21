@@ -459,6 +459,11 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
 @property (nonatomic) BOOL makesPages;
 @property (nonatomic, copy) NSArray<NSArray<NSString *> *> *expectedKindGroups;   // each group: one of these kinds
 @property (nonatomic) BOOL forbidFailedLibraries;
+// the long document's steps (section reading, search)
+@property (nonatomic) BOOL longDocument;
+@property (nonatomic, copy) NSString *longKind;                       // section, search, compare
+@property (nonatomic, copy) NSArray<NSArray<NSNumber *> *> *longSectionPages;   // [first, last], 1-based
+@property (nonatomic, copy) NSArray<NSArray<NSString *> *> *longCodes;
 // results
 @property (nonatomic, copy) NSString *result;   // PASS WARN FAIL TIMEOUT SKIP
 @property (nonatomic, copy) NSString *failureSummary;
@@ -504,6 +509,12 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
 @property (nonatomic, copy) NSString *outputDirectory;
 @property (nonatomic) double runLimit;                   // 0: none
 @property (nonatomic) NSUInteger imagesWritten;
+// the long document: built once, its own session (indexed on first use)
+@property (nonatomic, strong) PDFDocument *longDocument;
+@property (nonatomic) NSUInteger longDocumentTokens;
+@property (nonatomic, strong) SKAskSession *shortSession;
+@property (nonatomic, strong) SKAskSession *longSession;
+@property (nonatomic, strong) NSMutableArray<NSString *> *rawActivities;   // long steps: the activities as shown
 @end
 
 @implementation SKAskLiveCheck
@@ -639,11 +650,15 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     [self setPageSettled:[NSMapTable weakToStrongObjectsMapTable]];
     [self startWatchdog];
 
-    SKAskSession *session = [[SKAskSession alloc] initWithPDFDocument:[self document]];
-    [session setDelegate:self];
-    [self setSession:session];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(workPagesDidChange:) name:SKAskSessionWorkPagesDidChangeNotification object:session];
-    [self startIndexing];
+    // the long document only when a selected step needs it, built once
+    BOOL needsLong = NO;
+    for (SKLCStep *step in [self steps])
+        needsLong = needsLong || [step longDocument];
+    if (needsLong && [self buildAndCheckLongDocument] == NO)
+        return;
+    [self setRawActivities:[NSMutableArray array]];
+    // each step's session is made, and its document indexed, when first needed
+    [self scheduleNextStep];
 }
 
 - (void)logEnvironment {
@@ -958,6 +973,7 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     [steps addObject:step];
 
     [steps addObjectsFromArray:[self pageSteps:YES]];
+    [steps addObjectsFromArray:[self longDocumentSteps]];
     return steps;
 }
 
@@ -1119,6 +1135,322 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     return steps;
 }
 
+#pragma mark The long test document (section reading and search)
+
+// Forty pages of a field manual with an outline of ten sections (one with
+// subsections), long enough that the passages sent for a question (the
+// run's 2,000-token budget) are a small part of it. Planted:
+//  - a checkpoint code on each page of "Coastline Survey" (pp. 4-8) and of
+//    "Inland Trails" (pp. 17-21), in running text; the word "checkpoint" is
+//    common on every page, so retrieval cannot single the code pages out;
+//  - the rare word "quillwort" in running text on nine scattered pages.
+// Section headings appear only on a section's first page.
+static NSArray<NSDictionary *> *SKLCLongSections(void) {
+    return @[
+        @{@"id": @"1", @"title": @"Introduction", @"first": @1, @"last": @3},
+        @{@"id": @"2", @"title": @"Coastline Survey", @"first": @4, @"last": @8},
+        @{@"id": @"3", @"title": @"Weather Stations", @"first": @9, @"last": @12,
+          @"children": @[@{@"id": @"3.1", @"title": @"Northern Stations", @"first": @9, @"last": @10},
+                         @{@"id": @"3.2", @"title": @"Southern Stations", @"first": @11, @"last": @12}]},
+        @{@"id": @"4", @"title": @"Tidal Records", @"first": @13, @"last": @16},
+        @{@"id": @"5", @"title": @"Inland Trails", @"first": @17, @"last": @21},
+        @{@"id": @"6", @"title": @"Bird Colonies", @"first": @22, @"last": @25},
+        @{@"id": @"7", @"title": @"Harbour Lights", @"first": @26, @"last": @29},
+        @{@"id": @"8", @"title": @"Supply Routes", @"first": @30, @"last": @33},
+        @{@"id": @"9", @"title": @"Radio Procedures", @"first": @34, @"last": @37},
+        @{@"id": @"10", @"title": @"Appendix", @"first": @38, @"last": @40}
+    ];
+}
+
+static NSUInteger const SKLCLongPageCount = 40;
+
+static NSDictionary<NSNumber *, NSString *> *SKLCLongCodes(void) {
+    return @{@4: @"KX-417", @5: @"KX-582", @6: @"KX-603", @7: @"KX-719", @8: @"KX-844",
+             @17: @"TR-205", @18: @"TR-318", @19: @"TR-476", @20: @"TR-531", @21: @"TR-690"};
+}
+
+static NSString * const SKLCRareWord = @"quillwort";
+
+static NSArray<NSNumber *> *SKLCRareWordPages(void) {
+    return @[@2, @9, @14, @19, @23, @27, @31, @35, @39];
+}
+
+// Ordinary prose for page `page` (1-based) of a section about `topic`.
+static NSString *SKLCLongPageProse(NSUInteger page, NSString *topic) {
+    NSArray *openers = @[@"The survey teams work in pairs and keep a written log of every day in the field.",
+                         @"Conditions on the islands change quickly, and plans are written with that in mind.",
+                         @"Most of the work described here was done between late spring and early autumn.",
+                         @"The notes below were collected from the logbooks of several seasons.",
+                         @"Readers new to the islands should read this part together with the maps at the back."];
+    NSArray *middles = @[@"Every party reports at each checkpoint before moving on, and a missed report is followed up by radio within the hour.",
+                         @"The coastline is walked at low water where possible, because the rock shelves are easier to cross than the dunes.",
+                         @"Equipment is checked at the start of the day: the compass, the tide table, the spare batteries and the first aid kit.",
+                         @"Where the path is unclear the party waits for better light rather than guessing at the route.",
+                         @"Notes are copied into the station ledger in the evening, together with the weather and the state of the sea.",
+                         @"The checkpoint system was introduced after a party was overdue for two days in a summer storm.",
+                         @"Gulls and terns nest close to the path in June, and teams keep a respectful distance from the colonies.",
+                         @"The islanders are generous with advice, and their knowledge of the currents has saved more than one boat."];
+    NSArray *closers = @[@"At the end of each season the logbooks are bound and kept at the field station.",
+                         @"Corrections to this manual are welcome and should be sent to the survey office.",
+                         @"Anyone who finds an error in the distances should report it with the date and the instrument used.",
+                         @"The next part continues where this one ends."];
+    NSMutableString *text = [NSMutableString string];
+    [text appendFormat:@"%@ This part concerns %@. ", [openers objectAtIndex:page % [openers count]], topic];
+    for (NSUInteger paragraph = 0; paragraph < 4; paragraph++) {
+        for (NSUInteger sentence = 0; sentence < 4; sentence++)
+            [text appendFormat:@"%@ ", [middles objectAtIndex:(page * 3 + paragraph * 5 + sentence * 7) % [middles count]]];
+        [text appendString:@"\n"];
+    }
+    [text appendString:[closers objectAtIndex:page % [closers count]]];
+    return text;
+}
+
+- (BOOL)buildAndCheckLongDocument {
+    NSArray *sections = SKLCLongSections();
+    NSDictionary *codes = SKLCLongCodes();
+    NSArray *rarePages = SKLCRareWordPages();
+    const CGRect mediaBox = CGRectMake(0.0, 0.0, 612.0, 792.0);
+    const NSRect textRect = NSMakeRect(72.0, 72.0, 468.0, 648.0);
+    NSFont *body = [NSFont fontWithName:@"Helvetica" size:10.0] ?: [NSFont systemFontOfSize:10.0];
+    NSFont *heading = [NSFont fontWithName:@"Helvetica-Bold" size:15.0] ?: [NSFont boldSystemFontOfSize:15.0];
+    NSMutableParagraphStyle *style = [[NSParagraphStyle defaultParagraphStyle] mutableCopy];
+    [style setParagraphSpacing:6.0];
+    NSDictionary *bodyAttributes = @{NSFontAttributeName: body, NSForegroundColorAttributeName: [NSColor blackColor], NSParagraphStyleAttributeName: style};
+    NSDictionary *headingAttributes = @{NSFontAttributeName: heading, NSForegroundColorAttributeName: [NSColor blackColor], NSParagraphStyleAttributeName: style};
+
+    NSMutableData *data = [NSMutableData data];
+    CGDataConsumerRef consumer = CGDataConsumerCreateWithCFData((__bridge CFMutableDataRef)data);
+    CGContextRef context = consumer ? CGPDFContextCreate(consumer, &mediaBox, NULL) : NULL;
+    if (context == NULL) {
+        if (consumer)
+            CGDataConsumerRelease(consumer);
+        [self setupFailed:@"could not create a PDF context for the long document"];
+        return NO;
+    }
+    NSMutableArray *problems = [NSMutableArray array];
+    for (NSUInteger page = 1; page <= SKLCLongPageCount; page++) {
+        NSDictionary *section = nil, *subsection = nil;
+        for (NSDictionary *s in sections) {
+            if (page >= [[s objectForKey:@"first"] unsignedIntegerValue] && page <= [[s objectForKey:@"last"] unsignedIntegerValue]) {
+                section = s;
+                for (NSDictionary *c in [s objectForKey:@"children"] ?: @[]) {
+                    if (page >= [[c objectForKey:@"first"] unsignedIntegerValue] && page <= [[c objectForKey:@"last"] unsignedIntegerValue])
+                        subsection = c;
+                }
+            }
+        }
+        NSMutableAttributedString *text = [[NSMutableAttributedString alloc] init];
+        if (page == [[section objectForKey:@"first"] unsignedIntegerValue])
+            [text appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%@. %@\n", [section objectForKey:@"id"], [section objectForKey:@"title"]] attributes:headingAttributes]];
+        if (subsection && page == [[subsection objectForKey:@"first"] unsignedIntegerValue])
+            [text appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%@ %@\n", [subsection objectForKey:@"id"], [subsection objectForKey:@"title"]] attributes:headingAttributes]];
+        NSString *topic = [[section objectForKey:@"title"] lowercaseString];
+        NSMutableString *prose = [SKLCLongPageProse(page, topic) mutableCopy];
+        NSString *code = [codes objectForKey:[NSNumber numberWithUnsignedInteger:page]];
+        if (code) {
+            NSRange cut = [prose rangeOfString:@"\n"];
+            [prose insertString:[NSString stringWithFormat:@" The cairn at the end of this stretch carries the checkpoint code %@, painted in white on the north face.", code] atIndex:cut.location];
+        }
+        if ([rarePages containsObject:[NSNumber numberWithUnsignedInteger:page]]) {
+            NSRange cut = [prose rangeOfString:@"\n" options:NSBackwardsSearch];
+            [prose insertString:@" In the wet hollows beside the path the botanists also recorded quillwort, a small plant of shallow pools." atIndex:cut.location];
+        }
+        [text appendAttributedString:[[NSAttributedString alloc] initWithString:prose attributes:bodyAttributes]];
+        NSRect needed = [text boundingRectWithSize:NSMakeSize(NSWidth(textRect), CGFLOAT_MAX) options:NSStringDrawingUsesLineFragmentOrigin];
+        if (NSHeight(needed) > NSHeight(textRect))
+            [problems addObject:[NSString stringWithFormat:@"page %lu text needs %.0fpt", (unsigned long)page, NSHeight(needed)]];
+        CGPDFContextBeginPage(context, NULL);
+        SKLCDrawWithAppKit(context, ^{
+            [text drawInRect:textRect];
+        });
+        CGPDFContextEndPage(context);
+    }
+    CGPDFContextClose(context);
+    CGContextRelease(context);
+    CGDataConsumerRelease(consumer);
+
+    PDFDocument *document = [data length] > 0 ? [[PDFDocument alloc] initWithData:data] : nil;
+    if (document == nil || [document pageCount] != SKLCLongPageCount) {
+        [self setupFailed:[NSString stringWithFormat:@"PDFKit read %lu pages of the long document, expected %lu", (unsigned long)[document pageCount], (unsigned long)SKLCLongPageCount]];
+        return NO;
+    }
+    [document setOutlineRoot:[[PDFOutline alloc] init]];
+    PDFOutline *root = [document outlineRoot];
+    NSUInteger entries = 0;
+    for (NSDictionary *section in sections) {
+        PDFOutline *item = [[PDFOutline alloc] init];
+        PDFPage *page = [document pageAtIndex:[[section objectForKey:@"first"] unsignedIntegerValue] - 1];
+        NSRect bounds = [page boundsForBox:kPDFDisplayBoxMediaBox];
+        [item setLabel:[NSString stringWithFormat:@"%@. %@", [section objectForKey:@"id"], [section objectForKey:@"title"]]];
+        [item setDestination:[[PDFDestination alloc] initWithPage:page atPoint:NSMakePoint(NSMinX(bounds), NSMaxY(bounds))]];
+        [root insertChild:item atIndex:[root numberOfChildren]];
+        entries++;
+        for (NSDictionary *child in [section objectForKey:@"children"] ?: @[]) {
+            PDFOutline *sub = [[PDFOutline alloc] init];
+            PDFPage *subPage = [document pageAtIndex:[[child objectForKey:@"first"] unsignedIntegerValue] - 1];
+            [sub setLabel:[NSString stringWithFormat:@"%@ %@", [child objectForKey:@"id"], [child objectForKey:@"title"]]];
+            [sub setDestination:[[PDFDestination alloc] initWithPage:subPage atPoint:NSMakePoint(NSMinX(bounds), NSMaxY(bounds))]];
+            [item insertChild:sub atIndex:[item numberOfChildren]];
+            entries++;
+        }
+    }
+    // every planted fact must come back out of the text layer
+    NSUInteger characters = 0;
+    for (NSUInteger i = 0; i < SKLCLongPageCount; i++) {
+        NSString *string = [[document pageAtIndex:i] string] ?: @"";
+        characters += [string length];
+        NSString *code = [codes objectForKey:[NSNumber numberWithUnsignedInteger:i + 1]];
+        if (code && [string rangeOfString:code].location == NSNotFound)
+            [problems addObject:[NSString stringWithFormat:@"page %lu lacks its code", (unsigned long)i + 1]];
+        BOOL rare = [string rangeOfString:SKLCRareWord].location != NSNotFound;
+        if (rare != [rarePages containsObject:[NSNumber numberWithUnsignedInteger:i + 1]])
+            [problems addObject:[NSString stringWithFormat:@"page %lu: the rare word is %@", (unsigned long)i + 1, rare ? @"there by mistake" : @"missing"]];
+    }
+    [self setLongDocumentTokens:characters / 4];
+    NSString *summary = [NSString stringWithFormat:@"long built-in test PDF in memory, %lu pages, about %lu tokens of text, outline %lu entries (%lu sections, one with subsections)", (unsigned long)SKLCLongPageCount, (unsigned long)(characters / 4), (unsigned long)entries, (unsigned long)[sections count]];
+    if ([problems count] > 0) {
+        SKLCLog(@"document: %@: CHECK FAILED: %@", summary, [problems componentsJoinedByString:@"; "]);
+        [self setupFailed:@"the long test PDF built in memory did not check out (see the document line)"];
+        return NO;
+    }
+    SKLCLog(@"document: %@; the planted codes and the rare word checked: OK", summary);
+    [self setLongDocument:document];
+    return YES;
+}
+
+// The steps on the long document: a whole section, a search, two sections.
+- (NSArray<SKLCStep *> *)longDocumentSteps {
+    NSMutableArray *steps = [NSMutableArray array];
+    NSDictionary *codes = SKLCLongCodes();
+    NSArray *coast = @[[codes objectForKey:@4], [codes objectForKey:@5], [codes objectForKey:@6], [codes objectForKey:@7], [codes objectForKey:@8]];
+    NSArray *trails = @[[codes objectForKey:@17], [codes objectForKey:@18], [codes objectForKey:@19], [codes objectForKey:@20], [codes objectForKey:@21]];
+    SKLCStep *step;
+
+    step = [[SKLCStep alloc] init];
+    [step setName:@"long-section"];
+    [step setPurpose:@"a whole five-page section of a 40-page document, read_section"];
+    [step setQuestion:@"List, in order, the five checkpoint codes given in the section “Coastline Survey”."];
+    [step setLongDocument:YES];
+    [step setLongKind:@"section"];
+    [step setLongSectionPages:@[@[@4, @8]]];
+    [step setLongCodes:@[coast]];
+    [steps addObject:step];
+
+    step = [[SKLCStep alloc] init];
+    [step setName:@"long-search"];
+    [step setPurpose:@"a rare word on nine scattered pages, search_document"];
+    [step setQuestion:[NSString stringWithFormat:@"On which pages does the word “%@” appear? List every page.", SKLCRareWord]];
+    [step setLongDocument:YES];
+    [step setLongKind:@"search"];
+    [steps addObject:step];
+
+    step = [[SKLCStep alloc] init];
+    [step setName:@"long-compare"];
+    [step setPurpose:@"two five-page sections in one question, several fetches"];
+    [step setQuestion:@"Compare the sections “Coastline Survey” and “Inland Trails”: list each section's checkpoint codes in order."];
+    [step setLongDocument:YES];
+    [step setLongKind:@"compare"];
+    [step setLongSectionPages:@[@[@4, @8], @[@17, @21]]];
+    [step setLongCodes:@[coast, trails]];
+    [steps addObject:step];
+    return steps;
+}
+
+// YES when the codes appear in the text in this order.
+static BOOL SKLCCodesInOrder(NSString *text, NSArray<NSString *> *codes, NSUInteger *found) {
+    NSUInteger from = 0, count = 0;
+    BOOL ordered = YES;
+    for (NSString *code in codes) {
+        NSRange r = [text rangeOfString:code];
+        if (r.location == NSNotFound)
+            continue;
+        count++;
+        if (r.location < from)
+            ordered = NO;
+        from = r.location;
+    }
+    if (found)
+        *found = count;
+    return ordered && count == [codes count];
+}
+
+// Page numbers listed in an answer: whole numbers 1-40 not part of a
+// decimal ("3.1") or a code.
+static NSIndexSet *SKLCListedPages(NSString *text) {
+    static NSRegularExpression *number = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        number = [NSRegularExpression regularExpressionWithPattern:@"(?<![0-9.\\-A-Za-z])([0-9]{1,2})(?![0-9]|\\.[0-9])" options:0 error:NULL];
+    });
+    NSMutableIndexSet *pages = [NSMutableIndexSet indexSet];
+    for (NSTextCheckingResult *m in [number matchesInString:text ?: @"" options:0 range:NSMakeRange(0, [text length])]) {
+        NSInteger value = [[text substringWithRange:[m rangeAtIndex:1]] integerValue];
+        if (value >= 1 && value <= (NSInteger)SKLCLongPageCount)
+            [pages addIndex:(NSUInteger)value];
+    }
+    return pages;
+}
+
+- (void)evaluateLongStep:(SKLCStep *)step text:(NSString *)text rounds:(NSUInteger)rounds read:(NSArray *)read failures:(NSMutableArray *)failures warnings:(NSMutableArray *)warnings {
+    NSIndexSet *readSet = SKLCIndexSet(read);   // zero-based
+    NSArray *activities = [[self rawActivities] copy] ?: @[];
+    BOOL searched = NO, sectionRead = NO, pagesRead = NO;
+    for (NSString *activity in activities) {
+        searched = searched || [activity hasPrefix:@"Searching"];
+        sectionRead = sectionRead || [activity hasPrefix:@"Reading “"];
+        pagesRead = pagesRead || [activity hasPrefix:@"Reading p"];
+    }
+    NSString *calls = [NSString stringWithFormat:@"rounds=%lu activities=[%@] (the last call of each round; the TOOLS lines list every call)", (unsigned long)rounds, [activities componentsJoinedByString:@" | "]];
+    BOOL factsRight = YES;
+    NSMutableArray *factNotes = [NSMutableArray array];
+    if ([[step longKind] isEqualToString:@"search"]) {
+        NSIndexSet *listed = SKLCListedPages(text);
+        NSMutableIndexSet *expected = [NSMutableIndexSet indexSet];
+        for (NSNumber *page in SKLCRareWordPages())
+            [expected addIndex:[page unsignedIntegerValue]];
+        NSMutableIndexSet *missing = [expected mutableCopy], *extra = [listed mutableCopy];
+        [missing removeIndexes:listed];
+        [extra removeIndexes:expected];
+        factsRight = [missing count] == 0 && [extra count] == 0;
+        [factNotes addObject:[NSString stringWithFormat:@"listed %lu page(s); missing %lu, wrong %lu", (unsigned long)[listed count], (unsigned long)[missing count], (unsigned long)[extra count]]];
+        if (factsRight == NO)
+            [failures addObject:[NSString stringWithFormat:@"pages: %lu missing, %lu wrong", (unsigned long)[missing count], (unsigned long)[extra count]]];
+        else if (searched == NO)
+            [warnings addObject:@"right, but no search_document call was seen"];
+    } else {
+        NSUInteger sectionsCovered = 0;
+        for (NSUInteger i = 0; i < [[step longCodes] count]; i++) {
+            NSUInteger found = 0;
+            BOOL inOrder = SKLCCodesInOrder(text, [[step longCodes] objectAtIndex:i], &found);
+            [factNotes addObject:[NSString stringWithFormat:@"section %lu: %lu/5 codes%@", (unsigned long)i + 1, (unsigned long)found, inOrder ? @" in order" : (found == 5 ? @" OUT OF ORDER" : @"")]];
+            if (inOrder == NO)
+                factsRight = NO;
+            NSArray *range = [[step longSectionPages] objectAtIndex:i];
+            NSIndexSet *pages = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange([[range objectAtIndex:0] unsignedIntegerValue] - 1, [[range objectAtIndex:1] unsignedIntegerValue] - [[range objectAtIndex:0] unsignedIntegerValue] + 1)];
+            if ([readSet containsIndexes:pages])
+                sectionsCovered++;
+        }
+        if (factsRight == NO)
+            [failures addObject:@"a code is missing or out of order"];
+        NSString *how = sectionRead ? @"read_section" : (pagesRead ? @"read_pages" : @"a tool (not seen which)");
+        if ([[step longKind] isEqualToString:@"section"]) {
+            if (factsRight && sectionsCovered == 0)
+                [warnings addObject:rounds == 0 ? @"right, but no tool call: answered from what it was sent" : @"right, but the section's pages were not all read"];
+            [factNotes addObject:sectionsCovered > 0 ? [NSString stringWithFormat:@"the section read with %@", how] : @"the section was not read whole"];
+        } else {
+            // two sections whole: either two rounds, two activities, or one
+            // read_section per round (a call covers one section)
+            BOOL several = rounds >= 2 || [activities count] >= 2 || (sectionsCovered == 2 && sectionRead);
+            if (factsRight && (sectionsCovered < 2 || several == NO))
+                [warnings addObject:[NSString stringWithFormat:@"right, but %@", sectionsCovered < 2 ? @"not both sections were read whole" : @"only one tool call was seen"]];
+            [factNotes addObject:[NSString stringWithFormat:@"%lu of 2 sections read whole, %@", (unsigned long)sectionsCovered, rounds >= 2 ? @"over two or more rounds" : @"in one round"]];
+        }
+    }
+    SKLCLog(@"LONG %@ %@; %@; document %lu pages, about %lu tokens, passages up to %d tokens per question (%.0f%% of it); pages read %@", [step name], [factNotes componentsJoinedByString:@"; "], calls, (unsigned long)SKLCLongPageCount, (unsigned long)[self longDocumentTokens], SKLC_PASSAGE_BUDGET, [self longDocumentTokens] > 0 ? 100.0 * SKLC_PASSAGE_BUDGET / (double)[self longDocumentTokens] : 0.0, SKLCPageList(read));
+    if (factsRight == NO)
+        SKLCLog(@"LONG %@ the answer, first 600 characters: \"%@\"", [step name], SKLCOneLine(text, 600));
+}
+
 #pragma mark Indexing
 
 - (void)startIndexing {
@@ -1136,6 +1468,13 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
         [strongSelf scheduleNextStep];
     });
     [[self session] prepare];
+}
+
+- (SKAskSession *)makeSessionForDocument:(PDFDocument *)document {
+    SKAskSession *session = [[SKAskSession alloc] initWithPDFDocument:document];
+    [session setDelegate:self];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(workPagesDidChange:) name:SKAskSessionWorkPagesDidChangeNotification object:session];
+    return session;
 }
 
 - (void)indexingFinishedWithError:(NSError *)error {
@@ -1188,6 +1527,26 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
         return;
     }
 
+    // the step's document: its session is made and indexed on first use
+    if ([step longDocument]) {
+        if ([self longSession] == nil) {
+            [self setLongSession:[self makeSessionForDocument:[self longDocument]]];
+            [self setSession:[self longSession]];
+            SKLCLog(@"PREP the long document: indexing");
+            [self startIndexing];
+            return;
+        }
+        [self setSession:[self longSession]];
+    } else {
+        if ([self shortSession] == nil) {
+            [self setShortSession:[self makeSessionForDocument:[self document]]];
+            [self setSession:[self shortSession]];
+            [self startIndexing];
+            return;
+        }
+        [self setSession:[self shortSession]];
+    }
+
     SKAskReadingMode mode = [step passagesOnly] ? SKAskReadingModePassagesOnly : SKAskReadingModeMoreWhenNeeded;
     if ([self setReadingModeForRun:mode] == NO) {
         [step setResult:@"FAIL"];
@@ -1212,6 +1571,7 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     [self setStepActive:YES];
 
     [self setPagesBefore:[[[self session] workPages] count]];
+    [[self rawActivities] removeAllObjects];
     NSUInteger token = [self token];
     __weak SKAskLiveCheck *weakSelf = self;
     double limit = [self stepTimeout];
@@ -1368,6 +1728,8 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
             [warnings addObject:[NSString stringWithFormat:@"the answer has %lu of the %lu expected facts", (unsigned long)found, (unsigned long)[[step expectedFacts] count]]];
     }
 
+    if ([step longDocument])
+        [self evaluateLongStep:step text:text rounds:rounds read:read failures:failures warnings:warnings];
     void (^conclude)(void) = ^{
         NSString *result = [failures count] > 0 ? @"FAIL" : ([warnings count] > 0 ? @"WARN" : @"PASS");
         [step setResult:result];
@@ -1591,6 +1953,8 @@ static NSBitmapImageRep *SKLCRenderBand(PDFPage *page, CGFloat pixelWidth, CGFlo
         [self setMaxToolRounds:rounds];
     NSString *activity = [[self session] activityDescription];
     if ([activity length] > 0) {
+        if ([[[self rawActivities] lastObject] isEqualToString:activity] == NO && [[self rawActivities] count] < 24)
+            [[self rawActivities] addObject:SKLCOneLine(activity, 80)];
         [self setLastActivity:activity];
         NSString *clean = SKLCCleanActivity(activity);
         if ([[self activities] containsObject:clean] == NO && [[self activities] count] < 8)

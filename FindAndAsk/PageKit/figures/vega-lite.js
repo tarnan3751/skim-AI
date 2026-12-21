@@ -102,6 +102,48 @@
         return lines;
     }
 
+    // A discrete axis is sized by a step per category, so two categories
+    // make a sliver of a chart. When the spec says nothing about the size,
+    // bands are sized to the category count instead: a chart-like plot for
+    // two or three categories, never past the column for twenty.
+    var BAND = { x: { total: 380, min: 22, max: 80, least: 160, most: 420, size: 'width' },
+                 y: { total: 220, min: 20, max: 40, least: 110, most: 440, size: 'height' } };
+
+    function categoryCount(spec, field) {
+        var values = spec.data && Array.isArray(spec.data.values) ? spec.data.values : null;
+        if (!values || typeof field !== 'string' || /[.\[\\]/.test(field))
+            return 0;
+        var seen = [];
+        values.forEach(function (row) {
+            var v = row && typeof row === 'object' ? row[field] : undefined;
+            if (v !== undefined && v !== null && seen.indexOf(String(v)) < 0)
+                seen.push(String(v));
+        });
+        return seen.length;
+    }
+
+    function bandSizes(spec) {
+        if (!spec.encoding || (spec.config && spec.config.view))
+            return;
+        ['x', 'y'].forEach(function (channel) {
+            var enc = spec.encoding[channel], band = BAND[channel];
+            if (!enc || (enc.type !== 'nominal' && enc.type !== 'ordinal') || spec[band.size] !== undefined)
+                return;
+            var n = categoryCount(spec, enc.field);
+            if (!n)
+                return;
+            // side by side facets share the width: up to three to a row
+            var across = 1;
+            var facet = spec.encoding.column || (channel === 'x' && spec.encoding.facet);
+            if (channel === 'x' && facet && typeof facet.field === 'string')
+                across = Math.max(1, Math.min(categoryCount(spec, facet.field), spec.columns || 3, 3));
+            var total = band.total / across, most = band.most / across;
+            var step = Math.max(band.min, Math.min(band.max, total / n));
+            var size = Math.max(Math.min(band.least, most), Math.min(most, n * step));
+            spec[band.size] = Math.round(size);
+        });
+    }
+
     function bandLabels(spec, env) {
         var values = spec.data && Array.isArray(spec.data.values) ? spec.data.values : null;
         if (!values || !spec.encoding)
@@ -251,6 +293,7 @@
             dropFonts(spec.config);
             if (spec.width === 'container')
                 spec.width = Math.round(env.columnWidth * 0.8);
+            bandSizes(spec);
             bandLabels(spec, env);
             var compiled;
             try {

@@ -24,7 +24,10 @@
 #                                  too (its steps). Unset or empty: all steps.
 #  Step names (the app checks them; an unknown one gives a NOT RUN verdict
 #  that names it): plain, read-pages, read-section, view-page, follow-up,
-#  passages-only, F1, F2, F3, F4, F5.
+#  passages-only, F1, F2, F3, F4, F5 (the 7-page document), long-section,
+#  long-search, long-compare (a 40-page document).
+#  Per step it also prints the session's own TOOLS lines (passages
+#  retrieved, every tool call with its arguments in short, each round).
 #
 #  Limits: the full pass 11 minutes, the short pass 4 (steps that would start
 #  too late are skipped by the app; the app is killed 40 s after its limit);
@@ -50,7 +53,7 @@ BIN="$APP/Contents/MacOS/Skim"
 for LIST_VALUE in "$STEPS" "$SECOND_STEPS"; do
     if [ -n "$LIST_VALUE" ] && ! printf '%s' "$LIST_VALUE" | grep -Eq '^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$'; then
         echo "LIVECHECK: the step list '$LIST_VALUE' is not a comma list of step names; nothing was run"
-        echo "LIVECHECK VERDICT: NOT RUN (bad step list '$LIST_VALUE'; names: plain, read-pages, read-section, view-page, follow-up, passages-only, F1, F2, F3, F4, F5)"
+        echo "LIVECHECK VERDICT: NOT RUN (bad step list '$LIST_VALUE'; names: plain, read-pages, read-section, view-page, follow-up, passages-only, F1, F2, F3, F4, F5, long-section, long-search, long-compare)"
         exit 0
     fi
 done
@@ -136,12 +139,19 @@ requests = 0
 total = [0, 0, 0, 0]
 total_requests = 0
 usage = re.compile(r"usage input (\S+), output (\S+), cache read (\S+), cache creation (\S+)")
+# the session's own record of each tool call and of the passages sent
+tool = re.compile(r"SKAskSession: (tool round \d+: .*|retrieved \d+ passages.*|round \d+ done: .*)$")
+calls = []
 step = re.compile(r"SKASK-LIVECHECK (STEP \d+/\d+ \S+)")
 def num(s):
     return int(s) if s.isdigit() else 0
 lines = []
 with open(path, encoding="utf-8", errors="replace") as f:
     for line in f:
+        m = tool.search(line.rstrip())
+        if m:
+            calls.append(m.group(1)[:220])
+            continue
         m = usage.search(line)
         if m and "SKAskSession:" in line:
             values = [num(m.group(i)) for i in range(1, 5)]
@@ -150,6 +160,9 @@ with open(path, encoding="utf-8", errors="replace") as f:
             continue
         m = step.search(line)
         if m:
+            for call in calls:
+                lines.append("SKASK-LIVECHECK TOOLS %s %s: %s" % (name, m.group(1), call))
+            calls = []
             lines.append("SKASK-LIVECHECK USAGE %s %s: requests=%d input=%d output=%d cache-read=%d cache-creation=%d" % ((name, m.group(1), requests) + tuple(pending)))
             total = [a + b for a, b in zip(total, pending)]
             total_requests += requests

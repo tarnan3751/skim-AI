@@ -149,12 +149,21 @@ jobs:
           # passed through the environment, never pasted into the script
           HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
-          # "[livecheck:F4,F1]" runs only those steps on the first model and no
-          # second pass; plain "[livecheck]" runs everything.
-          STEPS=$(printf '%s' "$HEAD_COMMIT_MESSAGE" | sed -n 's/.*\[livecheck:\([A-Za-z0-9,_-]*\)\].*/\1/p' | head -1)
+          # A tag with a list of steps (the word livecheck, a colon and the
+          # step names, in square brackets) runs only those steps on the first
+          # model; the same with "livecheck-second" runs those on the second
+          # model. The plain tag runs everything. The LAST tag in the message
+          # counts, so a message that mentions the syntax earlier in its text
+          # does not change the run.
+          STEPS=$(printf '%s' "$HEAD_COMMIT_MESSAGE" | grep -o '\[livecheck:[A-Za-z0-9,_-]*\]' | tail -1 | sed 's/^\[livecheck://; s/\]$//')
+          SECOND=$(printf '%s' "$HEAD_COMMIT_MESSAGE" | grep -o '\[livecheck-second:[A-Za-z0-9,_-]*\]' | tail -1 | sed 's/^\[livecheck-second://; s/\]$//')
           if [ -n "$STEPS" ]; then
             export SKASK_LIVECHECK_STEPS="$STEPS"
             echo "live check: only $STEPS"
+          fi
+          if [ -n "$SECOND" ]; then
+            export SKASK_LIVECHECK_SECOND_STEPS="$SECOND"
+            echo "live check, second model: only $SECOND"
           fi
           bash FindAndAsk/tools/run-livecheck.sh "$BUILD_DIR/Release/Skim.app" "$LOG_DIR/livecheck" || true
 
