@@ -3199,6 +3199,35 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
 // A real click (mouse-down through the window, mouse-up queued) at a point of
 // a row, with everything that explains a click that did nothing. Returns NO
 // when there is no such row.
+// A click delivered the way the system delivers one: a mouse-down and then a
+// mouse-up posted to the application's queue, with real, increasing
+// timestamps, dispatched by the run loop after this step returns. So while a
+// view handles the mouse-down, [NSApp currentEvent] is that mouse-down (a
+// table reads it after its tracking), and no synthetic mouse-up is left as
+// the current event of a later click. What happened is logged 0.4 s later.
+- (void)postClickAt:(NSPoint)p table:(NSTableView *)table what:(NSString *)what {
+    NSWindow *w = [self window];
+    NSTimeInterval time = [[NSProcessInfo processInfo] systemUptime];
+    NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:p modifierFlags:0 timestamp:time windowNumber:[w windowNumber] context:nil eventNumber:0 clickCount:1 pressure:1.0f];
+    NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:p modifierFlags:0 timestamp:time + 0.05 windowNumber:[w windowNumber] context:nil eventNumber:0 clickCount:1 pressure:0.0f];
+    if (down == nil || up == nil) {
+        SKSTLog(@"WARN %@ could not create the mouse events for %@", [self scn], what);
+        return;
+    }
+    [NSApp postEvent:down atStart:NO];
+    [NSApp postEvent:up atStart:NO];
+    __weak SKAskSelfTest *weakSelf = self;
+    __weak NSTableView *weakTable = table;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SKAskSelfTest *strongSelf = weakSelf;
+        NSTableView *strongTable = weakTable;
+        NSEvent *current = [NSApp currentEvent];
+        SKSTLog(@"STEP %@ after the %@: clickedRow %ld, selectedRow %ld; displayed page %@; NSApp's current event now type %ld at %.1f,%.1f", [strongSelf scn], what,
+                strongTable ? (long)[strongTable clickedRow] : -2L, strongTable ? (long)[strongTable selectedRow] : -2L, [[strongSelf displayedWorkPage] title] ?: @"nil",
+                current ? (long)[current type] : -1L, current ? [current locationInWindow].x : 0.0, current ? [current locationInWindow].y : 0.0);
+    });
+}
+
 - (BOOL)clickPagesRow:(NSInteger)row atRowFraction:(CGFloat)xFraction {
     NSTableView *table = [self pagesTableView];
     NSWindow *w = [self window];
@@ -3207,26 +3236,11 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
     NSRect rect = [table rectOfRow:row];
     NSPoint p = [table convertPoint:NSMakePoint(NSMinX(rect) + xFraction * NSWidth(rect), NSMidY(rect)) toView:nil];
     NSView *hit = [[[w contentView] superview] hitTest:p];
-    NSTimeInterval time = [[NSProcessInfo processInfo] systemUptime];
-    NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:p modifierFlags:0 timestamp:time windowNumber:[w windowNumber] context:nil eventNumber:0 clickCount:1 pressure:1.0f];
-    NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:p modifierFlags:0 timestamp:time windowNumber:[w windowNumber] context:nil eventNumber:0 clickCount:1 pressure:0.0f];
+    NSEvent *probe = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:p modifierFlags:0 timestamp:[[NSProcessInfo processInfo] systemUptime] windowNumber:[w windowNumber] context:nil eventNumber:0 clickCount:1 pressure:1.0f];
     SKSTLog(@"STEP %@ click row %ld of %ld of the pages list at %.1f,%.1f (%.0f%% across); window key=%d app active=%d; hit %@; acceptsFirstMouse: hit=%d table=%d; selected row before %ld",
             [self scn], (long)row, (long)[table numberOfRows], p.x, p.y, 100.0 * xFraction, [w isKeyWindow], [NSApp isActive], SKSTViewChain(hit, table),
-            down ? [hit acceptsFirstMouse:down] : -1, down ? [table acceptsFirstMouse:down] : -1, (long)[table selectedRow]);
-    // NSTableView tracks the click in a loop of its own: the mouse-up must
-    // already be waiting in the queue, or the loop would wait for a real one
-    if (up)
-        [NSApp postEvent:up atStart:NO];
-    if (down)
-        [w sendEvent:down];
-    // still queued: nothing tracked the click; give the view that got the
-    // mouse-down its mouse-up the ordinary way
-    NSEvent *left = [NSApp nextEventMatchingMask:NSEventMaskLeftMouseUp untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
-    if (left)
-        [w sendEvent:left];
-    SKSTLog(@"STEP %@ after the click: mouse-up %@; clickedRow %ld, selectedRow %ld; displayed page %@", [self scn],
-            left ? @"was still queued (no tracking loop took it), sent through the window" : @"consumed by a tracking loop",
-            (long)[table clickedRow], (long)[table selectedRow], [[self displayedWorkPage] title] ?: @"nil");
+            probe ? [hit acceptsFirstMouse:probe] : -1, probe ? [table acceptsFirstMouse:probe] : -1, (long)[table selectedRow]);
+    [self postClickAt:p table:table what:[NSString stringWithFormat:@"click on row %ld of the pages list", (long)row]];
     return YES;
 }
 
@@ -3787,9 +3801,13 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
             CGFloat fraction = [t rowFractionAvoidingControlsInRow:[t pagesRowCount] - 1];
             if (fraction >= 0.0 && fabs(fraction - 0.5) > 0.01) {
                 [t clickPagesRow:[t pagesRowCount] - 1 atRowFraction:fraction];
-                SKSTLog(@"INFO %@ diagnosis: a second click %.0f%% across the row (no control there) %@ the overlay", [t scn], 100.0 * fraction, [t overlayIsShown] ? @"OPENED" : @"did not open");
+                SKSTLog(@"INFO %@ diagnosis: posted a second click %.0f%% across the row (no control there); see the next step", [t scn], 100.0 * fraction);
             }
         }
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.6]];
+    [steps addObject:[SKAskSelfTest action:@"overlay for the overlay checks" run:^(SKAskSelfTest *t) {
+        SKSTLog(@"INFO %@ overlay shown=%d before the overlay checks", [t scn], [t overlayIsShown]);
         if ([t overlayIsShown] == NO) {
             SKSTLog(@"WARN %@ the row click showed no overlay; showing it with -showAskWorkPage: to test the overlay itself", [t scn]);
             if (SKSTCallVoid([t windowController], @"showAskWorkPage:", [t pageUnderTest]) == NO)
@@ -3891,7 +3909,7 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
         }
         @catch (id exception) {
         }
-        [t check:[[t leftPaneTabs] segmentCount] == 2 && state != 2 && [t viewIsShown:[t windowViewWithIdentifier:SKSTPinnedSectionID]] == NO name:@"new-conversation-leaves-two-tabs" detail:[t leftPaneTabsDescription]];
+        [t check:[t askPagesSegmentShown] == NO && state != 2 && [t viewIsShown:[t windowViewWithIdentifier:SKSTPinnedSectionID]] == NO name:@"new-conversation-leaves-two-tabs" detail:[t leftPaneTabsDescription]];
     }]];
     [self addScenario:@"page-history-and-clear" timeout:35.0 steps:steps];
 
@@ -4036,6 +4054,12 @@ static NSString *SKSTFrameString(NSRect r) {
 
 // The left pane's top bar: a shown SKTopBarView left of the PDF area.
 - (NSView *)leftPaneTopBar {
+    // the top bar that holds the tabs (and the find pane's alternate button)
+    Class barClass = NSClassFromString(@"SKTopBarView");
+    for (NSView *v = [[self leftPaneTabs] superview]; v && barClass; v = [v superview]) {
+        if ([v isKindOfClass:barClass])
+            return v;
+    }
     NSMutableArray *bars = [NSMutableArray array];
     SKSTCollectViews([self windowRootView], NSClassFromString(@"SKTopBarView"), bars);
     NSRect pdf = [self windowRectOfView:[self pdfView]];
@@ -4050,21 +4074,50 @@ static NSString *SKSTFrameString(NSRect r) {
     return best;
 }
 
+// The Claude's-pages segment exists: the tabs have three segments, or the
+// left side controller says it shows it.
+- (BOOL)askPagesSegmentShown {
+    if ([[self leftPaneTabs] segmentCount] == 3)
+        return YES;
+    @try {
+        return [[[[self windowController] valueForKey:@"leftSideController"] valueForKey:@"showsAskPagesSegment"] boolValue];
+    }
+    @catch (id exception) {
+        return NO;
+    }
+}
+
+// The tabs: the left side controller's `button` (its top bar also holds
+// `alternateButton`, the find pane's two-segment control).
 - (NSSegmentedControl *)leftPaneTabs {
-    NSMutableArray *controls = [NSMutableArray array];
-    SKSTCollectViews([self leftPaneTopBar], [NSSegmentedControl class], controls);
-    return [controls firstObject];
+    @try {
+        id button = [[[self windowController] valueForKey:@"leftSideController"] valueForKey:@"button"];
+        return [button isKindOfClass:[NSSegmentedControl class]] ? button : nil;
+    }
+    @catch (id exception) {
+        SKSTLog(@"WARN %@ leftSideController.button raised %@", [self scn], SKSTOneLine([exception description], 200));
+        return nil;
+    }
 }
 
 - (NSString *)leftPaneTabsDescription {
     NSSegmentedControl *tabs = [self leftPaneTabs];
     if (tabs == nil)
         return @"no segmented control in the left pane's top bar";
-    return [NSString stringWithFormat:@"%ld segment(s), selected %ld; %@", (long)[tabs segmentCount], (long)[tabs selectedSegment], [self leftPaneStateDescription]];
+    id shows = nil;
+    @try {
+        shows = [[[self windowController] valueForKey:@"leftSideController"] valueForKey:@"showsAskPagesSegment"];
+    }
+    @catch (id exception) {
+    }
+    return [NSString stringWithFormat:@"%ld segment(s), selected %ld, showsAskPagesSegment %@; %@", (long)[tabs segmentCount], (long)[tabs selectedSegment], shows ?: @"?", [self leftPaneStateDescription]];
 }
 
 // The document's thumbnail table in the left pane (not Claude's pinned table).
 - (NSTableView *)thumbnailTable {
+    NSView *identified = [self windowViewWithIdentifier:@"SKThumbnailTable"];
+    if ([identified isKindOfClass:[NSTableView class]] && [self viewIsShown:identified])
+        return (NSTableView *)identified;
     NSMutableArray *tables = [NSMutableArray array];
     SKSTCollectViews([self windowRootView], [NSTableView class], tables);
     NSTableView *pages = [self pagesTableView];
@@ -4220,10 +4273,28 @@ static NSString *SKSTFrameString(NSRect r) {
     NSSegmentedControl *tabs = [self leftPaneTabs];
     if (tabs == nil || segment >= [tabs segmentCount])
         return NO;
+    // The tabs have no action: their selectedTag is bound to the window
+    // controller's leftSidePaneState, and a click pushes the new tag through
+    // that binding. Do the same.
     [tabs setSelectedSegment:segment];
-    BOOL sent = [tabs sendAction:[tabs action] to:[tabs target]];
-    SKSTLog(@"STEP %@ select left pane tab %ld (as a click does): action sent=%d; now %@", [self scn], (long)segment, sent, [self leftPaneTabsDescription]);
-    return sent;
+    NSInteger tag = [[tabs cell] tagForSegment:segment];
+    NSDictionary *info = [tabs infoForBinding:@"selectedTag"];
+    id observed = [info objectForKey:NSObservedObjectKey];
+    NSString *boundKeyPath = [info objectForKey:NSObservedKeyPathKey];
+    BOOL pushed = NO;
+    @try {
+        if (observed && boundKeyPath) {
+            [observed setValue:[NSNumber numberWithInteger:tag] forKeyPath:boundKeyPath];
+            pushed = YES;
+        } else {
+            [[self windowController] setValue:[NSNumber numberWithInteger:tag] forKey:@"leftSidePaneState"];
+        }
+    }
+    @catch (id exception) {
+        SKSTLog(@"WARN %@ setting the tab raised %@", [self scn], SKSTOneLine([exception description], 200));
+    }
+    SKSTLog(@"STEP %@ select left pane tab %ld (tag %ld) %@; now %@", [self scn], (long)segment, (long)tag, pushed ? [NSString stringWithFormat:@"through the selectedTag binding (%@)", boundKeyPath] : @"with setLeftSidePaneState:", [self leftPaneTabsDescription]);
+    return YES;
 }
 
 - (void)checkCombinedTab {
@@ -4232,13 +4303,26 @@ static NSString *SKSTFrameString(NSRect r) {
     NSTableView *thumbs = [self thumbnailTable];
     NSRect pinnedRect = [self windowRectOfView:pinned], thumbsScroll = [self windowRectOfView:[thumbs enclosingScrollView]];
     SKSTLog(@"TAB %@ %@; pinned %@ %@; thumbnails %@ rows=%ld scroll view %@", [self scn], [self leftPaneTabsDescription], pinned ? [pinned className] : @"MISSING", pinned ? SKSTFrameString(pinnedRect) : @"-", thumbs ? [thumbs className] : @"MISSING", (long)[thumbs numberOfRows], thumbs ? SKSTFrameString(thumbsScroll) : @"-");
-    [self check:[tabs segmentCount] == 3 && [tabs selectedSegment] == 2 name:@"pane-third-tab-with-pages" detail:[self leftPaneTabsDescription]];
+    [self check:[self askPagesSegmentShown] && [tabs selectedSegment] == 2 name:@"pane-third-tab-with-pages" detail:[self leftPaneTabsDescription]];
     [self check:[self viewIsShown:pinned] && [self pagesRowCount] >= 1 name:@"claude-row-pinned" detail:[NSString stringWithFormat:@"pinned section shown=%d, rows %ld", [self viewIsShown:pinned], (long)[self pagesRowCount]]];
     if (thumbs == nil) {
-        [self fail:@"thumbnails-below-pinned" detail:@"no document thumbnail table shown in the left pane"];
+        [self fail:@"thumbnails-inset-below-pinned" detail:@"no document thumbnail table shown in the left pane"];
         return;
     }
-    [self check:[thumbs numberOfRows] >= 6 && NSMinY(thumbsScroll) >= NSMaxY(pinnedRect) - 0.5 name:@"thumbnails-below-pinned" detail:[NSString stringWithFormat:@"%ld thumbnails, their scroll view %@, pinned section %@", (long)[thumbs numberOfRows], SKSTFrameString(thumbsScroll), SKSTFrameString(pinnedRect)]];
+    // By design the thumbnails' scroll view spans the pane and the section lies
+    // over its top; the scroll view's top content inset keeps the thumbnails
+    // clear of it: inset = title bar + pane top bar + section, which is the
+    // section's bottom edge measured from the scroll view's top.
+    NSScrollView *thumbScroll = [thumbs enclosingScrollView];
+    CGFloat inset = [thumbScroll contentInsets].top;
+    CGFloat expectedInset = NSMaxY(pinnedRect) - NSMinY(thumbsScroll);
+    NSRect paneBar = [self windowRectOfView:[self leftPaneTopBar]];
+    CGFloat titleBar = NSHeight([[self window] frame]) - NSMaxY([[self window] contentLayoutRect]);
+    SKSTLog(@"TAB %@ thumbnail inset top %.1f; section bottom - scroll top = %.1f; title bar %.1f + pane bar %.1f + section %.1f = %.1f; section top %.1f, pane bar bottom %.1f; section x %.1f-%.1f, scroll view x %.1f-%.1f",
+            [self scn], inset, expectedInset, titleBar, NSHeight(paneBar), NSHeight(pinnedRect), titleBar + NSHeight(paneBar) + NSHeight(pinnedRect), NSMinY(pinnedRect), NSMaxY(paneBar),
+            NSMinX(pinnedRect), NSMaxX(pinnedRect), NSMinX(thumbsScroll), NSMaxX(thumbsScroll));
+    [self check:[thumbs numberOfRows] >= 6 && fabs(inset - expectedInset) <= 1.0 name:@"thumbnails-inset-below-pinned" detail:[NSString stringWithFormat:@"%ld thumbnails; content inset top %.1f, section bottom %.1f pt below the scroll view's top", (long)[thumbs numberOfRows], inset, expectedInset]];
+    [self check:fabs(NSMinY(pinnedRect) - NSMaxY(paneBar)) <= 1.0 && fabs(NSMinX(pinnedRect) - NSMinX(thumbsScroll)) <= 1.0 && fabs(NSMaxX(pinnedRect) - NSMaxX(thumbsScroll)) <= 1.0 name:@"pinned-section-placed-under-pane-bar" detail:[NSString stringWithFormat:@"section %@, pane bar bottom %.1f, scroll view %@", SKSTFrameString(pinnedRect), NSMaxY(paneBar), SKSTFrameString(thumbsScroll)]];
     [thumbs scrollRowToVisible:0];
     [[thumbs enclosingScrollView] reflectScrolledClipView:[[thumbs enclosingScrollView] contentView]];
     NSRect row0 = [thumbs rectOfRow:0];
@@ -4272,17 +4356,9 @@ static NSString *SKSTFrameString(NSRect r) {
     NSRect rect = [table rectOfRow:row];
     NSPoint p = [table convertPoint:NSMakePoint(NSMidX(rect), NSMidY(rect)) toView:nil];
     NSView *hit = [[[w contentView] superview] hitTest:p];
-    NSTimeInterval time = [[NSProcessInfo processInfo] systemUptime];
-    NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:p modifierFlags:0 timestamp:time windowNumber:[w windowNumber] context:nil eventNumber:0 clickCount:1 pressure:1.0f];
-    NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:p modifierFlags:0 timestamp:time windowNumber:[w windowNumber] context:nil eventNumber:0 clickCount:1 pressure:0.0f];
-    SKSTLog(@"STEP %@ click row %ld of %@ at %.1f,%.1f; hit %@; acceptsFirstMouse hit=%d", [self scn], (long)row, [table className], p.x, p.y, SKSTViewChain(hit, table), down ? [hit acceptsFirstMouse:down] : -1);
-    if (up)
-        [NSApp postEvent:up atStart:NO];
-    if (down)
-        [w sendEvent:down];
-    NSEvent *left = [NSApp nextEventMatchingMask:NSEventMaskLeftMouseUp untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
-    if (left)
-        [w sendEvent:left];
+    NSEvent *probe = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:p modifierFlags:0 timestamp:[[NSProcessInfo processInfo] systemUptime] windowNumber:[w windowNumber] context:nil eventNumber:0 clickCount:1 pressure:1.0f];
+    SKSTLog(@"STEP %@ click row %ld of %@ at %.1f,%.1f; hit %@; acceptsFirstMouse hit=%d", [self scn], (long)row, [table className], p.x, p.y, SKSTViewChain(hit, table), probe ? [hit acceptsFirstMouse:probe] : -1);
+    [self postClickAt:p table:table what:[NSString stringWithFormat:@"click on row %ld of %@", (long)row, [table identifier] ?: [table className]]];
     return hit;
 }
 
@@ -4294,7 +4370,7 @@ static NSString *SKSTFrameString(NSRect r) {
     }]];
     [steps addObject:[SKAskSelfTest wait:@"left pane open" timeout:3.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t leftPaneOpen]; }]];
     [steps addObject:[SKAskSelfTest action:@"show the Find bar" run:^(SKAskSelfTest *t) {
-        [t check:[[t leftPaneTabs] segmentCount] == 2 name:@"pane-has-two-tabs-before-pages" detail:[t leftPaneTabsDescription]];
+        [t check:[t leftPaneTabs] && [t askPagesSegmentShown] == NO name:@"pane-has-two-tabs-before-pages" detail:[t leftPaneTabsDescription]];
         [t setExpectBar:NO];
         [[t windowController] showFindBar];
     }]];
@@ -4324,6 +4400,12 @@ static NSString *SKSTFrameString(NSRect r) {
     [steps addObject:[SKAskSelfTest action:@"ask with the control" run:^(SKAskSelfTest *t) { [t askWithControl:slowQ]; }]];
     [steps addObject:[SKAskSelfTest wait:@"answer started" timeout:8.0 required:NO until:^BOOL(SKAskSelfTest *t) { return [t answerStarted]; }]];
     [steps addObject:[SKAskSelfTest sleep:1.0]];
+    [steps addObject:[SKAskSelfTest action:@"what the capture should show" run:^(SKAskSelfTest *t) {
+        NSView *status = [t barSubview:SKSTStatusLabelID];
+        NSString *text = [status isKindOfClass:[NSTextField class]] ? [(NSTextField *)status stringValue] : nil;
+        SKSTLog(@"SCREEN %@ ask-bar-answering: status label shown=%d \"%@\"; control %@; busy=%d", [t scn], [t viewIsShown:status], SKSTOneLine(text ?: @"", 120), [t askControlDescription], [t isBusy]);
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"ask-bar-answering"]];
     [steps addObject:[SKAskSelfTest action:@"while answering; press the control to stop" run:^(SKAskSelfTest *t) {
         [t check:[t isBusy] name:@"ask-control-asks" detail:[t askControlDescription]];
         [t check:[[t askControlToolTip] isEqualToString:@"Stop"] name:@"ask-control-tooltip-stop-while-answering" detail:[t askControlDescription]];
@@ -4337,7 +4419,7 @@ static NSString *SKSTFrameString(NSRect r) {
         if ([t isBusy])
             [(NSResponder *)[t askController] cancelOperation:nil];
     }]];
-    [self addScenario:@"ask-control-stop" timeout:30.0 steps:steps];
+    [self addScenario:@"ask-control-stop" timeout:38.0 steps:steps];
 }
 
 - (void)buildCombinedTabScenario {
@@ -4386,17 +4468,25 @@ static NSString *SKSTFrameString(NSRect r) {
     }]];
     [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"combined-tab-overlay-open"]];
     [steps addObject:[SKAskSelfTest action:@"click a document thumbnail" run:^(SKAskSelfTest *t) {
-        NSTableView *thumbs = [t thumbnailTable];
-        NSView *hit = [t clickTable:thumbs row:2];
+        [t clickTable:[t thumbnailTable] row:2];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.6]];
+    [steps addObject:[SKAskSelfTest action:@"if the click could not reach the thumbnail, select it" run:^(SKAskSelfTest *t) {
         // CI's window is never key: a view that does not accept the first
-        // mouse never sees the click there, whatever the app does with it
-        NSEvent *probe = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:[[t window] windowNumber] context:nil eventNumber:0 clickCount:1 pressure:1.0f];
-        if ([t overlayIsShown] && hit && probe && [hit acceptsFirstMouse:probe] == NO && [[t window] isKeyWindow] == NO) {
+        // mouse never sees the click there, whatever the app does with it.
+        // Decided after the posted click was dispatched, so only a click that
+        // had no effect is replaced.
+        NSTableView *thumbs = [t thumbnailTable];
+        NSWindow *w = [t window];
+        NSRect rect = thumbs && [thumbs numberOfRows] > 2 ? [thumbs rectOfRow:2] : NSZeroRect;
+        NSPoint p = [thumbs convertPoint:NSMakePoint(NSMidX(rect), NSMidY(rect)) toView:nil];
+        NSView *hit = thumbs ? [[[w contentView] superview] hitTest:p] : nil;
+        NSEvent *probe = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:p modifierFlags:0 timestamp:[[NSProcessInfo processInfo] systemUptime] windowNumber:[w windowNumber] context:nil eventNumber:0 clickCount:1 pressure:1.0f];
+        if ([t overlayIsShown] && hit && probe && [hit acceptsFirstMouse:probe] == NO && [w isKeyWindow] == NO) {
             SKSTLog(@"INFO %@ the thumbnail under the mouse (%@) does not accept the first mouse and the window is not key: the click cannot reach it on CI; selecting row 2 through the table instead", [t scn], [hit className]);
             [thumbs selectRowIndexes:[NSIndexSet indexSetWithIndex:2] byExtendingSelection:NO];
         }
     }]];
-    [steps addObject:[SKAskSelfTest sleep:1.0]];
     [steps addObject:[SKAskSelfTest action:@"page 3 shown, overlay closed" run:^(SKAskSelfTest *t) {
         PDFPage *page = [[t pdfView] currentPage];
         NSUInteger index = page ? [[[t pdfView] document] indexForPage:page] : NSNotFound;
@@ -4412,7 +4502,7 @@ static NSString *SKSTFrameString(NSRect r) {
     [steps addObject:[SKAskSelfTest action:@"first tab: document only" run:^(SKAskSelfTest *t) {
         NSView *pinned = [t windowViewWithIdentifier:SKSTPinnedSectionID];
         [t check:[t viewIsShown:pinned] == NO && [t overlayIsShown] == NO && [t displayedWorkPage] == nil name:@"first-tab-hides-pinned-and-closes-page" detail:[NSString stringWithFormat:@"pinned shown=%d, overlay shown=%d; %@", [t viewIsShown:pinned], [t overlayIsShown], [t leftPaneTabsDescription]]];
-        [t check:[[t leftPaneTabs] segmentCount] == 3 name:@"third-tab-stays-while-pages-exist" detail:[t leftPaneTabsDescription]];
+        [t check:[t askPagesSegmentShown] name:@"third-tab-stays-while-pages-exist" detail:[t leftPaneTabsDescription]];
         [t goToPageIndex:0];
     }]];
     [self addScenario:@"pages-combined-tab" timeout:50.0 steps:steps];

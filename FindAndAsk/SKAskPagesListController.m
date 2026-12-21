@@ -170,7 +170,9 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         return;
     NSInteger upRow = downRow;
     NSEvent *upEvent = [NSApp currentEvent];
-    if ([upEvent type] == NSEventTypeLeftMouseUp && [upEvent window] == [self window])
+    // only a release that belongs to this press: when super returns without
+    // tracking, the current event can be an older mouse-up from another click
+    if ([upEvent type] == NSEventTypeLeftMouseUp && [upEvent window] == [self window] && [upEvent timestamp] >= [event timestamp])
         upRow = [self rowAtPoint:[self convertPoint:[upEvent locationInWindow] fromView:nil]];
     if (upRow == downRow && [[self delegate] respondsToSelector:@selector(askPagesTableView:didClickRow:)])
         [(id<SKAskPagesTableViewDelegate>)[self delegate] askPagesTableView:self didClickRow:downRow];
