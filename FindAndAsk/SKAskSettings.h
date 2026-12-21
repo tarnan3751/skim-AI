@@ -97,6 +97,14 @@ extern NSNotificationName const SKAskAPIKeyDidChangeNotification;
 /// notification.
 + (BOOL)isUsingTestEndpoint;
 
+/// Live check only (SKAskLiveCheck): holds `key` in memory for this process
+/// instead of the Keychain, when the launch arguments carry both
+/// `-SKAskLiveCheck YES` and `-SKAskLiveCheckKeyFromEnvironment YES` and no
+/// test endpoint. Then +APIKey returns it, +hasAPIKey returns YES and
+/// +setAPIKey: touches nothing and returns NO. Never stored or logged.
+/// Returns NO, and changes nothing, in any other launch or for an empty key.
++ (BOOL)useInMemoryAPIKeyForLiveCheck:(NSString *)key;
+
 @end
 
 NS_ASSUME_NONNULL_END

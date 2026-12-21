@@ -66,8 +66,8 @@
 #import "SKAskAnswer.h"
 #import "SKAskSettings.h"
 #import "SKAskErrors.h"
+#import "SKAskWorkPage.h"
 
-#define SKLC_STEP_COUNT            6
 #define SKLC_DEFAULT_STEP_TIMEOUT  180.0
 #define SKLC_MIN_STEP_TIMEOUT      30.0
 #define SKLC_MAX_STEP_TIMEOUT      900.0
@@ -81,11 +81,25 @@
 // document would be sent and no tool would ever be needed.
 #define SKLC_PASSAGE_BUDGET        2000
 #define SKLC_MAIN_THREAD_STALL     120.0
+// Round 8: Claude's pages. Each page gets this long to typeset after the
+// answer; a figure that fell back has its fence printed up to this length.
+#define SKLC_PAGE_TIMEOUT          90.0
+#define SKLC_SOURCE_LIMIT          1500
+#define SKLC_BAND_POINTS           800.0
+#define SKLC_BAND_PIXELS           700.0
 
 static NSString * const SKLCEnableKey = @"SKAskLiveCheck";
 static NSString * const SKLCPDFKey = @"SKAskLiveCheckPDF";
 static NSString * const SKLCTimeoutKey = @"SKAskLiveCheckTimeout";
 static NSString * const SKLCSelfTestKey = @"SKAskSelfTest";
+// unattended runs (CI): the key from the environment variable
+// ANTHROPIC_API_KEY, the evidence images, a subset of the steps, a limit on
+// the whole run
+static NSString * const SKLCKeyFromEnvironmentKey = @"SKAskLiveCheckKeyFromEnvironment";
+static NSString * const SKLCOutputKey = @"SKAskLiveCheckOutput";
+static NSString * const SKLCStepsKey = @"SKAskLiveCheckSteps";
+static NSString * const SKLCRunLimitKey = @"SKAskLiveCheckRunLimit";
+static const char * const SKLCKeyVariable = "ANTHROPIC_API_KEY";
 // Optional Info.plist key the CI could stamp with the commit (not set today).
 static NSString * const SKLCCommitInfoKey = @"SKAskGitCommit";
 
@@ -94,7 +108,8 @@ enum {
     SKLCExitWarn = 1,
     SKLCExitFail = 2,
     SKLCExitNotRun = 3,
-    SKLCExitAborted = 4
+    SKLCExitAborted = 4,
+    SKLCExitNoKeyInEnvironment = 5
 };
 
 static NSString *SKLCKeyGuard = nil;
@@ -440,6 +455,10 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
 @property (nonatomic, copy) NSArray<NSNumber *> *expectedCitedPages;
 @property (nonatomic, copy) NSArray<NSArray<NSString *> *> *expectedFacts;
 @property (nonatomic, copy) NSString *skipReason;
+// round 8: steps that ask for Claude's pages
+@property (nonatomic) BOOL makesPages;
+@property (nonatomic, copy) NSArray<NSArray<NSString *> *> *expectedKindGroups;   // each group: one of these kinds
+@property (nonatomic) BOOL forbidFailedLibraries;
 // results
 @property (nonatomic, copy) NSString *result;   // PASS WARN FAIL TIMEOUT SKIP
 @property (nonatomic, copy) NSString *failureSummary;
@@ -478,6 +497,13 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
 @property (nonatomic) NSUInteger lastTextLength;
 @property (nonatomic) NSUInteger answersBefore;
 @property (nonatomic) NSUInteger totalToolRounds;
+// round 8: pages
+@property (nonatomic) NSUInteger pagesBefore;
+@property (nonatomic, strong) NSMapTable *pageSeen;      // SKAskWorkPage -> NSNumber (time first seen)
+@property (nonatomic, strong) NSMapTable *pageSettled;   // SKAskWorkPage -> NSNumber (time it became Ready or Failed)
+@property (nonatomic, copy) NSString *outputDirectory;
+@property (nonatomic) double runLimit;                   // 0: none
+@property (nonatomic) NSUInteger imagesWritten;
 @end
 
 @implementation SKAskLiveCheck
@@ -520,7 +546,9 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     [self setRetryReasons:[NSMutableArray array]];
     [self setActivities:[NSMutableArray array]];
 
-    SKLCLog(@"Find and Ask live check: asks Claude %d questions through the REAL Anthropic API with the API key stored in your Keychain; this costs a few cents. The key and the document's text are never printed; answers are cut to their first %d characters.", SKLC_STEP_COUNT, SKLC_EXCERPT_LENGTH);
+    id fromEnvironmentValue = SKLCArgument(SKLCKeyFromEnvironmentKey);
+    BOOL keyFromEnvironment = [fromEnvironmentValue respondsToSelector:@selector(boolValue)] && [fromEnvironmentValue boolValue];
+    SKLCLog(@"Find and Ask live check: asks Claude a series of questions through the REAL Anthropic API with %@; this costs a few cents. The key and the document's text are never printed; answers are cut to their first %d characters.", keyFromEnvironment ? @"the API key from the environment" : @"the API key stored in your Keychain", SKLC_EXCERPT_LENGTH);
 
     // Latch the test-endpoint decision before the argument domain is touched.
     BOOL testEndpoint = [SKAskSettings isUsingTestEndpoint] || SKLCArgument(SKAskTestEndpointKey) != nil;
@@ -536,12 +564,35 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
 
     [self logEnvironment];
 
-    SKLCLog(@"reading the API key from the Keychain (if macOS asks whether Skim may use it, choose Allow)");
-    if ([SKAskSettings hasAPIKey] == NO) {
-        [self notRun:@"no API key is stored; set one in Skim (Shift-Cmd-F, the magnifier menu in the Ask field, Set API Key…) and run this again"];
-        return;
+    if (keyFromEnvironment) {
+        // Read only with both flags; held in memory for this run, never
+        // stored, never printed (not even its length), and taken out of the
+        // environment so that nothing started later inherits it.
+        const char *raw = getenv(SKLCKeyVariable);
+        NSString *key = raw ? [NSString stringWithUTF8String:raw] : nil;
+        NSMutableCharacterSet *junk = [[NSCharacterSet whitespaceAndNewlineCharacterSet] mutableCopy];
+        [junk formUnionWithCharacterSet:[NSCharacterSet controlCharacterSet]];
+        key = [[key componentsSeparatedByCharactersInSet:junk] componentsJoinedByString:@""];
+        unsetenv(SKLCKeyVariable);
+        if ([key length] == 0) {
+            SKLCLog(@"VERDICT: NOT RUN - no key in the environment (-SKAskLiveCheckKeyFromEnvironment YES was given, but ANTHROPIC_API_KEY is empty or not set). exit=%d", SKLCExitNoKeyInEnvironment);
+            [self quitWithStatus:SKLCExitNoKeyInEnvironment];
+            return;
+        }
+        SKLCKeyGuard = [key copy];
+        if ([SKAskSettings useInMemoryAPIKeyForLiveCheck:key] == NO) {
+            [self notRun:@"the app would not hold the key from the environment in memory (the launch arguments do not allow it)"];
+            return;
+        }
+        SKLCLog(@"API key: from the environment");
+    } else {
+        SKLCLog(@"reading the API key from the Keychain (if macOS asks whether Skim may use it, choose Allow)");
+        if ([SKAskSettings hasAPIKey] == NO) {
+            [self notRun:@"no API key is stored; set one in Skim (Shift-Cmd-F, the magnifier menu in the Ask field, Set API Key…) and run this again"];
+            return;
+        }
+        SKLCKeyGuard = [[SKAskSettings APIKey] copy];
     }
-    SKLCKeyGuard = [[SKAskSettings APIKey] copy];
     NSString *model = [SKAskSettings model];
     SKLCLog(@"model=%@ (%@); to try another, add -SKAskModel <id> (offered: %@)", model, [SKAskSettings displayNameForModel:model], [[SKAskSettings availableModels] componentsJoinedByString:@", "]);
 
@@ -550,6 +601,17 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     if ([timeoutValue respondsToSelector:@selector(doubleValue)] && [timeoutValue doubleValue] > 0.0)
         timeout = MIN(MAX([timeoutValue doubleValue], SKLC_MIN_STEP_TIMEOUT), SKLC_MAX_STEP_TIMEOUT);
     [self setStepTimeout:timeout];
+    id runLimit = SKLCArgument(SKLCRunLimitKey);
+    if ([runLimit respondsToSelector:@selector(doubleValue)] && [runLimit doubleValue] > 0.0)
+        [self setRunLimit:MAX([runLimit doubleValue], 60.0)];
+    id output = SKLCArgument(SKLCOutputKey);
+    if ([output isKindOfClass:[NSString class]] && [(NSString *)output length] > 0) {
+        NSString *directory = [(NSString *)output stringByExpandingTildeInPath];
+        if ([[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:NULL])
+            [self setOutputDirectory:directory];
+        else
+            SKLCLog(@"WARN could not create the output directory for the page images; none will be written");
+    }
 
     [self applyRunSettings];
 
@@ -561,13 +623,26 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
         return;
     }
 
-    double budget = SKLC_INDEX_TIMEOUT + SKLC_STEP_COUNT * (timeout + SKLC_GAP + 5.0) + 60.0;
+    if ([self selectSteps] == NO)
+        return;
+    NSUInteger pageSteps = 0;
+    for (SKLCStep *step in [self steps])
+        pageSteps += [step makesPages] ? 1 : 0;
+    double budget = SKLC_INDEX_TIMEOUT + [[self steps] count] * (timeout + SKLC_GAP + 5.0) + pageSteps * 3.0 * SKLC_PAGE_TIMEOUT + 60.0;
+    // with a run limit, the steps that would start too late are skipped and
+    // the verdict comes in time; the watchdog is only the last resort
+    if ([self runLimit] > 0.0)
+        budget = [self runLimit] + 30.0;
     atomic_store(&SKLCDeadline, CFAbsoluteTimeGetCurrent() + budget);
+    SKLCLog(@"steps: %@; limits: %.0fs per answer, %.0fs per page%@; page images: %@", [[[self steps] valueForKey:@"name"] componentsJoinedByString:@", "], timeout, SKLC_PAGE_TIMEOUT, [self runLimit] > 0.0 ? [NSString stringWithFormat:@", %.0fs for the run", [self runLimit]] : @"", [self outputDirectory] ? @"written to the output directory" : @"not written (no -SKAskLiveCheckOutput)");
+    [self setPageSeen:[NSMapTable weakToStrongObjectsMapTable]];
+    [self setPageSettled:[NSMapTable weakToStrongObjectsMapTable]];
     [self startWatchdog];
 
     SKAskSession *session = [[SKAskSession alloc] initWithPDFDocument:[self document]];
     [session setDelegate:self];
     [self setSession:session];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(workPagesDidChange:) name:SKAskSessionWorkPagesDidChangeNotification object:session];
     [self startIndexing];
 }
 
@@ -882,7 +957,77 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     [step setExpectedFacts:@[@[@"1873"]]];
     [steps addObject:step];
 
+    [steps addObjectsFromArray:[self pageSteps:YES]];
     return steps;
+}
+
+// Round 8: what Claude itself writes on its pages (figures drawn by the
+// bundled libraries). Short questions; the document is the built-in one, so
+// printing a figure's source that fell back is harmless.
+- (NSArray<SKLCStep *> *)pageSteps:(BOOL)builtInDocument {
+    NSMutableArray *steps = [NSMutableArray array];
+    SKLCStep *step;
+    if (builtInDocument) {
+        step = [[SKLCStep alloc] init];
+        [step setName:@"F1"];
+        [step setPurpose:@"a page with a flowchart and a chart"];
+        [step setQuestion:@"Make me a page with a flowchart of how the hill bakers keep a sourdough starter going, and a bar chart comparing the Corvath lighthouse's height with the Vellan glacier's thickness."];
+        [step setMakesPages:YES];
+        [step setExpectedKindGroups:@[@[@"mermaid", @"dot"], @[@"vega-lite", @"tikz"]]];
+        [steps addObject:step];
+    }
+
+    step = [[SKLCStep alloc] init];
+    [step setName:@"F2"];
+    [step setPurpose:@"a mathematical page with TikZ figures"];
+    [step setQuestion:@"Make me a page with TikZ figures: a right triangle with labelled sides, a pgfplots plot of y = x squared, and a commutative square."];
+    [step setMakesPages:YES];
+    [step setExpectedKindGroups:@[@[@"tikz"]]];
+    [steps addObject:step];
+
+    step = [[SKLCStep alloc] init];
+    [step setName:@"F3"];
+    [step setPurpose:@"a study sheet: callouts, footnote, pseudocode, Python, chemistry"];
+    [step setQuestion:@"Make me a study sheet on binary search with a definition and a theorem callout, a footnote, pseudocode, a Python version, and the chemical equation for burning methane."];
+    [step setMakesPages:YES];
+    [step setExpectedKindGroups:@[@[@"pseudocode"]]];
+    [step setForbidFailedLibraries:YES];
+    [steps addObject:step];
+
+    step = [[SKLCStep alloc] init];
+    [step setName:@"F4"];
+    [step setPurpose:@"free choice of figures"];
+    [step setQuestion:@"Make a one-page study sheet for this document with whatever figures help."];
+    [step setMakesPages:YES];
+    [steps addObject:step];
+    return steps;
+}
+
+// -SKAskLiveCheckSteps name,name: only those steps, in the usual order.
+- (BOOL)selectSteps {
+    id value = SKLCArgument(SKLCStepsKey);
+    if ([value isKindOfClass:[NSString class]] == NO || [(NSString *)value length] == 0)
+        return YES;
+    NSMutableArray *wanted = [NSMutableArray array];
+    for (NSString *part in [(NSString *)value componentsSeparatedByString:@","]) {
+        NSString *name = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if ([name length] > 0)
+            [wanted addObject:name];
+    }
+    NSArray *names = [[self steps] valueForKey:@"name"];
+    for (NSString *name in wanted) {
+        if ([names containsObject:name] == NO) {
+            [self notRun:[NSString stringWithFormat:@"-SKAskLiveCheckSteps names a step that does not exist: %@ (steps: %@)", SKLCOneLine(name, 40), [names componentsJoinedByString:@", "]]];
+            return NO;
+        }
+    }
+    NSMutableArray *kept = [NSMutableArray array];
+    for (SKLCStep *step in [self steps]) {
+        if ([wanted containsObject:[step name]])
+            [kept addObject:step];
+    }
+    [self setSteps:kept];
+    return YES;
 }
 
 - (NSArray<SKLCStep *> *)userDocumentStepsWithOutline:(NSArray *)outline sparsestPage:(NSUInteger)sparsest {
@@ -960,6 +1105,7 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     [step setExpectCitations:YES];
     [steps addObject:step];
 
+    [steps addObjectsFromArray:[self pageSteps:NO]];
     return steps;
 }
 
@@ -1018,6 +1164,12 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
         return;
     }
     SKLCStep *step = [[self steps] objectAtIndex:[self stepIndex]];
+    if ([step skipReason] == nil && [self runLimit] > 0.0) {
+        double left = [self runLimit] - (CFAbsoluteTimeGetCurrent() - SKLCStartTime);
+        double needed = MIN([self stepTimeout], 60.0) + ([step makesPages] ? SKLC_PAGE_TIMEOUT : 0.0);
+        if (left < needed)
+            [step setSkipReason:[NSString stringWithFormat:@"out of time: %.0fs of the run's %.0fs left", MAX(left, 0.0), [self runLimit]]];
+    }
     if ([step skipReason]) {
         [step setResult:@"SKIP"];
         SKLCLog(@"%@ SKIP %@", [self stepLabel:step], [step skipReason]);
@@ -1049,9 +1201,13 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     [self setToken:[self token] + 1];
     [self setStepActive:YES];
 
+    [self setPagesBefore:[[[self session] workPages] count]];
     NSUInteger token = [self token];
     __weak SKAskLiveCheck *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([self stepTimeout] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    double limit = [self stepTimeout];
+    if ([self runLimit] > 0.0)
+        limit = MAX(MIN(limit, [self runLimit] - (CFAbsoluteTimeGetCurrent() - SKLCStartTime) - ([step makesPages] ? SKLC_PAGE_TIMEOUT : 0.0)), 20.0);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(limit * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [weakSelf stepTimedOutWithToken:token];
     });
     [[self session] ask:[step question]];
@@ -1119,12 +1275,18 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     [step setFailureSummary:SKLCShortErrorSummary(error)];
     SKLCLog(@"%@ FAIL %.1fs %@ %@ %@", [self stepLabel:step], elapsed, [self wherePhraseForError:error], [self retryPhrase], SKLCErrorFields(error));
 
+    // The key, its permissions or the account's billing refused: every later
+    // question would fail the same way, so the pass stops at once.
+    NSDictionary *info = [error userInfo];
+    NSString *type = [[info objectForKey:SKAskAPIErrorTypeErrorKey] description] ?: @"";
+    NSString *code = [[info objectForKey:SKAskAPIErrorCodeErrorKey] description] ?: @"";
+    NSInteger status = [[info objectForKey:SKAskHTTPStatusErrorKey] respondsToSelector:@selector(integerValue)] ? [[info objectForKey:SKAskHTTPStatusErrorKey] integerValue] : 0;
     BOOL keyProblem = [[error domain] isEqualToString:SKAskErrorDomain] && ([error code] == SKAskErrorMissingAPIKey || [error code] == SKAskErrorInvalidAPIKey);
-    if (keyProblem && [self anyStepSucceeded] == NO) {
-        // Every later question would fail the same way; nothing more to learn.
+    BOOL accountProblem = status == 401 || status == 402 || status == 403 || [type isEqualToString:@"authentication_error"] || [type isEqualToString:@"permission_error"] || [type isEqualToString:@"billing_error"] || [code isEqualToString:@"enforced_spend_limit_reached"];
+    if ((keyProblem || accountProblem) && [self anyStepSucceeded] == NO) {
         [self setStepActive:NO];
         [self setToken:[self token] + 1];
-        [self notRun:[NSString stringWithFormat:@"the API key was not accepted (%@): %@", SKLCShortErrorSummary(error), SKLCOneLine([error localizedDescription], 160)]];
+        [self notRun:[NSString stringWithFormat:@"STOPPED at the first step: the API refused the key or the account (%@%@): %@", SKLCShortErrorSummary(error), [code length] ? [@" " stringByAppendingString:code] : @"", SKLCOneLine([error localizedDescription], 160)]];
         return;
     }
     [self endStep];
@@ -1196,24 +1358,219 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
             [warnings addObject:[NSString stringWithFormat:@"the answer has %lu of the %lu expected facts", (unsigned long)found, (unsigned long)[[step expectedFacts] count]]];
     }
 
-    NSString *result = [failures count] > 0 ? @"FAIL" : ([warnings count] > 0 ? @"WARN" : @"PASS");
-    [step setResult:result];
-    if ([failures count] > 0)
-        [step setFailureSummary:[failures firstObject]];
+    void (^conclude)(void) = ^{
+        NSString *result = [failures count] > 0 ? @"FAIL" : ([warnings count] > 0 ? @"WARN" : @"PASS");
+        [step setResult:result];
+        if ([failures count] > 0)
+            [step setFailureSummary:[failures firstObject]];
 
-    NSMutableString *line = [NSMutableString stringWithFormat:@"%@ %@ %.1fs rounds=%lu read=%@ images=%@ cites=%lu (%@%@)%@ answer=%luch notes-taken-back=%lu %@",
-                             [self stepLabel:step], result, elapsed, (unsigned long)rounds, SKLCPageList(read), SKLCPageList(images),
-                             (unsigned long)[citations count], SKLCPageList(citedPages), citesIntoRead > 0 ? [NSString stringWithFormat:@"; %lu into read pages", (unsigned long)citesIntoRead] : @"",
-                             factsField, (unsigned long)[text length], (unsigned long)[self notesTakenBack], [self retryPhrase]];
-    if ([[self activities] count] > 0)
-        [line appendFormat:@" activity=\"%@\"", [[self activities] componentsJoinedByString:@" | "]];
-    if ([failures count] > 0)
-        [line appendFormat:@" fail=[%@]", [failures componentsJoinedByString:@"; "]];
-    if ([warnings count] > 0)
-        [line appendFormat:@" warn=[%@]", [warnings componentsJoinedByString:@"; "]];
-    [line appendFormat:@" | \"%@\"", SKLCOneLine(text, SKLC_EXCERPT_LENGTH)];
-    SKLCWrite(line);
-    [self endStep];
+        NSMutableString *line = [NSMutableString stringWithFormat:@"%@ %@ %.1fs rounds=%lu read=%@ images=%@ cites=%lu (%@%@)%@ answer=%luch notes-taken-back=%lu %@",
+                                 [self stepLabel:step], result, elapsed, (unsigned long)rounds, SKLCPageList(read), SKLCPageList(images),
+                                 (unsigned long)[citations count], SKLCPageList(citedPages), citesIntoRead > 0 ? [NSString stringWithFormat:@"; %lu into read pages", (unsigned long)citesIntoRead] : @"",
+                                 factsField, (unsigned long)[text length], (unsigned long)[self notesTakenBack], [self retryPhrase]];
+        if ([[self activities] count] > 0)
+            [line appendFormat:@" activity=\"%@\"", [[self activities] componentsJoinedByString:@" | "]];
+        if ([failures count] > 0)
+            [line appendFormat:@" fail=[%@]", [failures componentsJoinedByString:@"; "]];
+        if ([warnings count] > 0)
+            [line appendFormat:@" warn=[%@]", [warnings componentsJoinedByString:@"; "]];
+        [line appendFormat:@" | \"%@\"", SKLCOneLine(text, SKLC_EXCERPT_LENGTH)];
+        SKLCWrite(line);
+        [self endStep];
+    };
+    if ([step makesPages]) {
+        [self waitForPagesOfStep:step failures:failures warnings:warnings start:CFAbsoluteTimeGetCurrent() completion:conclude];
+        return;
+    }
+    conclude();
+}
+
+#pragma mark Claude's pages (round 8)
+
+- (void)workPagesDidChange:(NSNotification *)notification {
+    SKAskWorkPage *page = [[notification userInfo] objectForKey:SKAskSessionWorkPageKey];
+    if ([page isKindOfClass:[SKAskWorkPage class]] == NO)
+        return;
+    NSNumber *now = [NSNumber numberWithDouble:CFAbsoluteTimeGetCurrent()];
+    if ([[self pageSeen] objectForKey:page] == nil)
+        [[self pageSeen] setObject:now forKey:page];
+    if ([page state] != SKAskWorkPageStatePending && [[self pageSettled] objectForKey:page] == nil)
+        [[self pageSettled] setObject:now forKey:page];
+}
+
+- (NSArray<SKAskWorkPage *> *)pagesOfStep {
+    NSArray *pages = [[self session] workPages] ?: @[];
+    return [pages count] > [self pagesBefore] ? [pages subarrayWithRange:NSMakeRange([self pagesBefore], [pages count] - [self pagesBefore])] : @[];
+}
+
+// Waits until every page of the step is Ready or Failed (90 s per page,
+// within what is left of the run), then reports them.
+- (void)waitForPagesOfStep:(SKLCStep *)step failures:(NSMutableArray *)failures warnings:(NSMutableArray *)warnings start:(CFAbsoluteTime)start completion:(void (^)(void))completion {
+    NSArray *pages = [self pagesOfStep];
+    BOOL settled = [[self session] isMakingWorkPage] == NO;
+    for (SKAskWorkPage *page in pages) {
+        if ([page state] == SKAskWorkPageStatePending)
+            settled = NO;
+    }
+    double waited = CFAbsoluteTimeGetCurrent() - start;
+    double allowed = SKLC_PAGE_TIMEOUT * (double)MAX([pages count], (NSUInteger)1);
+    if ([self runLimit] > 0.0)
+        allowed = MIN(allowed, MAX([self runLimit] - (start - SKLCStartTime) - 5.0, 0.0));
+    if (settled == NO && waited < allowed && [self finished] == NO) {
+        __weak SKAskLiveCheck *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf waitForPagesOfStep:step failures:failures warnings:warnings start:start completion:completion];
+        });
+        return;
+    }
+    if (settled == NO)
+        [failures addObject:[NSString stringWithFormat:@"a page did not settle within %.0fs", allowed]];
+    [self reportPages:pages ofStep:step failures:failures warnings:warnings];
+    completion();
+}
+
+static NSArray<NSArray<NSString *> *> *SKLCFences(NSString *markdown) {
+    static NSRegularExpression *fence = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        fence = [NSRegularExpression regularExpressionWithPattern:@"^```[ \\t]*([A-Za-z0-9_+.-]+)[^\\n]*\\n(.*?)^```[ \\t]*$" options:NSRegularExpressionAnchorsMatchLines | NSRegularExpressionDotMatchesLineSeparators error:NULL];
+    });
+    NSMutableArray *fences = [NSMutableArray array];
+    for (NSTextCheckingResult *match in [fence matchesInString:markdown ?: @"" options:0 range:NSMakeRange(0, [markdown length])])
+        [fences addObject:@[[[markdown substringWithRange:[match rangeAtIndex:1]] lowercaseString], [markdown substringWithRange:[match rangeAtIndex:2]]]];
+    return fences;
+}
+
+static NSArray<NSString *> *SKLCFigureKinds(void) {
+    return @[@"svg", @"mermaid", @"dot", @"vega-lite", @"pseudocode", @"tikz"];
+}
+
+// A source printed line by line, at most SKLC_SOURCE_LIMIT characters.
+- (void)printSource:(NSString *)source prefix:(NSString *)prefix {
+    NSString *text = [source length] > SKLC_SOURCE_LIMIT ? [[source substringToIndex:[source rangeOfComposedCharacterSequenceAtIndex:SKLC_SOURCE_LIMIT].location] stringByAppendingString:@"\n[...cut]"] : source;
+    for (NSString *line in [text componentsSeparatedByString:@"\n"])
+        SKLCLog(@"%@ | %@", prefix, [line stringByReplacingOccurrencesOfString:@"\t" withString:@"    "]);
+}
+
+static NSBitmapImageRep *SKLCRenderBand(PDFPage *page, CGFloat pixelWidth, CGFloat topPoints, CGFloat bandPoints) {
+    NSRect box = [page boundsForBox:kPDFDisplayBoxMediaBox];
+    if (page == nil || NSWidth(box) < 1.0 || bandPoints < 1.0)
+        return nil;
+    CGFloat scale = pixelWidth / NSWidth(box);
+    NSInteger width = (NSInteger)round(pixelWidth), height = (NSInteger)round(bandPoints * scale);
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:width pixelsHigh:height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    NSGraphicsContext *context = rep ? [NSGraphicsContext graphicsContextWithBitmapImageRep:rep] : nil;
+    CGContextRef cg = [context CGContext];
+    if (cg == NULL)
+        return nil;
+    CGContextSaveGState(cg);
+    CGContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 1.0);
+    CGContextFillRect(cg, CGRectMake(0.0, 0.0, (CGFloat)width, (CGFloat)height));
+    CGContextTranslateCTM(cg, 0.0, (CGFloat)height - (NSMaxY(box) - topPoints - NSMinY(box)) * scale);
+    CGContextScaleCTM(cg, scale, scale);
+    CGContextTranslateCTM(cg, -NSMinX(box), -NSMinY(box));
+    [page drawWithBox:kPDFDisplayBoxMediaBox toContext:cg];
+    CGContextRestoreGState(cg);
+    return rep;
+}
+
+- (void)reportPages:(NSArray<SKAskWorkPage *> *)pages ofStep:(SKLCStep *)step failures:(NSMutableArray *)failures warnings:(NSMutableArray *)warnings {
+    NSUInteger stepNumber = [[self steps] indexOfObject:step] + 1;
+    NSMutableSet *fenceKinds = [NSMutableSet set];
+    NSUInteger fallbacks = 0;
+    if ([pages count] == 0)
+        [warnings addObject:@"no page was made"];
+    for (NSUInteger p = 0; p < [pages count]; p++) {
+        SKAskWorkPage *page = [pages objectAtIndex:p];
+        NSString *tag = [NSString stringWithFormat:@"%@ p%lu", [step name], (unsigned long)p + 1];
+        NSString *state = [page state] == SKAskWorkPageStateReady ? @"Ready" : ([page state] == SKAskWorkPageStateFailed ? @"Failed" : @"Pending");
+        NSNumber *seen = [[self pageSeen] objectForKey:page], *done = [[self pageSettled] objectForKey:page];
+        NSString *typeset = seen && done ? [NSString stringWithFormat:@"%.1fs", [done doubleValue] - [seen doubleValue]] : @"?";
+        PDFDocument *document = [[page PDFData] length] > 0 ? [[PDFDocument alloc] initWithData:[page PDFData]] : nil;
+        PDFPage *pdfPage = [document pageCount] > 0 ? [document pageAtIndex:0] : nil;
+        NSRect box = [pdfPage boundsForBox:kPDFDisplayBoxMediaBox];
+        NSArray *fences = SKLCFences([page content]);
+        NSMutableArray *languages = [NSMutableArray array];
+        for (NSArray *f in fences) {
+            [languages addObject:[f objectAtIndex:0]];
+            [fenceKinds addObject:[f objectAtIndex:0]];
+        }
+        SKLCLog(@"PAGE %@ \"%@\" state=%@ typeset=%@ pdf=%.0fx%.0fpt bytes=%lu source=%lu chars fences=[%@]%@", tag, SKLCOneLine([page title], 80), state, typeset, NSWidth(box), NSHeight(box), (unsigned long)[[page PDFData] length], (unsigned long)[[page content] length], [languages componentsJoinedByString:@", "], [page error] ? [NSString stringWithFormat:@" error=\"%@\"", SKLCOneLine([[page error] localizedDescription], 200)] : @"");
+        if ([page state] == SKAskWorkPageStateFailed)
+            [failures addObject:[NSString stringWithFormat:@"page %lu Failed", (unsigned long)p + 1]];
+        else if ([page state] == SKAskWorkPageStatePending)
+            [failures addObject:[NSString stringWithFormat:@"page %lu never settled", (unsigned long)p + 1]];
+        // the figure fences in order, to find the source of a report entry
+        NSMutableArray *figureFences = [NSMutableArray array];
+        for (NSArray *f in fences) {
+            if ([SKLCFigureKinds() containsObject:[f objectAtIndex:0]])
+                [figureFences addObject:f];
+        }
+        NSArray *report = [page figureReport] ?: @[];
+        NSUInteger figureIndex = 0;
+        for (NSUInteger i = 0; i < [report count]; i++) {
+            NSDictionary *entry = [[report objectAtIndex:i] isKindOfClass:[NSDictionary class]] ? [report objectAtIndex:i] : @{};
+            NSString *kind = [[entry objectForKey:@"kind"] description] ?: @"?";
+            BOOL ok = [[entry objectForKey:@"ok"] boolValue];
+            NSString *note = [[entry objectForKey:@"note"] description] ?: @"";
+            SKLCLog(@"FIGURE %@ #%lu kind=%@ ok=%d ms=%@ note=\"%@\"", tag, (unsigned long)i + 1, kind, ok, [entry objectForKey:@"ms"] ?: @"?", SKLCOneLine(note, 300));
+            NSArray *source = nil;
+            if ([SKLCFigureKinds() containsObject:kind]) {
+                source = figureIndex < [figureFences count] ? [figureFences objectAtIndex:figureIndex] : nil;
+                figureIndex++;
+            }
+            if (ok)
+                continue;
+            fallbacks++;
+            NSString *prefix = [NSString stringWithFormat:@"FIGURE-SOURCE %@ #%lu kind=%@", tag, (unsigned long)i + 1, kind];
+            if (source) {
+                [self printSource:[source objectAtIndex:1] prefix:prefix];
+            } else if ([kind isEqualToString:@"highlight"]) {
+                NSMutableArray *code = [NSMutableArray array];
+                for (NSArray *f in fences) {
+                    if ([SKLCFigureKinds() containsObject:[f objectAtIndex:0]] == NO)
+                        [code addObject:[f objectAtIndex:0]];
+                }
+                SKLCLog(@"%@ | (the code blocks' languages: %@)", prefix, [code componentsJoinedByString:@", "]);
+            } else if ([kind isEqualToString:@"mhchem"]) {
+                NSRegularExpression *ce = [NSRegularExpression regularExpressionWithPattern:@"\\\\ce\\{[^}]*\\}" options:0 error:NULL];
+                NSMutableArray *found = [NSMutableArray array];
+                for (NSTextCheckingResult *m in [ce matchesInString:[page content] ?: @"" options:0 range:NSMakeRange(0, [[page content] length])])
+                    [found addObject:[[page content] substringWithRange:[m range]]];
+                [self printSource:[found componentsJoinedByString:@"\n"] prefix:prefix];
+            } else {
+                SKLCLog(@"%@ | (no fence found for this entry)", prefix);
+            }
+        }
+        [self writeBandsOf:pdfPage step:stepNumber name:[step name] page:p + 1];
+    }
+    if (fallbacks > 0)
+        [warnings addObject:[NSString stringWithFormat:@"%lu figure%@ fell back (FIGURE-SOURCE lines)", (unsigned long)fallbacks, fallbacks == 1 ? @"" : @"s"]];
+    for (NSArray *group in [step expectedKindGroups] ?: @[]) {
+        BOOL present = NO;
+        for (NSString *kind in group)
+            present = present || [fenceKinds containsObject:kind];
+        if (present == NO && [pages count] > 0)
+            [warnings addObject:[NSString stringWithFormat:@"no %@ figure (Claude chose differently)", [group componentsJoinedByString:@" or "]]];
+    }
+}
+
+- (void)writeBandsOf:(PDFPage *)page step:(NSUInteger)step name:(NSString *)name page:(NSUInteger)number {
+    NSString *directory = [self outputDirectory];
+    if (directory == nil || page == nil)
+        return;
+    CGFloat height = NSHeight([page boundsForBox:kPDFDisplayBoxMediaBox]);
+    NSUInteger parts = (NSUInteger)ceil(height / SKLC_BAND_POINTS);
+    for (NSUInteger i = 0; i < parts && i < 20; i++) {
+        CGFloat top = SKLC_BAND_POINTS * (CGFloat)i;
+        NSBitmapImageRep *rep = SKLCRenderBand(page, SKLC_BAND_PIXELS, top, MIN(SKLC_BAND_POINTS, height - top));
+        NSData *data = [rep representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @0.55}];
+        NSString *file = [NSString stringWithFormat:@"%02lu-%@-p%lu-part%02lu.jpg", (unsigned long)step, name, (unsigned long)number, (unsigned long)i + 1];
+        if ([data writeToFile:[directory stringByAppendingPathComponent:file] atomically:YES])
+            [self setImagesWritten:[self imagesWritten] + 1];
+        else
+            SKLCLog(@"WARN could not write %@", file);
+    }
 }
 
 #pragma mark SKAskSessionDelegate
@@ -1333,7 +1690,7 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     }
     NSUInteger total = [[self steps] count];
     double seconds = CFAbsoluteTimeGetCurrent() - SKLCStartTime;
-    SKLCLog(@"SUMMARY pass=%lu warn=%lu fail=%lu skip=%lu tool-rounds=%lu time=%.0fs model=%@", (unsigned long)pass, (unsigned long)warn, (unsigned long)fail, (unsigned long)skip, (unsigned long)[self totalToolRounds], seconds, [SKAskSettings model]);
+    SKLCLog(@"SUMMARY pass=%lu warn=%lu fail=%lu skip=%lu tool-rounds=%lu time=%.0fs model=%@ page-images=%lu", (unsigned long)pass, (unsigned long)warn, (unsigned long)fail, (unsigned long)skip, (unsigned long)[self totalToolRounds], seconds, [SKAskSettings model], (unsigned long)[self imagesWritten]);
 
     NSString *skipped = skip > 0 ? [NSString stringWithFormat:@", %lu skipped", (unsigned long)skip] : @"";
     if (fail > 0) {

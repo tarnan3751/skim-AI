@@ -130,6 +130,25 @@ jobs:
           # so the build-log artifact below carries it too.
           bash FindAndAsk/tools/run-selftest.sh "$BUILD_DIR/Release/Skim.app" "$LOG_DIR/selftest" || true
 
+      # Asks Claude real questions through the real Anthropic API, in the
+      # built app, with the repository secret ANTHROPIC_API_KEY (see "Checking
+      # against the real API" in FindAndAsk/BUILDING.md). It runs only on a
+      # push whose head commit message contains "[livecheck]", because it
+      # spends API usage on that key as well as Actions minutes. The key is
+      # handed to this one step through the environment and is never printed
+      # (no "set -x" here or in the script). Without the secret the script
+      # says so and stops. It never fails the job: read "LIVECHECK VERDICT:".
+      - name: Live check (real Anthropic API, only with [livecheck])
+        if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[livecheck]') }}
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          SKASK_LIVECHECK_MODEL: claude-opus-5-5
+          SKASK_LIVECHECK_SECOND_MODEL: claude-sonnet-5-5
+        run: |
+          bash FindAndAsk/tools/run-livecheck.sh "$BUILD_DIR/Release/Skim.app" "$LOG_DIR/livecheck" || true
+
       - name: Make the "Skim (Find and Ask)" app
         id: app
         run: |

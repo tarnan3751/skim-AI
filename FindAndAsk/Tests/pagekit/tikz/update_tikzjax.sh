@@ -99,6 +99,9 @@ python3 -I "$here/make_rsfs_faces.py" "$TEXMF/fonts/type1/public/rsfs" "$work/rs
 for size in 5 7 10; do
     NODE_PATH="$work/node_modules" node "$here/woff2_tool.js" compress "$work/rsfs/sk-rsfs$size.otf" "$dest/fonts/sk-rsfs$size.woff2"
 done
+for f in mathtools/mathtools.sty mathtools/mhsetup.sty tools/calc.sty graphics/keyval.sty; do
+    gzip -n -9 -c "$TEXMF/tex/latex/$f" > "$dest/tex_files/$(basename "$f").gz"
+done
 for f in mathrsfs.sty ursfs.fd; do
     gzip -n -9 -c "$TEXMF/tex/latex/jknapltx/$f" > "$dest/tex_files/$f.gz"
 done
@@ -205,6 +208,12 @@ tex_files/: as shipped in the npm package (LaTeX, AMS, PGF/TikZ, pgfplots,
   - from TeX Live 2023 (Debian package texlive-latex-recommended,
     jknapltx), $TEXMF/tex/latex/jknapltx/: mathrsfs.sty, ursfs.fd, by Jörg
     Knappen, "Licence: GNU licence version 2" (LICENSE-GPL-2.0);
+  - from TeX Live 2023 (Debian package texlive-latex-recommended, mathtools),
+    $TEXMF/tex/latex/mathtools/: mathtools.sty, mhsetup.sty (Morten Hoegholm,
+    Lars Madsen, the LaTeX3 project; LPPL-1.3c);
+  - from TeX Live 2023 (Debian package texlive-latex-base),
+    $TEXMF/tex/latex/tools/calc.sty and $TEXMF/tex/latex/graphics/keyval.sty
+    (LPPL-1.3c), for mathtools;
   - from TeX Live 2023 (Debian package texlive-latex-base),
     $TEXMF/tex/latex/base/: latexsym.sty, ulasy.fd (LPPL-1.3c or later).
   Each file names its own terms in its header.
@@ -223,7 +232,7 @@ NOTES
 
 # One line for PageKit/vendor/VERSIONS (update_vendor.sh appends this file).
 cat > "$dest/VERSIONS" <<VERSIONS
-@drgrice1/tikzjax $TIKZJAX (GPL-3.0-or-later; run-tex.js MODIFIED: font-table data added by Tests/pagekit/tikz/patch_run_tex.py; bundles @drgrice1/dvi2html GPL-3.0, pako MIT AND Zlib, threads MIT; tex_files mostly LPPL-1.3c, plus pgfplots $PGFPLOTS_TAG libraries and pgfplotstable from github.com/pgf-tikz/pgfplots amsfonts/latexsym/mathrsfs files from TeX Live 2023; Euler TFM data OFL-1.1; fonts/sk-rsfs*.woff2 converted from TeX Live rsfs Type 1 (CTAN: free license not otherwise listed); fonts from BaKoMa Computer Modern/AMS/Euler; see tikzjax/LICENSE-NOTES) https://github.com/drgrice1/tikzjax (dist/run-tex.js, tex.wasm.gz, core.dump.gz, tex_files/, fonts.css and the fonts/*.woff2 the CSS names; not tikzjax.js, bakoma/, source maps)
+@drgrice1/tikzjax $TIKZJAX (GPL-3.0-or-later; run-tex.js MODIFIED: font-table data added by Tests/pagekit/tikz/patch_run_tex.py; bundles @drgrice1/dvi2html GPL-3.0, pako MIT AND Zlib, threads MIT; tex_files mostly LPPL-1.3c, plus pgfplots $PGFPLOTS_TAG libraries and pgfplotstable from github.com/pgf-tikz/pgfplots amsfonts/latexsym/mathrsfs/mathtools files from TeX Live 2023; Euler TFM data OFL-1.1; fonts/sk-rsfs*.woff2 converted from TeX Live rsfs Type 1 (CTAN: free license not otherwise listed); fonts from BaKoMa Computer Modern/AMS/Euler; see tikzjax/LICENSE-NOTES) https://github.com/drgrice1/tikzjax (dist/run-tex.js, tex.wasm.gz, core.dump.gz, tex_files/, fonts.css and the fonts/*.woff2 the CSS names; not tikzjax.js, bakoma/, source maps)
 VERSIONS
 
 du -sh "$dest"

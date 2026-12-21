@@ -65,6 +65,12 @@ tex_files/: as shipped in the npm package (LaTeX, AMS, PGF/TikZ, pgfplots,
   - from TeX Live 2023 (Debian package texlive-latex-recommended,
     jknapltx), /usr/share/texlive/texmf-dist/tex/latex/jknapltx/: mathrsfs.sty, ursfs.fd, by Jörg
     Knappen, "Licence: GNU licence version 2" (LICENSE-GPL-2.0);
+  - from TeX Live 2023 (Debian package texlive-latex-recommended, mathtools),
+    /usr/share/texlive/texmf-dist/tex/latex/mathtools/: mathtools.sty, mhsetup.sty (Morten Hoegholm,
+    Lars Madsen, the LaTeX3 project; LPPL-1.3c);
+  - from TeX Live 2023 (Debian package texlive-latex-base),
+    /usr/share/texlive/texmf-dist/tex/latex/tools/calc.sty and /usr/share/texlive/texmf-dist/tex/latex/graphics/keyval.sty
+    (LPPL-1.3c), for mathtools;
   - from TeX Live 2023 (Debian package texlive-latex-base),
     /usr/share/texlive/texmf-dist/tex/latex/base/: latexsym.sty, ulasy.fd (LPPL-1.3c or later).
   Each file names its own terms in its header.

@@ -458,6 +458,8 @@ EXTRA_FIGURES = [
                  "\\addplot+[boxplot] table[row sep=\\\\, y index=0] {1\\\\ 2\\\\ 2.5\\\\ 3\\\\ 4\\\\ 7\\\\};\\end{axis}\\end{tikzpicture}"),
     ("dateplot", "\\usepgfplotslibrary{dateplot}\n\\begin{tikzpicture}\\begin{axis}[date coordinates in=x, xticklabel=\\month/\\day, xtick=data]"
                  "\\addplot coordinates {(2024-01-01,1) (2024-01-15,3) (2024-02-01,2)};\\end{axis}\\end{tikzpicture}"),
+    ("mathtools", "\\usepackage{mathtools}\n\\begin{tikzpicture}\\node {$f \\coloneqq \\begin{dcases} x & x>0 \\\\ -x & \\text{otherwise} \\end{dcases}$};"
+                  "\\node at (0,-1.5) {$\\sum_{\\mathclap{1\\le i\\le n}} a_i$};\\end{tikzpicture}"),
     ("pgfplotstable", "\\usepackage{pgfplotstable}\n\\begin{tikzpicture}\\node {\\pgfplotstabletypeset[col sep=comma]{a,b\n1,2\n3,4\n}};\\end{tikzpicture}"),
     ("hatched", "\\usetikzlibrary{patterns}\n\\begin{tikzpicture}\\fill[pattern=north east lines] (0,0) rectangle (2,2);\\draw (0,0) rectangle (2,2);\\end{tikzpicture}"),
     ("crosshatch", "\\usetikzlibrary{patterns}\n\\begin{tikzpicture}\\fill[pattern=crosshatch, pattern color=blue] (0,0) rectangle (2,2);\\end{tikzpicture}"),

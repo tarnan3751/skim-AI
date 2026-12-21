@@ -1231,6 +1231,47 @@
         });
     }
 
+    // Punctuation that touches inline math stays on the math's line: KaTeX's
+    // box and the text after it are separate boxes, so WebKit could break
+    // "set $S$." before the full stop. The adjacent punctuation (only that,
+    // never a word) and the math go into one wrapper that does not break, so
+    // they move to the next line together. Only for math that is short (one
+    // KaTeX box, which cannot break anyway, or at most 40% of the column):
+    // long inline math keeps its own break points and is never at risk of
+    // overflowing. The text and its order are unchanged.
+    var NOBR_MAX_FRACTION = 0.4;
+    var CLOSING_PUNCTUATION = /^[.,;:!?)\]}'"\u2019\u201D\u00BB\u2026]{1,4}/;
+    var OPENING_PUNCTUATION = /[(\[{'"\u2018\u201C\u00AB]{1,3}$/;
+
+    function keepPunctuationWithMath(root) {
+        var column = root.clientWidth || 492;
+        Array.prototype.forEach.call(root.querySelectorAll('.skp-math'), function (el) {
+            if (/(?:^|\s)skp-display-math(?:\s|$)/.test(el.className) || el.closest('pre, code, .skp-figure, .skp-nobr') || !el.parentNode)
+                return;
+            var bases = el.querySelectorAll('.katex-html > .katex-base, .katex-html > .base').length;
+            var rects = el.getClientRects();
+            if (bases > 1 && !(rects.length === 1 && rects[0].width <= column * NOBR_MAX_FRACTION))
+                return;
+            var next = el.nextSibling, prev = el.previousSibling;
+            var after = next && next.nodeType === 3 ? CLOSING_PUNCTUATION.exec(next.data) : null;
+            var before = prev && prev.nodeType === 3 ? OPENING_PUNCTUATION.exec(prev.data) : null;
+            if (!after && !before)
+                return;
+            var wrap = doc.createElement('span');
+            wrap.className = 'skp-nobr';
+            el.parentNode.insertBefore(wrap, el);
+            if (before) {
+                prev.data = prev.data.slice(0, prev.data.length - before[0].length);
+                wrap.appendChild(doc.createTextNode(before[0]));
+            }
+            wrap.appendChild(el);
+            if (after) {
+                next.data = next.data.slice(after[0].length);
+                wrap.appendChild(doc.createTextNode(after[0]));
+            }
+        });
+    }
+
     // \ce and \pu (chemistry) come from KaTeX's mhchem extension, loaded
     // only for a page that uses them.
     function loadChemistry(root, report) {
@@ -1383,6 +1424,7 @@
         var env = makeEnv(contentEl);
         return loadChemistry(contentEl, report).then(function () {
             renderMath(contentEl);
+            keepPunctuationWithMath(contentEl);
             return highlightCode(contentEl, report);
         }).then(function () {
             return runFigures(pending, env, deadline);

@@ -907,6 +907,85 @@ def test_everything(browser, results):
     run.close()
 
 
+def test_punctuation_with_math(browser, results):
+    """Punctuation touching inline math stays on the math's line. Chrome never
+    breaks there, WebKit can (the Mac showed "set S" / ". Then"), so the test
+    gives every engine a break opportunity right there (a zero-width space,
+    added after rendering) and checks the wrapper still holds the line."""
+    print("punctuation with math")
+    paras = []
+    for n in range(14, 26):
+        for j in range(0, 8):
+            paras.append(" ".join(["word"] * n) + " " + "i" * j + " leaves the finished set $S$. Then the next sentence goes on.")
+    extras = ("Brackets ($x_1$), and quotes “$y$”; then $z$?! end.\n\n$$\\int_0^1 f$$.\n\n"
+              "`$x$.` stays code, and a long one $a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7 + a_8 + a_9 + a_{10} + a_{11} + a_{12} + a_{13} + a_{14} + a_{15} + a_{16} + a_{17} + a_{18}$, wraps inside.\n\n"
+              "A shortest path leaves the finished set $S$. Then the next sentence goes on and on for a while longer here.")
+    content = "\n\n".join(paras) + "\n\n" + extras
+    # Narrows the column a quarter pixel at a time from 492 to 150 px, so that at
+    # some widths the math is the last thing on a line; at each width, is the
+    # full stop on the math's line? Returns [widths tried, widths where it moved].
+    PROBE = r"""() => {
+      const content = document.getElementById('skp-content');
+      const ps = content.querySelectorAll(':scope > p');
+      const p = ps[ps.length - 1];
+      const m = p.querySelector('.skp-math');
+      const dot = m.nextSibling;
+      m.parentNode.insertBefore(document.createTextNode('​'), dot);
+      const r = document.createRange(); r.setStart(dot, 0); r.setEnd(dot, 1);
+      let tried = 0, moved = 0;
+      for (let w = 492; w >= 150; w -= 0.25) {
+        content.style.width = w + 'px';
+        const mr = m.getBoundingClientRect(), dr = r.getBoundingClientRect();
+        tried++;
+        if (!(dr.top < mr.bottom - 2 && dr.bottom > mr.top + 2)) moved++;
+      }
+      content.style.width = '';
+      return [tried, moved];
+    }"""
+    # with the fix
+    run = PageRun(browser, external="abort", scale=1)
+    run.load()
+    run.render("punctuation", content)
+    info = run.page.evaluate(r"""() => {
+      const ps = Array.from(document.querySelectorAll('#skp-content > p'));
+      const texts = ps.slice(0, 96).map(p => { const m = p.querySelector('.skp-math'); return [p.textContent, m.textContent]; });
+      const wraps = Array.from(document.querySelectorAll('.skp-nobr')).map(w => {
+        const m = w.querySelector('.skp-math'); const t = w.textContent; const i = t.indexOf(m.textContent);
+        return [t.slice(0, i), t.slice(i + m.textContent.length)];
+      });
+      const col = document.getElementById('skp-content').getBoundingClientRect();
+      let widest = 0;
+      for (const el of document.querySelectorAll('#skp-content *')) widest = Math.max(widest, el.getBoundingClientRect().right);
+      const extra = ps[96];
+      return {texts, wraps, overflow: widest - col.right, extraText: extra.textContent,
+              displayWrapped: !!document.querySelector('.skp-nobr .skp-display-math, .skp-nobr .katex-display'),
+              code: document.querySelector('code').textContent, longMathLines: (() => { const m = ps[98].querySelector('.katex'); return m.getClientRects().length; })(),
+              longWrapped: !!ps[98].querySelector('.skp-nobr')};
+    }""")
+    expected = [" ".join(["word"] * n) + " " + "i" * j + " leaves the finished set " for n in range(14, 26) for j in range(0, 8)]
+    ok_text = all(t == e + m + ". Then the next sentence goes on." for (t, m), e in zip(info["texts"], expected))
+    results.check("punctuation: the text content is unchanged, in order", ok_text, repr(info["texts"][:1]))
+    results.check("punctuation: wrappers hold only the touching punctuation, never a word",
+                  all(re.fullmatch(r"[(\[{'\"‘“«]*", a) and re.fullmatch(r"[.,;:!?)\]}'\"’”»…]*", b) for a, b in info["wraps"])
+                  and ["(", "),"] in info["wraps"] and ["“", "”;"] in info["wraps"] and ["", "?!"] in info["wraps"], repr(info["wraps"][-6:]))
+    results.check("punctuation: brackets and quotes kept in place",
+                  info["extraText"].replace("​", "").startswith("Brackets (x1), and quotes “y”; then z?! end."), repr(info["extraText"]))
+    results.check("punctuation: display math and code are left alone", not info["displayWrapped"] and info["code"] == "$x$.", repr(info["code"]))
+    results.check("punctuation: long inline math is not wrapped, still breaks inside, nothing overflows",
+                  info["longMathLines"] >= 2 and info["overflow"] <= 1 and info["longWrapped"] is False, repr((info["longMathLines"], info["overflow"], info["longWrapped"])))
+    tried, moved = run.page.evaluate(PROBE)
+    results.check("punctuation: at every column width, given a break opportunity, the full stop stays on the math's line", tried == 1369 and moved == 0, "%d of %d moved" % (moved, tried))
+    run.close()
+    # without the fix's no-break rule, the same probe does put full stops alone on the next line
+    run = PageRun(browser, external="abort", scale=1)
+    run.load()
+    run.page.evaluate("() => { for (const s of document.styleSheets) if (s.href && s.href.endsWith('page.css')) s.insertRule('.skp-nobr { white-space: normal !important }', s.cssRules.length); }")
+    run.render("punctuation", content)
+    tried, moved = run.page.evaluate(PROBE)
+    results.check("punctuation: the probe does reach the case (without the rule, the full stop wraps alone at some widths)", moved >= 1, "%d of %d moved" % (moved, tried))
+    run.close()
+
+
 def test_lazy_loading(browser, results):
     print("lazy loading")
     plain = (sample("math.md") + "\n\n" + sample("figures.md") + "\n\n```\nplain code\n```\n\n```text\nmore\n```\n\n"
@@ -1374,7 +1453,7 @@ def main():
                                           "--disable-domain-reliability", "--disable-sync", "--metrics-recording-only"])
         tests = [test_math, test_figures, test_structure, test_wide, test_title_is_data, test_light_only,
                  test_short_and_long, test_render_once, test_kind_samples, test_kind_details, test_everything,
-                 test_lazy_loading, test_fallbacks, test_budgets, test_old_webkit, test_registry]
+                 test_lazy_loading, test_fallbacks, test_budgets, test_old_webkit, test_registry, test_punctuation_with_math]
         for test in tests:
             if args.only and args.only not in test.__name__:
                 continue

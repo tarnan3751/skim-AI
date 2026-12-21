@@ -62,7 +62,7 @@
         'amssymb': 'amssymb', 'amsfonts': 'amsfonts', 'amsbsy': 'amsbsy', 'amstext': 'amstext',
         'amsopn': 'amsopn', 'array': 'array', 'etoolbox': 'etoolbox', 'xparse': 'xparse',
         'ifthen': 'ifthen', 'hf-tikz': 'hf-tikz', 'pgfplotstable': 'pgfplotstable',
-        'latexsym': 'latexsym', 'eufrak': 'eufrak', 'euscript': 'euscript', 'eucal': 'eucal', 'mathrsfs': 'mathrsfs'
+        'latexsym': 'latexsym', 'eufrak': 'eufrak', 'euscript': 'euscript', 'eucal': 'eucal', 'mathrsfs': 'mathrsfs', 'mathtools': 'mathtools'
     };
     // The only package options passed on to TeX.
     var PACKAGE_OPTIONS = { 'euscript': ['mathscr', 'mathcal'], 'eucal': ['mathscr', 'mathcal'] };

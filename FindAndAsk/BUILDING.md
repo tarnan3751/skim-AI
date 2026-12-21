@@ -78,8 +78,20 @@ happen with a developer-signed build.
 
 ## Checking against the real API
 
-Nothing in CI calls the real API. To check that it accepts what the app
-sends, above all the tool loop, run the built app from Terminal (it uses
+CI calls the real API only when asked. With a repository secret named
+`ANTHROPIC_API_KEY` (Settings, Secrets and variables, Actions), a push whose
+head commit message contains `[livecheck]` runs
+`FindAndAsk/tools/run-livecheck.sh` on the Mac runner: the six questions
+below plus four that make Claude write pages with figures (F1 to F4), on
+Opus, then a short pass on Sonnet. It prints `SKASK-LIVECHECK` lines, a
+`FIGURE` line per figure, the source of any figure that fell back, token
+usage per step, the typeset pages as snapshots, and `LIVECHECK VERDICT:`.
+The key reaches that one step through the environment
+(`-SKAskLiveCheckKeyFromEnvironment YES`), is held in memory only and is
+never printed. It spends API usage on that key.
+
+To check on your own Mac that the API accepts what the app sends, above all
+the tool loop, run the built app from Terminal (it uses
 the key stored in the Keychain and costs a few cents; macOS asks once
 whether Skim may use the key):
 

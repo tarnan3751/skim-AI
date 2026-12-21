@@ -192,6 +192,8 @@ small { font-size: 0.85em; }
 
 .katex { font-size: 1.12em; text-rendering: geometricPrecision; }
 .skp-display-math { text-align: center; }
+/* Short inline math and the punctuation touching it (page.js): one unit. */
+.skp-nobr { white-space: nowrap; }
 .skp-display-math > .katex-display { margin: 0; }
 .katex-display { margin: 10px 0; }
 .katex-error { color: #a4001d; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 10.5px; }

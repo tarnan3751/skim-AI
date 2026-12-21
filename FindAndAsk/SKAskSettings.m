@@ -48,6 +48,9 @@ static NSUInteger const SKAskMaximumContextTokenBudget = 100000;
 // shows) is consulted once per launch. Main thread only.
 static NSString *SKAskCachedAPIKey = nil;
 static BOOL SKAskAPIKeyIsCached = NO;
+// The live check's key from the environment (see
+// +useInMemoryAPIKeyForLiveCheck:): memory only, this process only.
+static NSString *SKAskLiveCheckAPIKey = nil;
 
 @implementation SKAskSettings
 
@@ -76,6 +79,21 @@ static BOOL SKAskAPIKeyIsCached = NO;
     return [self testEndpointURL] != nil;
 }
 
++ (BOOL)useInMemoryAPIKeyForLiveCheck:(NSString *)key {
+    // Both flags must be launch arguments (a stored default does not count),
+    // and never together with the replay server.
+    NSDictionary *arguments = [[NSUserDefaults standardUserDefaults] volatileDomainForName:NSArgumentDomain];
+    id liveCheck = [arguments objectForKey:@"SKAskLiveCheck"];
+    id fromEnvironment = [arguments objectForKey:@"SKAskLiveCheckKeyFromEnvironment"];
+    BOOL allowed = [liveCheck respondsToSelector:@selector(boolValue)] && [liveCheck boolValue]
+        && [fromEnvironment respondsToSelector:@selector(boolValue)] && [fromEnvironment boolValue]
+        && [self isUsingTestEndpoint] == NO && [arguments objectForKey:SKAskTestEndpointKey] == nil;
+    if (allowed == NO || [key length] == 0)
+        return NO;
+    SKAskLiveCheckAPIKey = [key copy];
+    return YES;
+}
+
 + (NSURL *)messagesEndpointURL {
     return [self testEndpointURL] ?: [NSURL URLWithString:SKAskOfficialEndpoint];
 }
@@ -93,6 +111,8 @@ static NSMutableDictionary *SKAskKeychainQuery(void) {
 + (NSString *)APIKey {
     if ([self isUsingTestEndpoint])
         return SKAskTestAPIKey;
+    if (SKAskLiveCheckAPIKey)
+        return SKAskLiveCheckAPIKey;
 
     if (SKAskAPIKeyIsCached)
         return SKAskCachedAPIKey;
@@ -126,7 +146,7 @@ static NSMutableDictionary *SKAskKeychainQuery(void) {
 }
 
 + (BOOL)hasAPIKey {
-    if ([self isUsingTestEndpoint])
+    if ([self isUsingTestEndpoint] || SKAskLiveCheckAPIKey)
         return YES;
 
     if (SKAskAPIKeyIsCached)
@@ -188,6 +208,10 @@ static NSMutableDictionary *SKAskKeychainQuery(void) {
     [junk formUnionWithCharacterSet:[NSCharacterSet controlCharacterSet]];
     NSString *trimmed = [[key componentsSeparatedByCharactersInSet:junk] componentsJoinedByString:@""];
     BOOL success;
+
+    // The live check's in-memory key is never written anywhere.
+    if (SKAskLiveCheckAPIKey)
+        return NO;
 
     // The self-test never touches the Keychain: the user's stored key is
     // neither replaced nor removed.
