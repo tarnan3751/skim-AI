@@ -42,6 +42,7 @@
 #import <AppKit/AppKit.h>
 #import <Quartz/Quartz.h>
 #import <stdatomic.h>
+#import <dlfcn.h>
 #import "SKMainWindowController.h"
 #import "SKFindAskController.h"
 #import "SKMainWindowController_Actions.h"
@@ -5703,9 +5704,16 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
         // round 11: widths apart from the vertical "wholly shown"
         NSScrollView *scroll = [table enclosingScrollView];
         CGFloat lastMaxX = [table numberOfColumns] > 0 ? NSMaxX([table rectOfColumn:[table numberOfColumns] - 1]) : 0.0;
-        [t check:NSWidth([table frame]) <= NSWidth([[scroll contentView] frame]) + 0.5 && lastMaxX <= NSWidth([[scroll contentView] bounds]) + 0.5 && [scroll scrollerStyle] == NSScrollerStyleOverlay name:@"one-page-table-fits-its-clip" detail:[NSString stringWithFormat:@"table %@, clip %@, last column ends %.1f, scroller style %ld", NSStringFromRect([table frame]), NSStringFromRect([[scroll contentView] frame]), lastMaxX, (long)[scroll scrollerStyle]]];
+        NSTableView *docThumbs = (NSTableView *)SKSTFindView([[[t secondWindow] contentView] superview], @"SKThumbnailTable");
+        CGFloat trailing = 0.0;
+        if ([docThumbs isKindOfClass:[NSTableView class]] && [docThumbs numberOfColumns] > 0)
+            trailing = MAX(NSWidth([[[docThumbs enclosingScrollView] contentView] bounds]) - NSMaxX([docThumbs rectOfColumn:[docThumbs numberOfColumns] - 1]), 0.0);
+        [t check:NSWidth([table frame]) <= NSWidth([[scroll contentView] frame]) + 0.5 && lastMaxX + trailing <= NSWidth([[scroll contentView] bounds]) + 0.5 name:@"one-page-table-fits-its-clip" detail:[NSString stringWithFormat:@"table %@, clip %@, last column ends %.1f + the thumbnails' trailing %.1f (scroller style %ld, logged only)", NSStringFromRect([table frame]), NSStringFromRect([[scroll contentView] frame]), lastMaxX, trailing, (long)[scroll scrollerStyle]]];
         [t check:[table numberOfRows] == 2 name:@"one-page-two-rows" detail:[NSString stringWithFormat:@"%ld rows", (long)[table numberOfRows]]];
         [t check:[shown count] == 1 && [shown containsIndex:0] name:@"one-page-cap-one-row-visible" detail:[NSString stringWithFormat:@"rows wholly shown %@", shown]];
+        NSInteger imageColumn = [table columnWithIdentifier:@"image"];
+        id firstCell = imageColumn >= 0 ? [table viewAtColumn:imageColumn row:0 makeIfNecessary:NO] : nil;
+        [t checkThumbnailDrawnInCell:[firstCell isKindOfClass:[NSTableCellView class]] ? firstCell : nil name:@"pinned-thumbnail-drawn-one-page" what:@"pinned row 1 in the one-page window"];
         [t check:NSHeight([table bounds]) > NSHeight([table visibleRect]) + 1.0 name:@"one-page-list-scrolls" detail:[NSString stringWithFormat:@"list %.1f pt tall, %.1f pt shown", NSHeight([table bounds]), NSHeight([table visibleRect])]];
         // the app's own reveal (-[SKAskPagesListController revealRow:]): a row not
         // whole in view gets its top at the clip's top; AppKit's if it is missing
@@ -6009,6 +6017,10 @@ static const NSInteger SKSTTabThumbnails = 0, SKSTTabOutline = 1, SKSTTabPages =
     [self check:[[number identifier] isEqualToString:@"SKAskPageNumberCell"] && [[[number textField] stringValue] isEqualToString:expected] && [[number toolTip] isEqualToString:title] && [[[number textField] toolTip] isEqualToString:title] && [[number imageView] image] == nil name:[@"pinned-number-cell-" stringByAppendingString:n] detail:[NSString stringWithFormat:@"%@ \"%@\" (expected %@), tool tips \"%@\" / \"%@\"", [number identifier] ?: @"-", [[number textField] stringValue] ?: @"", expected, [number toolTip] ?: @"", [[number textField] toolTip] ?: @""]];
     [self check:titleShown == NO name:[@"pinned-row-no-title-text-" stringByAppendingString:n] detail:[NSString stringWithFormat:@"%lu text field(s) in the row; the title \"%@\" shown %d", (unsigned long)[fields count], title, titleShown]];
     [self check:[rowTip isEqualToString:title] name:[@"pinned-row-tooltip-" stringByAppendingString:n] detail:[NSString stringWithFormat:@"\"%@\" from %@", rowTip ?: @"(none)", [delegate className] ?: @"no delegate"]];
+    // round 11: drawn on screen, not only present
+    [self checkThumbnailDrawnInCell:image name:[@"pinned-thumbnail-drawn-" stringByAppendingString:n] what:[NSString stringWithFormat:@"pinned row %ld [%@]", (long)row + 1, moment]];
+    if (row == 0)
+        [self logDocumentThumbnailForComparison];
 }
 
 // The pinned table fits its clip: overlay scrollers, columns like the thumbnail table's.
@@ -6019,20 +6031,48 @@ static const NSInteger SKSTTabThumbnails = 0, SKSTTabOutline = 1, SKSTTabPages =
     NSClipView *clip = [scroll contentView];
     NSTableColumn *pageColumn = [pages tableColumnWithIdentifier:@"page"], *docPageColumn = [thumbs tableColumnWithIdentifier:@"page"];
     CGFloat lastMaxX = [pages numberOfColumns] > 0 ? NSMaxX([pages rectOfColumn:[pages numberOfColumns] - 1]) : 0.0;
-    SKSTLog(@"ROW %@ [%@] pinned table %@ in clip %@; page column %.1f (thumbnails' %.1f); last column ends at %.1f; scroller style %ld", [self scn], moment, NSStringFromRect([pages frame]), NSStringFromRect([clip frame]), [pageColumn width], [docPageColumn width], lastMaxX, (long)[scroll scrollerStyle]);
+    // the trailing room the thumbnail table leaves after its last column
+    NSClipView *thumbClip = [[thumbs enclosingScrollView] contentView];
+    CGFloat thumbLastMaxX = [thumbs numberOfColumns] > 0 ? NSMaxX([thumbs rectOfColumn:[thumbs numberOfColumns] - 1]) : 0.0;
+    CGFloat trailing = MAX(NSWidth([thumbClip bounds]) - thumbLastMaxX, 0.0);
+    SKSTLog(@"ROW %@ [%@] pinned table %@ in clip %@; page column %.1f (thumbnails' %.1f); last column ends at %.1f, + the thumbnails' trailing %.1f = %.1f; scroller style %ld (logged only)", [self scn], moment, NSStringFromRect([pages frame]), NSStringFromRect([clip frame]), [pageColumn width], [docPageColumn width], lastMaxX, trailing, lastMaxX + trailing, (long)[scroll scrollerStyle]);
     [self check:pageColumn && docPageColumn && fabs([pageColumn width] - [docPageColumn width]) <= 0.5 name:[@"pinned-page-column-like-document-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"%.1f / %.1f", [pageColumn width], [docPageColumn width]]];
-    [self check:lastMaxX <= NSWidth([clip bounds]) + 0.5 && NSWidth([pages frame]) <= NSWidth([clip frame]) + 0.5 name:[@"pinned-table-fits-its-clip-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"last column ends %.1f, table %.1f wide, clip %.1f", lastMaxX, NSWidth([pages frame]), NSWidth([clip frame])]];
-    [self check:[scroll scrollerStyle] == NSScrollerStyleOverlay name:[@"pinned-overlay-scrollers-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"scroller style %ld", (long)[scroll scrollerStyle]]];
+    [self check:lastMaxX + trailing <= NSWidth([clip bounds]) + 0.5 && NSWidth([pages frame]) <= NSWidth([clip frame]) + 0.5 name:[@"pinned-table-fits-its-clip-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"last column ends %.1f + trailing %.1f, table %.1f wide, clip %.1f", lastMaxX, trailing, NSWidth([pages frame]), NSWidth([clip frame])]];
 }
 
-// The number of a selected pinned row against a selected document row's.
+// The number of a selected row as drawn: the row view's state, and from the
+// window server's image the most bluish pixel in the number field (a
+// selected number is drawn in the accent colour, an unselected one dark).
 - (NSString *)numberLookOfTable:(NSTableView *)table row:(NSInteger)row {
     NSInteger column = [table columnWithIdentifier:@"page"];
     NSTableCellView *cell = column >= 0 && row >= 0 ? [table viewAtColumn:column row:row makeIfNecessary:NO] : nil;
-    NSColor *colour = [[[cell textField] textColor] colorUsingColorSpace:[NSColorSpace genericRGBColorSpace]];
-    if (cell == nil)
+    NSTextField *field = [cell textField];
+    NSTableRowView *rowView = row >= 0 ? [table rowViewAtRow:row makeIfNecessary:NO] : nil;
+    NSWindow *w = [field window];
+    if (field == nil || w == nil || rowView == nil)
         return nil;
-    return [NSString stringWithFormat:@"background style %ld, text %.2f,%.2f,%.2f", (long)[cell backgroundStyle], [colour redComponent], [colour greenComponent], [colour blueComponent]];
+    NSRect r = [field convertRect:[field bounds] toView:nil];
+    NSRect topLeft = NSMakeRect(NSMinX(r), NSHeight([w frame]) - NSMaxY(r), NSWidth(r), NSHeight(r));
+    NSMutableArray *points = [NSMutableArray array];
+    for (CGFloat x = NSMinX(topLeft) + 0.5; x < NSMaxX(topLeft); x += 1.0) {
+        for (CGFloat y = NSMinY(topLeft) + 0.5; y < NSMaxY(topLeft); y += 1.0)
+            [points addObject:[NSValue valueWithPoint:NSMakePoint(x, y)]];
+    }
+    NSString *source = nil;
+    NSArray *samples = [self screenSamplesIn:w at:points source:&source];
+    double rgb[3], best = -255.0, darkest = 255.0 * 3.0;
+    NSString *bluest = @"-";
+    for (NSString *sample in samples) {
+        if (SKSTParseColour(sample, rgb) == NO)
+            continue;
+        if (rgb[2] - rgb[0] > best) {
+            best = rgb[2] - rgb[0];
+            bluest = sample;
+        }
+        darkest = MIN(darkest, rgb[0] + rgb[1] + rgb[2]);
+    }
+    NSString *ink = best >= 40.0 ? @"accent" : (darkest < 3.0 * 160.0 ? @"dark" : @"none seen");
+    return [NSString stringWithFormat:@"row view selected %d emphasized %d interior style %ld; cell style %ld; number ink %@ (bluest %@, %@)", [rowView isSelected], [rowView isEmphasized], (long)[rowView interiorBackgroundStyle], (long)[cell backgroundStyle], ink, bluest, source];
 }
 
 // The row's context menu (a right-click on it), and the state of its Save as PDF item.
@@ -6176,7 +6216,17 @@ static const NSInteger SKSTTabThumbnails = 0, SKSTTabOutline = 1, SKSTTabPages =
         NSTableView *pages = [t pagesTableView];
         NSString *pinned = [t numberLookOfTable:pages row:[pages selectedRow]];
         SKSTLog(@"ROW %@ selected pinned row %ld's number: %@; selected document row's: %@", [t scn], (long)[pages selectedRow], pinned ?: @"no cell", [t documentNumberLook] ?: @"no cell");
-        [t check:pinned && [pinned isEqualToString:[t documentNumberLook] ?: @""] name:@"pinned-selected-number-like-document" detail:[NSString stringWithFormat:@"pinned: %@; document: %@", pinned ?: @"no cell", [t documentNumberLook] ?: @"no cell"]];
+        // compared only on what was drawn: both row views selected, and the ink of the numbers
+        NSString *document = [t documentNumberLook];
+        BOOL bothSelected = SKSTContains(pinned, @"row view selected 1") && SKSTContains(document, @"row view selected 1");
+        if (bothSelected == NO)
+            SKSTLog(@"INFO %@ the selected numbers cannot be compared: a row view does not report itself selected (pinned: %@; document: %@)", [t scn], pinned ?: @"no cell", document ?: @"no cell");
+        else {
+            NSString *pinnedInk = [[pinned componentsSeparatedByString:@"number ink "] lastObject];
+            NSString *documentInk = [[document componentsSeparatedByString:@"number ink "] lastObject];
+            BOOL same = [[[pinnedInk componentsSeparatedByString:@" "] firstObject] isEqualToString:[[documentInk componentsSeparatedByString:@" "] firstObject]] && [pinnedInk hasPrefix:@"none"] == NO;
+            [t check:same name:@"pinned-selected-number-like-document" detail:[NSString stringWithFormat:@"pinned: %@; document: %@", pinned, document]];
+        }
     }]];
     [steps addObject:[SKAskSelfTest action:@"put the page away" run:^(SKAskSelfTest *t) {
         if ([t overlayIsShown])
@@ -6470,7 +6520,14 @@ static const NSInteger SKSTTabThumbnails = 0, SKSTTabOutline = 1, SKSTTabPages =
         }
     }
     SKSTLog(@"PINNED %@ [%@] pinned table frame %@, clip bounds %@ frame %@ (%@), %ld rows, row 0 %@, %lu row view(s), table visibleRect %@, hidden %d; %lu row(s) in the clip checked; %@; %@", [self scn], moment, NSStringFromRect([table frame]), NSStringFromRect([clip bounds]), NSStringFromRect([clip frame]), [clip className] ?: @"no clip view", (long)[table numberOfRows], [table numberOfRows] > 0 ? NSStringFromRect([table rectOfRow:0]) : @"-", (unsigned long)rowViews, NSStringFromRect([table visibleRect]), [table isHiddenOrHasHiddenAncestor], (unsigned long)checked, [problems count] ? [problems componentsJoinedByString:@"; "] : @"every row drawn", colours);
-    [self check:[table numberOfRows] > 0 && checked > 0 && [problems count] == 0 && [table isHiddenOrHasHiddenAncestor] == NO name:[@"pinned-rows-drawn-after-tab-switch" stringByAppendingString:moment] detail:[problems count] ? [problems componentsJoinedByString:@"; "] : [NSString stringWithFormat:@"%lu row(s) in the clip, %@", (unsigned long)checked, colours]];
+    [self check:[table numberOfRows] > 0 && checked > 0 && [problems count] == 0 && [table isHiddenOrHasHiddenAncestor] == NO name:[@"pinned-rows-drawn-after-tab-switch" stringByAppendingString:moment] detail:[problems count] ? [problems componentsJoinedByString:@"; "] : [NSString stringWithFormat:@"%lu row(s) in the clip (structure); the pixels are checked per row by pinned-thumbnail-drawn", (unsigned long)checked]];
+    // round 11: each row's thumbnail drawn on screen (the window server's image)
+    for (NSInteger row = 0; row < [table numberOfRows]; row++) {
+        if (NSIntersectsRect([table rectOfRow:row], [clip bounds]) == NO)
+            continue;
+        [self checkThumbnailDrawnInCell:[self pagesCellAtRow:row] name:[NSString stringWithFormat:@"pinned-thumbnail-drawn-after-tab-switch%@-row%ld", moment, (long)row + 1] what:[NSString stringWithFormat:@"pinned row %ld after the tab switch%@", (long)row + 1, moment]];
+    }
+    [self logDocumentThumbnailForComparison];
 }
 
 // Called after a return to the pages tab (the caller has waited 0.8 s):
@@ -6717,11 +6774,18 @@ static void SKSTCollectTextFields(NSView *view, NSMutableArray *fields) {
             [t check:fabs(NSHeight([thumbs rectOfRow:r]) - NSHeight([thumbs rectOfRow:0])) <= 0.5 name:[@"pages-after-row-height-like-document-" stringByAppendingString:n] detail:[NSString stringWithFormat:@"%.1f / %.1f", NSHeight([thumbs rectOfRow:r]), NSHeight([thumbs rectOfRow:0])]];
             [t check:image && docImage && NSEqualRects([[image imageView] frame], [[docImage imageView] frame]) && fabs([[[image imageView] image] size].width - [[[docImage imageView] image] size].width) <= 1.0 && fabs([[[image imageView] image] size].height - [[[docImage imageView] image] size].height) <= 1.0 name:[@"pages-after-thumbnail-like-document-" stringByAppendingString:n] detail:[NSString stringWithFormat:@"image view %@ / %@; image %@ / %@", NSStringFromRect([[image imageView] frame]), NSStringFromRect([[docImage imageView] frame]), NSStringFromSize([[[image imageView] image] size]), NSStringFromSize([[[docImage imageView] image] size])]];
             [t check:[[[number textField] stringValue] isEqualToString:label] name:[@"pages-after-numbered-on-" stringByAppendingString:n] detail:[NSString stringWithFormat:@"\"%@\", expected %@", [[number textField] stringValue] ?: @"", label]];
+
             [t check:[tip isEqualToString:title] && titleShown == NO name:[@"pages-after-title-only-as-tooltip-" stringByAppendingString:n] detail:[NSString stringWithFormat:@"tool tip \"%@\", title \"%@\", title shown in the row %d", tip ?: @"", title, titleShown]];
         }
         [thumbs scrollRowToVisible:rows - 1];
     }]];
     [steps addObject:[SKAskSelfTest sleep:0.6]];
+    [steps addObject:[SKAskSelfTest action:@"Claude's thumbnails drawn at the end of the list" run:^(SKAskSelfTest *t) {
+        NSInteger pages = [t documentPageCount];
+        for (NSInteger i = 0; i < 2; i++)
+            [t checkThumbnailDrawnInCell:[t thumbnailCellAtRow:pages + i column:@"image"] name:[NSString stringWithFormat:@"after-thumbnail-drawn-%ld", (long)i + 1] what:[NSString stringWithFormat:@"After the Last Page row %ld", (long)(pages + i + 1)]];
+        [t checkThumbnailDrawnInCell:[t thumbnailCellAtRow:pages - 1 column:@"image"] name:@"after-document-thumbnail-drawn" what:@"the document's last row (for comparison)"];
+    }]];
     [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [[t thumbnailTable] enclosingScrollView]; } name:@"pages-after-list-end-unselected"]];
     [steps addObject:[SKAskSelfTest action:@"select Claude's first row" run:^(SKAskSelfTest *t) {
         [[t thumbnailTable] selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)[t documentPageCount]] byExtendingSelection:NO];
@@ -6954,6 +7018,158 @@ static void SKSTCollectTextFields(NSView *view, NSMutableArray *fields) {
     [steps addObject:[SKAskSelfTest sleep:0.6]];
     [steps addObject:[SKAskSelfTest pagesAfterEnd]];
     [self addScenario:@"pages-after-safety" timeout:45.0 steps:steps];
+}
+
+#pragma mark Round 11: is a thumbnail really drawn?
+
+// The window as the window server composited it (layers, vibrancy and all),
+// through CGWindowListCreateImage looked up at run time (deprecated in newer
+// SDKs, so not linked by name); nil when it is not there or returns nothing,
+// and then the caller falls back to the window's own drawing.
+- (NSBitmapImageRep *)windowServerImageOf:(NSWindow *)w {
+    typedef CGImageRef (*SKSTWindowImageFunction)(CGRect, uint32_t, uint32_t, uint32_t);
+    static SKSTWindowImageFunction function = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        function = (SKSTWindowImageFunction)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+    });
+    if (function == NULL || w == nil)
+        return nil;
+    // kCGWindowListOptionIncludingWindow = 1 << 3; kCGWindowImageBoundsIgnoreFraming = 1 << 0, kCGWindowImageBestResolution = 1 << 3
+    CGImageRef image = function(CGRectNull, 1 << 3, (uint32_t)[w windowNumber], (1 << 0) | (1 << 3));
+    if (image == NULL)
+        return nil;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
+    CGImageRelease(image);
+    return rep;
+}
+
+// Colours at points in window top-left coordinates, from the window server's
+// image if it can be had, else from the window's own drawing; `source` says which.
+- (NSArray<NSString *> *)screenSamplesIn:(NSWindow *)w at:(NSArray<NSValue *> *)points source:(NSString **)source {
+    NSBitmapImageRep *rep = [self windowServerImageOf:w];
+    if (rep && [rep pixelsWide] > 0 && NSWidth([w frame]) > 0.0) {
+        CGFloat scale = (CGFloat)[rep pixelsWide] / NSWidth([w frame]);
+        NSMutableArray *samples = [NSMutableArray array];
+        for (NSValue *value in points) {
+            NSPoint p = [value pointValue];
+            NSInteger x = (NSInteger)floor(p.x * scale), y = (NSInteger)floor(p.y * scale);
+            NSColor *color = x >= 0 && y >= 0 && x < [rep pixelsWide] && y < [rep pixelsHigh] ? [[rep colorAtX:x y:y] colorUsingColorSpace:[NSColorSpace deviceRGBColorSpace]] : nil;
+            [samples addObject:color ? [NSString stringWithFormat:@"%ld,%ld,%ld", (long)round(255.0 * [color redComponent]), (long)round(255.0 * [color greenComponent]), (long)round(255.0 * [color blueComponent])] : @"-"];
+        }
+        if (source)
+            *source = [NSString stringWithFormat:@"window server image %ldx%ld", (long)[rep pixelsWide], (long)[rep pixelsHigh]];
+        return samples;
+    }
+    if (source)
+        *source = @"the window's own drawing (no window server image)";
+    return w == [self window] ? [self paintSamplesAt:points] : nil;
+}
+
+static BOOL SKSTParseColour(NSString *sample, double rgb[3]) {
+    NSArray *parts = [sample componentsSeparatedByString:@","];
+    if ([parts count] != 3)
+        return NO;
+    for (NSUInteger c = 0; c < 3; c++)
+        rgb[c] = [[parts objectAtIndex:c] doubleValue];
+    return YES;
+}
+
+// Drawn: over a 9 x 9 grid in the image view's rect the mean differs from the
+// row's background beside it by 4 or more in some channel, and the samples
+// are not all the same (a spread of 0 is blank).
+- (BOOL)thumbnailInImageView:(NSImageView *)imageView isDrawn:(NSString **)description {
+    NSWindow *w = [imageView window];
+    if (imageView == nil || w == nil) {
+        if (description)
+            *description = imageView ? @"the image view is not in a window" : @"no image view";
+        return NO;
+    }
+    NSRect r = [imageView convertRect:[imageView bounds] toView:nil];
+    NSRect topLeft = NSMakeRect(NSMinX(r), NSHeight([w frame]) - NSMaxY(r), NSWidth(r), NSHeight(r));
+    NSMutableArray *points = [NSMutableArray array];
+    for (NSInteger i = 0; i < 9; i++) {
+        for (NSInteger j = 0; j < 9; j++)
+            [points addObject:[NSValue valueWithPoint:NSMakePoint(NSMinX(topLeft) + NSWidth(topLeft) * (0.05 + 0.1125 * i), NSMinY(topLeft) + NSHeight(topLeft) * (0.05 + 0.1125 * j))]];
+    }
+    // beside it in the row: just right of the image view, near its top (the number sits at the bottom)
+    [points addObject:[NSValue valueWithPoint:NSMakePoint(NSMaxX(topLeft) + 2.0, NSMinY(topLeft) + 10.0)]];
+    NSString *source = nil;
+    NSArray *samples = [self screenSamplesIn:w at:points source:&source];
+    if ([samples count] != 82) {
+        if (description)
+            *description = [NSString stringWithFormat:@"no samples (%@)", source ?: @"-"];
+        return NO;
+    }
+    double mean[3] = {0.0, 0.0, 0.0}, low[3] = {255.0, 255.0, 255.0}, high[3] = {0.0, 0.0, 0.0}, background[3] = {0.0, 0.0, 0.0}, rgb[3];
+    NSUInteger counted = 0;
+    for (NSUInteger k = 0; k < 81; k++) {
+        if (SKSTParseColour([samples objectAtIndex:k], rgb) == NO)
+            continue;
+        for (NSUInteger c = 0; c < 3; c++) {
+            mean[c] += rgb[c];
+            low[c] = MIN(low[c], rgb[c]);
+            high[c] = MAX(high[c], rgb[c]);
+        }
+        counted++;
+    }
+    BOOL haveBackground = SKSTParseColour([samples lastObject], background);
+    double difference = 0.0, spread = 0.0;
+    for (NSUInteger c = 0; c < 3 && counted > 0; c++) {
+        mean[c] /= (double)counted;
+        difference = MAX(difference, fabs(mean[c] - background[c]));
+        spread = MAX(spread, high[c] - low[c]);
+    }
+    BOOL drawn = counted > 0 && haveBackground && difference >= 4.0 && spread > 0.0;
+    if (description)
+        *description = [NSString stringWithFormat:@"thumbnail rect %@ (window, top left): mean %.0f,%.0f,%.0f over %lu points, spread %.0f (min %.0f,%.0f,%.0f max %.0f,%.0f,%.0f); background beside it %@; largest mean difference %.0f: %@; from %@", NSStringFromRect(topLeft), mean[0], mean[1], mean[2], (unsigned long)counted, spread, low[0], low[1], low[2], high[0], high[1], high[2], [samples lastObject], difference, drawn ? @"drawn" : @"BLANK", source];
+    return drawn;
+}
+
+// One line about an image cell (the wrapper) and its image view: where the
+// thumbnail can be lost between the cell and the screen.
+- (void)logImageCell:(NSTableCellView *)cell what:(NSString *)what {
+    NSImageView *imageView = [cell imageView];
+    NSTableView *table = nil;
+    NSMutableArray *chain = [NSMutableArray array];
+    for (NSView *view = imageView; view; view = [view superview]) {
+        [chain addObject:[NSString stringWithFormat:@"%@(alpha %.2f%@)", [view className], [view alphaValue], [view isHidden] ? @", HIDDEN" : @""]];
+        if ([view isKindOfClass:[NSTableView class]]) {
+            table = (NSTableView *)view;
+            break;
+        }
+    }
+    CALayer *layer = [imageView layer];
+    NSMutableArray *subviews = [NSMutableArray array];
+    for (NSView *subview in [cell subviews])
+        [subviews addObject:[NSString stringWithFormat:@"%@ %@", [subview className], NSStringFromRect([subview frame])]];
+    BOOL inside = imageView && [imageView isDescendantOf:cell];
+    SKSTLog(@"THUMB %@ %@: cell %@ (%@) frame in the row %@, subviews [%@]; image view %@ in a window %d, hidden %d, frame in the window %@; chain to the table %@; layer %@; image %@ with %lu representation(s)%@",
+            [self scn], what, [cell className] ?: @"nil", [cell identifier] ?: @"-", NSStringFromRect([cell frame]), [subviews componentsJoinedByString:@"; "],
+            [imageView className] ?: @"nil", [imageView window] != nil, [imageView isHiddenOrHasHiddenAncestor], imageView ? NSStringFromRect([imageView convertRect:[imageView bounds] toView:nil]) : @"-",
+            [chain componentsJoinedByString:@" < "],
+            layer ? [NSString stringWithFormat:@"hidden %d opacity %.2f bounds %@", [layer isHidden], [layer opacity], NSStringFromRect(NSRectFromCGRect([layer bounds]))] : @"none",
+            NSStringFromSize([[imageView image] size]), (unsigned long)[[[imageView image] representations] count],
+            imageView == nil ? @"" : (inside ? @"" : @"; THE IMAGE VIEW IS NOT A DESCENDANT OF ITS CELL"));
+    if (table == nil && imageView)
+        SKSTLog(@"THUMB %@ %@: the image view's superview chain does not reach a table", [self scn], what);
+}
+
+// The hard check, with the diagnostic lines for the row and a document row.
+- (void)checkThumbnailDrawnInCell:(NSTableCellView *)cell name:(NSString *)name what:(NSString *)what {
+    [self logImageCell:cell what:what];
+    NSString *description = nil;
+    BOOL drawn = [self thumbnailInImageView:[cell imageView] isDrawn:&description];
+    SKSTLog(@"THUMB %@ %@: %@", [self scn], what, description);
+    [self check:drawn name:name detail:description];
+}
+
+- (void)logDocumentThumbnailForComparison {
+    NSTableCellView *docCell = [self documentThumbnailCellAtRow:MAX([[self thumbnailTable] selectedRow], (NSInteger)0)];
+    [self logImageCell:docCell what:@"document row (for comparison)"];
+    NSString *description = nil;
+    [self thumbnailInImageView:[docCell imageView] isDrawn:&description];
+    SKSTLog(@"THUMB %@ document row (for comparison): %@", [self scn], description);
 }
 
 #pragma mark Round 5: twin bars, flush pane, combined tab

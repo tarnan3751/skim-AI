@@ -256,7 +256,7 @@ grep -aE ' FIGURES-SENT #' "$REPLAY_LOG" || echo "(no figures page was sent)"
 grep -aE '^SKASK-SELFTEST t=[0-9.]+ (FIGURE |WARN [^ ]+ FIGURE-NOTE )' "$SELFTEST_LINES" || echo "(no FIGURE lines from the self-test)"
 
 section "Round 10: the bars' icons and placeholders, the list's cap, the look"
-grep -aE '^SKASK-SELFTEST t=[0-9.]+ (ICON|CAP|LOOK|ROW|SELECT|SCROLL|PINNED) ' "$SELFTEST_LINES" || echo "(no round-10 lines from the self-test)"
+grep -aE '^SKASK-SELFTEST t=[0-9.]+ (ICON|CAP|LOOK|ROW|SELECT|SCROLL|PINNED|THUMB) ' "$SELFTEST_LINES" || echo "(no round-10 lines from the self-test)"
 
 section "Round 11: Claude's pages after the last page"
 grep -aE '^SKASK-SELFTEST t=[0-9.]+ (AFTER|KEY|MENU) ' "$SELFTEST_LINES" | grep -a 'pages-after' || echo "(no pages-after lines from the self-test)"

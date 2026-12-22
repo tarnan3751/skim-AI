@@ -49,8 +49,8 @@ extern const CGFloat SKAskPagesSectionHairlineHeight;
 @interface SKAskPagesListController : NSObject
 
 /// The table copies its look (highlight style, background, spacing, column
-/// widths) from `templateTableView`, Skim's thumbnail table. Its scroller
-/// is always an overlay scroller, so the columns always fit in its clip.
+/// widths) from `templateTableView`, Skim's thumbnail table; the thumbnail
+/// column is narrower only where our clip is narrower than that table needs.
 - (instancetype)initWithTemplateTableView:(nullable NSTableView *)templateTableView NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 

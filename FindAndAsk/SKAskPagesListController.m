@@ -324,14 +324,8 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         // Its insets are its own: it sits below the pane's top bar, never under it.
         [scrollView setAutomaticallyAdjustsContentInsets:NO];
         [scrollView setContentInsets:NSEdgeInsetsMake(0.0, 0.0, 0.0, 0.0)];
-        // Overlay scrollers, always: the clip is then the whole pane's width
-        // whatever the document's list shows, so the template's columns
-        // always fit in it (a legacy scroller put 17 pt of the page column
-        // under it). The system resets the style when the reader's
-        // preference changes, so it is set again then.
-        [scrollView setScrollerStyle:NSScrollerStyleOverlay];
-        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(preferredScrollerStyleDidChange:) name:NSPreferredScrollerStyleDidChangeNotification object:nil];
-        // the columns are checked against the clip's width when it changes
+        // the columns are fitted to the clip's width again when it changes
+        // (our own scroller appearing or going)
         [[scrollView contentView] setPostsFrameChangedNotifications:YES];
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(clipViewFrameDidChange:) name:NSViewFrameDidChangeNotification object:[scrollView contentView]];
 
@@ -418,60 +412,63 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 #pragma mark Likeness to the thumbnail table
 
 // Both columns exactly as wide as the thumbnail table's, which lies in the
-// same pane: the thumbnails of both lists are then the same width and sit
-// in the same place. Set rather than left to the table's own column
-// resizing, which left the thumbnail column at NSTableColumn's default
-// 100 pt on the Mac runs.
+// same pane: the thumbnails and numbers of both lists are then the same
+// width and sit in the same place. Set rather than left to the table's own
+// column resizing (none: NSTableViewNoColumnAutoresizing), which left the
+// thumbnail column at NSTableColumn's default 100 pt, or at our own clip's
+// width, on the Mac runs.
+//
+// One exception: the table never needs more than its clip view. It needs
+// the end of its last column plus the inset the table's style leaves after
+// it (what the thumbnail table leaves: its clip's width less the end of its
+// last column). When that is more than our clip (our list shows a legacy
+// scroller and the document's does not), the thumbnail column gives up the
+// difference, so no number is under a scroller or cut off; the table then
+// sizes itself. The fitted widths are worked out first and set once, so
+// the copy and the fit cannot undo each other.
 - (void)updateColumnsFromTemplate {
+    NSTableColumn *templateImageColumn = [templateTableView tableColumnWithIdentifier:SKThumbnailImageColumnIdentifier];
+    NSTableColumn *templatePageColumn = [templateTableView tableColumnWithIdentifier:SKThumbnailPageColumnIdentifier];
+    NSTableColumn *imageColumn = [tableView tableColumnWithIdentifier:SKThumbnailImageColumnIdentifier];
+    NSTableColumn *pageColumn = [tableView tableColumnWithIdentifier:SKThumbnailPageColumnIdentifier];
+    if (templateImageColumn == nil || templatePageColumn == nil || imageColumn == nil || pageColumn == nil)
+        return;
+    CGFloat imageWidth = [templateImageColumn width];
+    CGFloat pageWidth = [templatePageColumn width];
+    if (imageWidth < 1.0 || pageWidth < 1.0)
+        return;
+
+    NSInteger lastColumn = [tableView numberOfColumns] - 1;
+    NSInteger templateLastColumn = [templateTableView numberOfColumns] - 1;
+    NSClipView *templateClipView = [[templateTableView enclosingScrollView] contentView];
+    CGFloat clipWidth = NSWidth([[scrollView contentView] bounds]);
+    if (lastColumn >= 0 && templateLastColumn >= 0 && templateClipView && clipWidth >= 1.0) {
+        CGFloat trailingInset = fmax(0.0, NSWidth([templateClipView bounds]) - NSMaxX([templateTableView rectOfColumn:templateLastColumn]));
+        // where our last column would end with the template's widths: the
+        // columns' positions move with their widths and nothing else
+        CGFloat lastColumnEnd = NSMaxX([tableView rectOfColumn:lastColumn]) - [imageColumn width] - [pageColumn width] + imageWidth + pageWidth;
+        CGFloat excess = lastColumnEnd + trailingInset - clipWidth;
+        if (excess > 0.5)
+            imageWidth = fmax(1.0, imageWidth - ceil(excess));
+    }
+
     BOOL changed = NO;
-    for (NSString *identifier in @[SKThumbnailPageColumnIdentifier, SKThumbnailImageColumnIdentifier]) {
-        NSTableColumn *templateColumn = [templateTableView tableColumnWithIdentifier:identifier];
-        NSTableColumn *column = [tableView tableColumnWithIdentifier:identifier];
-        if (templateColumn == nil || column == nil)
-            continue;
-        CGFloat width = [templateColumn width];
-        if (width < 1.0 || fabs([column width] - width) < 0.5)
-            continue;
-        [column setMinWidth:fmin([templateColumn minWidth], width)];
-        [column setMaxWidth:fmax([templateColumn maxWidth], width)];
-        [column setWidth:width];
+    if (fabs([pageColumn width] - pageWidth) >= 0.5) {
+        [pageColumn setMinWidth:fmin([templatePageColumn minWidth], pageWidth)];
+        [pageColumn setMaxWidth:fmax([templatePageColumn maxWidth], pageWidth)];
+        [pageColumn setWidth:pageWidth];
         changed = YES;
     }
-    if ([self fitColumnsInClipView])
+    if (fabs([imageColumn width] - imageWidth) >= 0.5) {
+        [imageColumn setMinWidth:fmin([templateImageColumn minWidth], imageWidth)];
+        [imageColumn setMaxWidth:fmax([templateImageColumn maxWidth], imageWidth)];
+        [imageColumn setWidth:imageWidth];
         changed = YES;
+    }
     if (changed) {
         [tableView noteHeightOfRowsChanged];
         [self contentHeightDidChange];
     }
-}
-
-// The table is never wider than its clip view: if the template's columns
-// are (our clip narrower than the document's), the thumbnail column gives
-// up the difference, so no number is ever under a scroller or cut off.
-- (BOOL)fitColumnsInClipView {
-    NSTableColumn *imageColumn = [tableView tableColumnWithIdentifier:SKThumbnailImageColumnIdentifier];
-    CGFloat clipWidth = NSWidth([[scrollView contentView] bounds]);
-    if (imageColumn == nil || clipWidth < 1.0)
-        return NO;
-    CGFloat total = 0.0;
-    for (NSTableColumn *column in [tableView tableColumns])
-        total += [column width] + [tableView intercellSpacing].width;
-    CGFloat excess = total - clipWidth;
-    BOOL changed = NO;
-    if (excess > 0.5) {
-        CGFloat width = fmax(1.0, [imageColumn width] - ceil(excess));
-        [imageColumn setMinWidth:fmin([imageColumn minWidth], width)];
-        [imageColumn setWidth:width];
-        changed = YES;
-    }
-    // and the table itself no wider than the clip, as it was made with the columns
-    NSRect frame = [tableView frame];
-    if (NSWidth(frame) > clipWidth + 0.5) {
-        frame.size.width = clipWidth;
-        [tableView setFrame:frame];
-        changed = YES;
-    }
-    return changed;
 }
 
 - (void)templateColumnDidResize:(NSNotification *)notification {
@@ -482,11 +479,6 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 - (void)clipViewFrameDidChange:(NSNotification *)notification {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateColumnsFromTemplate) object:nil];
     [self performSelector:@selector(updateColumnsFromTemplate) withObject:nil afterDelay:0.0 inModes:@[NSRunLoopCommonModes]];
-}
-
-- (void)preferredScrollerStyleDidChange:(NSNotification *)notification {
-    [scrollView setScrollerStyle:NSScrollerStyleOverlay];
-    [self updateColumnsFromTemplate];
 }
 
 - (CGFloat)pageAspectRatio {
@@ -861,7 +853,15 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 
     SKAskPageCellView *view = [tv makeViewWithIdentifier:SKAskPageThumbnailCellIdentifier owner:owner];
     if ([view isKindOfClass:[SKAskPageCellView class]] == NO) {
-        NSTableCellView *thumbnailCellView = [self cellViewWithIdentifier:SKThumbnailImageColumnIdentifier prototypeIdentifier:SKThumbnailImageColumnIdentifier inTableView:tv owner:owner];
+        // the thumbnail table's own cell: made by that table for its own
+        // rows, taken straight from its prototype for this list (as the
+        // pinned rows always did), and shown whatever it was before
+        NSView *madeView = tv == templateTableView ? [tv makeViewWithIdentifier:SKThumbnailImageColumnIdentifier owner:owner] : [templateTableView makeViewWithIdentifier:SKThumbnailImageColumnIdentifier owner:nil];
+        NSTableCellView *thumbnailCellView = [madeView isKindOfClass:[NSTableCellView class]] ? (NSTableCellView *)madeView : nil;
+        [thumbnailCellView setIdentifier:SKThumbnailImageColumnIdentifier];
+        [thumbnailCellView setHidden:NO];
+        [thumbnailCellView setAlphaValue:1.0];
+        [[thumbnailCellView imageView] setHidden:NO];
         if (thumbnailCellView == nil) {
             // no thumbnail table to take it from: the same class, by hand
             thumbnailCellView = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0.0, 0.0, [tableColumn width], [tv rowHeight])];

@@ -421,8 +421,11 @@ confuse it with page images, which are document pages sent *to* Claude.
   Last Page), and the title is its tool tip. Both placements make their
   cells with one method. The pinned table's columns are copies of the
   thumbnail table's, so thumbnails and numbers of the two lists line up;
-  its scroll view always uses overlay scrollers, so its clip is the full
-  pane width and the table is never wider than its clip. The section keeps
+  if its own clip view is narrower than that needs (its legacy scroller
+  showing while the document's list has none), the thumbnail column gives
+  up the difference, so the table is never wider than its clip. (Forcing
+  overlay scrollers on its scroll view does not hold: AppKit sets the
+  style back.) The section keeps
   the padding the table's style puts above its first row and below its
   last, so with all rows showing nothing in it scrolls. The open page has
   no title bar: it is a sheet on the document view's background, with its
