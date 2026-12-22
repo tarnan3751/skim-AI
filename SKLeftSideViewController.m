@@ -423,6 +423,12 @@
         return;
     thumbnailScrollerMatchesAskPages = match;
     [thumbnailScrollView setAutohidesScrollers:match ? NO : thumbnailAutohidesScrollers];
+    // The scroller only shows or goes when the scroll view next works out
+    // its scrollers, and nothing else is sure to ask for that (on one Mac
+    // run the setting was made and the scroller stayed hidden): ask now.
+    [thumbnailScrollView reflectScrolledClipView:[thumbnailScrollView contentView]];
+    [thumbnailScrollView tile];
+    [thumbnailScrollView setNeedsLayout:YES];
 }
 
 - (void)askPagesClipViewFrameDidChange:(NSNotification *)notification {
