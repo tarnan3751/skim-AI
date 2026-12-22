@@ -426,13 +426,16 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 @property (nonatomic, copy) NSString *pendingMenuResult;
 @property (nonatomic) BOOL pendingMenuEnabled;
 @property (nonatomic) BOOL thumbnailSizeChanged;
-@property (nonatomic) BOOL placementChanged;   // round 11: SKAskPagesPlacement set in the argument domain
+@property (nonatomic) BOOL placementChanged;
+@property (nonatomic, copy) NSString *documentNumberLook;   // round 11: a selected document row's number (background style, colour)   // round 11: SKAskPagesPlacement set in the argument domain
 @property (nonatomic) BOOL watchListState;
 @property (nonatomic) BOOL watchedPaneOpen;
 @property (nonatomic) NSInteger watchedTab;
 @property (nonatomic) NSUInteger paneStateChanges;   // round 10: Claude's section fills the pane   // round 10: the document's scale before a zoom test (-1: auto)   // round 10: put back at the end of the scenario
 @property (nonatomic, strong) NSImage *findIcon;   // round 10: the Find field's search-button image, kept from twin-bars   // strong: the old version must outlive its replacement
 @end
+
+static void SKSTCollectTextFields(NSView *view, NSMutableArray *fields);   // round 11, defined with the pages-after helpers
 
 @implementation SKAskSelfTest
 
@@ -5259,6 +5262,10 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
         SKSTLog(@"ROW %@ %ld rows: \"%@\" %.1f high, \"%@\" %.1f high; wholly shown %@; section %@", [t scn], (long)rows, [[[t sessionWorkPages] firstObject] title] ?: @"?", first, [[[t sessionWorkPages] lastObject] title] ?: @"?", second, whole, SKSTFrameString([t windowRectOfView:[t pinnedSection]]));
         [t check:rows == 2 && fabs(first - second) <= 0.5 name:@"short-page-row-as-tall-as-others" detail:[NSString stringWithFormat:@"%.1f and %.1f", first, second]];
         [t check:[whole containsIndex:0] && [whole containsIndex:1] name:@"short-page-row-whole-in-section" detail:[NSString stringWithFormat:@"wholly shown %@", whole]];
+        // round 11: numbered rows, the title only as tool tips
+        for (NSInteger row = 0; row < rows && row < 2; row++)
+            [t checkPinnedRowCells:row moment:@"pages-only"];
+        [t checkPinnedListWidths:@"pages-only"];
     }]];
     [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [t leftPaneListArea]; } name:@"pages-only-two-rows"]];
     [steps addObject:[SKAskSelfTest pagesOnlyEnd]];
@@ -5627,10 +5634,14 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
 
 // Rows of the list wholly inside its visible part.
 - (NSIndexSet *)wholeRowsShownIn:(NSTableView *)table {
+    // judged vertically (round 11): the row's top and bottom inside the clip's bounds
     NSMutableIndexSet *rows = [NSMutableIndexSet indexSet];
-    NSRect visible = [table visibleRect];
+    NSRect visible = [[[table enclosingScrollView] contentView] bounds];
+    if (NSIsEmptyRect(visible))
+        visible = [table visibleRect];
     for (NSInteger row = 0; row < [table numberOfRows]; row++) {
-        if (NSContainsRect(NSInsetRect(visible, 0.0, -0.5), [table rectOfRow:row]))
+        NSRect r = [table rectOfRow:row];
+        if (NSMinY(r) >= NSMinY(visible) - 0.5 && NSMaxY(r) <= NSMaxY(visible) + 0.5)
             [rows addIndex:(NSUInteger)row];
     }
     return rows;
@@ -5689,6 +5700,10 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
         [[table superview] layoutSubtreeIfNeeded];
         NSIndexSet *shown = [t wholeRowsShownIn:table];
         SKSTLog(@"CAP %@ one-page document, 2 pages of Claude's: %@", [t scn], [t describeListIn:table]);
+        // round 11: widths apart from the vertical "wholly shown"
+        NSScrollView *scroll = [table enclosingScrollView];
+        CGFloat lastMaxX = [table numberOfColumns] > 0 ? NSMaxX([table rectOfColumn:[table numberOfColumns] - 1]) : 0.0;
+        [t check:NSWidth([table frame]) <= NSWidth([[scroll contentView] frame]) + 0.5 && lastMaxX <= NSWidth([[scroll contentView] bounds]) + 0.5 && [scroll scrollerStyle] == NSScrollerStyleOverlay name:@"one-page-table-fits-its-clip" detail:[NSString stringWithFormat:@"table %@, clip %@, last column ends %.1f, scroller style %ld", NSStringFromRect([table frame]), NSStringFromRect([[scroll contentView] frame]), lastMaxX, (long)[scroll scrollerStyle]]];
         [t check:[table numberOfRows] == 2 name:@"one-page-two-rows" detail:[NSString stringWithFormat:@"%ld rows", (long)[table numberOfRows]]];
         [t check:[shown count] == 1 && [shown containsIndex:0] name:@"one-page-cap-one-row-visible" detail:[NSString stringWithFormat:@"rows wholly shown %@", shown]];
         [t check:NSHeight([table bounds]) > NSHeight([table visibleRect]) + 1.0 name:@"one-page-list-scrolls" detail:[NSString stringWithFormat:@"list %.1f pt tall, %.1f pt shown", NSHeight([table bounds]), NSHeight([table visibleRect])]];
@@ -5923,52 +5938,101 @@ static const NSInteger SKSTTabThumbnails = 0, SKSTTabOutline = 1, SKSTTabPages =
     return [cell isKindOfClass:[NSTableCellView class]] ? cell : nil;
 }
 
-// A row of Claude's against a row of the document (Pane owner's recipe).
+// A pinned row of Claude's against a row of the document. Since round 11 a
+// pinned row is the After the Last Page row: an image cell
+// (SKAskPageThumbnailCell, no text field, the title as its tool tip) and a
+// number cell (SKAskPageNumberCell, "1", "2", ..., the title as tool tip),
+// the document row's height, no title text anywhere in the row.
 - (void)checkRowLikeness:(NSString *)moment {
     NSTableView *pages = [self pagesTableView];
     NSTableView *thumbs = [self thumbnailTable];
     NSTableCellView *cell = [self pagesCellAtRow:0];
-    NSTableCellView *inner = [self thumbnailCellInPagesCell:cell];
     NSTableCellView *docCell = [self documentThumbnailCellAtRow:0];
     id pageRowView = [pages rowViewAtRow:0 makeIfNecessary:NO];
     id docRowView = [thumbs rowViewAtRow:0 makeIfNecessary:NO];
-    NSImageView *image = [self imageViewInPagesCell:cell];
+    NSImageView *image = [cell imageView];
     NSImageView *docImage = [docCell imageView];
     CGFloat pageRow = [pages numberOfRows] > 0 ? NSHeight([pages rectOfRow:0]) : 0.0;
     CGFloat docRow = [thumbs numberOfRows] > 0 ? NSHeight([thumbs rectOfRow:0]) : 0.0;
-    NSTextField *title = [cell textField];
-    CGFloat titleHeight = title ? NSHeight([title frame]) : 0.0;
     id size = [[NSUserDefaults standardUserDefaults] objectForKey:@"SKThumbnailSize"];
-    SKSTLog(@"ROW %@ [%@] thumbnail size %@; Claude's row: cell %@ wrapping %@, row view %@, image view %@ (%@), row %.1f high, title %.1f high \"%@\" (tool tip \"%@\"); document row: cell %@, row view %@, image view %@ (%@), row %.1f high",
-            [self scn], moment, size ?: @"(default)", [cell className] ?: @"nil", [inner className] ?: @"nil", [pageRowView className] ?: @"nil", NSStringFromRect([image frame]), NSStringFromSize([[image image] size]), pageRow, titleHeight, [title stringValue] ?: @"", [title toolTip] ?: @"",
+    SKSTLog(@"ROW %@ [%@] thumbnail size %@; Claude's row: image cell %@ (%@), row view %@, image view %@ (%@), row %.1f high; document row: cell %@, row view %@, image view %@ (%@), row %.1f high",
+            [self scn], moment, size ?: @"(default)", [cell className] ?: @"nil", [cell identifier] ?: @"-", [pageRowView className] ?: @"nil", NSStringFromRect([image frame]), NSStringFromSize([[image image] size]), pageRow,
             [docCell className] ?: @"nil", [docRowView className] ?: @"nil", NSStringFromRect([docImage frame]), NSStringFromSize([[docImage image] size]), docRow);
-    BOOL sameCell = inner && docCell && [inner class] == [docCell class];
-    if (sameCell == NO)
-        SKSTLog(@"INFO %@ the row is not the thumbnail table's own cell: the hand-built fallback (or no row) is in use", [self scn]);
-    [self check:sameCell name:[@"claude-row-uses-document-cell-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"%@ inside %@; document %@", [inner className] ?: @"nil", [cell className] ?: @"nil", [docCell className] ?: @"nil"]];
     [self check:pageRowView && docRowView && [pageRowView class] == [docRowView class] name:[@"claude-row-view-like-document-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"%@ / %@", [pageRowView className] ?: @"nil", [docRowView className] ?: @"nil"]];
     [self check:image && docImage && fabs(NSWidth([image frame]) - NSWidth([docImage frame])) <= 0.5 name:[@"claude-thumbnail-width-like-document-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"%.1f / %.1f", NSWidth([image frame]), NSWidth([docImage frame])]];
-    // round 10 (Pane owner): a document row plus one title line (about 148 against 130)
-    CGFloat titleLine = pageRow - docRow;
-    [self check:titleLine >= titleHeight - 0.5 && titleLine <= titleHeight + 4.5 name:[@"claude-row-height-thumbnail-plus-title-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"row %.1f = document row %.1f + %.1f for the title line (title field %.1f high)", pageRow, docRow, titleLine, titleHeight]];
+    [self check:fabs(pageRow - docRow) <= 0.5 name:[@"claude-row-height-like-document-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"row %.1f, document row %.1f (no title line)", pageRow, docRow]];
     NSSize ownSize = [[image image] size], docSize = [[docImage image] size];
     [self check:[image image] && [docImage image] && fabs(ownSize.width - docSize.width) <= 1.0 && fabs(ownSize.height - docSize.height) <= 1.0 name:[@"claude-thumbnail-image-size-like-document-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"%@ / %@", NSStringFromSize(ownSize), NSStringFromSize(docSize)]];
-    // the title spans the thumbnail column: within 6 of the document row's image view
-    [self check:title && docImage && fabs(NSWidth([title frame]) - NSWidth([docImage frame])) <= 6.0 name:[@"claude-row-title-width-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"title %.1f wide; the document row's image view %.1f wide (6 allowed)", NSWidth([title frame]), NSWidth([docImage frame])]];
     // page-shaped: the first document page's proportions (rotation swaps them)
     PDFPage *first = [[[self pdfView] document] pageCount] > 0 ? [[[self pdfView] document] pageAtIndex:0] : nil;
     NSRect box = [first boundsForBox:[[self pdfView] displayBox]];
     BOOL swapped = ([first rotation] % 180) != 0;
     CGFloat pageRatio = NSWidth(box) > 0.0 ? (swapped ? NSWidth(box) / NSHeight(box) : NSHeight(box) / NSWidth(box)) : 0.0;
-    NSSize thumbSize = [[image image] size];
-    CGFloat thumbRatio = thumbSize.width > 0.0 ? thumbSize.height / thumbSize.width : 0.0;
-    [self check:pageRatio > 0.0 && fabs(thumbRatio - pageRatio) <= 0.04 * pageRatio name:[@"claude-thumbnail-page-shaped-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"thumbnail %.3f (h/w of %@), first page %.3f", thumbRatio, NSStringFromSize(thumbSize), pageRatio]];
-    SKAskWorkPage *page = [[self sessionWorkPages] firstObject];
-    NSInteger pageColumn = [pages columnWithIdentifier:@"page"];
-    NSTableCellView *numberCell = pageColumn >= 0 ? [pages viewAtColumn:pageColumn row:0 makeIfNecessary:NO] : nil;
-    NSString *number = [numberCell isKindOfClass:[NSTableCellView class]] ? [[numberCell textField] stringValue] : nil;
-    [self check:[[title toolTip] isEqualToString:[page title]] && SKSTContains([page title], [title stringValue]) == ([[title stringValue] length] > 0) name:[@"claude-row-title-and-tooltip-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"title \"%@\", tool tip \"%@\", page \"%@\"", [title stringValue] ?: @"", [title toolTip] ?: @"", [page title] ?: @""]];
-    [self check:[number length] == 0 name:[@"claude-row-number-column-empty-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"page column %ld, \"%@\"", (long)pageColumn, number ?: @""]];
+    CGFloat thumbRatio = ownSize.width > 0.0 ? ownSize.height / ownSize.width : 0.0;
+    [self check:pageRatio > 0.0 && fabs(thumbRatio - pageRatio) <= 0.04 * pageRatio name:[@"claude-thumbnail-page-shaped-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"thumbnail %.3f (h/w of %@), first page %.3f", thumbRatio, NSStringFromSize(ownSize), pageRatio]];
+    for (NSInteger row = 0; row < [pages numberOfRows] && row < 3; row++)
+        [self checkPinnedRowCells:row moment:moment];
+    [self checkPinnedListWidths:moment];
+}
+
+// One pinned row's cells: identifiers, the number, the tool tips, no title text.
+- (void)checkPinnedRowCells:(NSInteger)row moment:(NSString *)moment {
+    NSTableView *pages = [self pagesTableView];
+    NSInteger imageColumn = [pages columnWithIdentifier:@"image"], pageColumn = [pages columnWithIdentifier:@"page"];
+    NSTableCellView *image = imageColumn >= 0 ? [pages viewAtColumn:imageColumn row:row makeIfNecessary:YES] : nil;
+    NSTableCellView *number = pageColumn >= 0 ? [pages viewAtColumn:pageColumn row:row makeIfNecessary:YES] : nil;
+    SKAskWorkPage *page = row < (NSInteger)[[self sessionWorkPages] count] ? [[self sessionWorkPages] objectAtIndex:(NSUInteger)row] : nil;
+    NSString *title = [page title] ?: @"";
+    NSString *expected = [NSString stringWithFormat:@"%ld", (long)row + 1];
+    NSMutableArray *fields = [NSMutableArray array];
+    if ([image isKindOfClass:[NSView class]])
+        SKSTCollectTextFields(image, fields);
+    if ([number isKindOfClass:[NSView class]])
+        SKSTCollectTextFields(number, fields);
+    BOOL titleShown = NO;
+    for (NSTextField *field in fields) {
+        if (SKSTContains([field stringValue], title))
+            titleShown = YES;
+    }
+    // the row's tool tip from the table's delegate, at a point in the row
+    NSString *rowTip = nil;
+    id delegate = [pages delegate];
+    SEL tipSelector = NSSelectorFromString(@"view:stringForToolTip:point:userData:");
+    if ([delegate respondsToSelector:tipSelector]) {
+        NSRect rect = [pages rectOfRow:row];
+        NSString *(*tip)(id, SEL, id, NSInteger, NSPoint, void *) = (NSString *(*)(id, SEL, id, NSInteger, NSPoint, void *))[delegate methodForSelector:tipSelector];
+        rowTip = tip(delegate, tipSelector, pages, 0, NSMakePoint(NSMidX(rect), NSMidY(rect)), NULL);
+    }
+    NSString *n = [NSString stringWithFormat:@"%@-row%ld", moment, (long)row + 1];
+    SKSTLog(@"ROW %@ pinned row %ld: image cell %@ (%@) text field %@, tool tip \"%@\"; number cell %@ (%@) \"%@\" tool tips \"%@\" / \"%@\", image %@; row tool tip \"%@\"; title \"%@\" shown %d", [self scn], (long)row, [image className] ?: @"nil", [image identifier] ?: @"-", [image textField] ? @"PRESENT" : @"none", [image toolTip] ?: @"", [number className] ?: @"nil", [number identifier] ?: @"-", [[number textField] stringValue] ?: @"", [number toolTip] ?: @"", [[number textField] toolTip] ?: @"", [[number imageView] image] ? @"SET" : @"empty", rowTip ?: @"(none)", title, titleShown);
+    [self check:[[image identifier] isEqualToString:@"SKAskPageThumbnailCell"] && [image textField] == nil && [[image imageView] image] != nil && [[image toolTip] isEqualToString:title] name:[@"pinned-image-cell-" stringByAppendingString:n] detail:[NSString stringWithFormat:@"%@, text field %@, image %@, tool tip \"%@\"", [image identifier] ?: @"-", [image textField] ? @"present" : @"none", [[image imageView] image] ? @"set" : @"MISSING", [image toolTip] ?: @""]];
+    [self check:[[number identifier] isEqualToString:@"SKAskPageNumberCell"] && [[[number textField] stringValue] isEqualToString:expected] && [[number toolTip] isEqualToString:title] && [[[number textField] toolTip] isEqualToString:title] && [[number imageView] image] == nil name:[@"pinned-number-cell-" stringByAppendingString:n] detail:[NSString stringWithFormat:@"%@ \"%@\" (expected %@), tool tips \"%@\" / \"%@\"", [number identifier] ?: @"-", [[number textField] stringValue] ?: @"", expected, [number toolTip] ?: @"", [[number textField] toolTip] ?: @""]];
+    [self check:titleShown == NO name:[@"pinned-row-no-title-text-" stringByAppendingString:n] detail:[NSString stringWithFormat:@"%lu text field(s) in the row; the title \"%@\" shown %d", (unsigned long)[fields count], title, titleShown]];
+    [self check:[rowTip isEqualToString:title] name:[@"pinned-row-tooltip-" stringByAppendingString:n] detail:[NSString stringWithFormat:@"\"%@\" from %@", rowTip ?: @"(none)", [delegate className] ?: @"no delegate"]];
+}
+
+// The pinned table fits its clip: overlay scrollers, columns like the thumbnail table's.
+- (void)checkPinnedListWidths:(NSString *)moment {
+    NSTableView *pages = [self pagesTableView];
+    NSTableView *thumbs = [self thumbnailTable];
+    NSScrollView *scroll = [pages enclosingScrollView];
+    NSClipView *clip = [scroll contentView];
+    NSTableColumn *pageColumn = [pages tableColumnWithIdentifier:@"page"], *docPageColumn = [thumbs tableColumnWithIdentifier:@"page"];
+    CGFloat lastMaxX = [pages numberOfColumns] > 0 ? NSMaxX([pages rectOfColumn:[pages numberOfColumns] - 1]) : 0.0;
+    SKSTLog(@"ROW %@ [%@] pinned table %@ in clip %@; page column %.1f (thumbnails' %.1f); last column ends at %.1f; scroller style %ld", [self scn], moment, NSStringFromRect([pages frame]), NSStringFromRect([clip frame]), [pageColumn width], [docPageColumn width], lastMaxX, (long)[scroll scrollerStyle]);
+    [self check:pageColumn && docPageColumn && fabs([pageColumn width] - [docPageColumn width]) <= 0.5 name:[@"pinned-page-column-like-document-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"%.1f / %.1f", [pageColumn width], [docPageColumn width]]];
+    [self check:lastMaxX <= NSWidth([clip bounds]) + 0.5 && NSWidth([pages frame]) <= NSWidth([clip frame]) + 0.5 name:[@"pinned-table-fits-its-clip-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"last column ends %.1f, table %.1f wide, clip %.1f", lastMaxX, NSWidth([pages frame]), NSWidth([clip frame])]];
+    [self check:[scroll scrollerStyle] == NSScrollerStyleOverlay name:[@"pinned-overlay-scrollers-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"scroller style %ld", (long)[scroll scrollerStyle]]];
+}
+
+// The number of a selected pinned row against a selected document row's.
+- (NSString *)numberLookOfTable:(NSTableView *)table row:(NSInteger)row {
+    NSInteger column = [table columnWithIdentifier:@"page"];
+    NSTableCellView *cell = column >= 0 && row >= 0 ? [table viewAtColumn:column row:row makeIfNecessary:NO] : nil;
+    NSColor *colour = [[[cell textField] textColor] colorUsingColorSpace:[NSColorSpace genericRGBColorSpace]];
+    if (cell == nil)
+        return nil;
+    return [NSString stringWithFormat:@"background style %ld, text %.2f,%.2f,%.2f", (long)[cell backgroundStyle], [colour redComponent], [colour greenComponent], [colour blueComponent]];
 }
 
 // The row's context menu (a right-click on it), and the state of its Save as PDF item.
@@ -6097,11 +6161,23 @@ static const NSInteger SKSTTabThumbnails = 0, SKSTTabOutline = 1, SKSTTabPages =
         [t scrollThumbnailsToTop];
         SKSTLog(@"LOOK %@ list for the captures: %ld of Claude's rows (selected %@), %ld document rows (selected %@)", [t scn], (long)[[t pagesTableView] numberOfRows], [[t pagesTableView] selectedRowIndexes], (long)[[t thumbnailTable] numberOfRows], [[t thumbnailTable] selectedRowIndexes]);
     }]];
+    [steps addObject:[SKAskSelfTest sleep:0.4]];
+    [steps addObject:[SKAskSelfTest action:@"a selected document row's number" run:^(SKAskSelfTest *t) {
+        NSTableView *thumbs = [t thumbnailTable];
+        [t setDocumentNumberLook:[t numberLookOfTable:thumbs row:[thumbs selectedRow]]];
+        SKSTLog(@"ROW %@ selected document row %ld's number: %@", [t scn], (long)[thumbs selectedRow], [t documentNumberLook] ?: @"no cell");
+    }]];
     [steps addObject:[SKAskSelfTest sleep:0.8]];
     [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [t leftPaneListArea]; } name:@"rows-two-claude-unselected"]];
     [steps addObject:[SKAskSelfTest action:@"select Claude's first row" run:^(SKAskSelfTest *t) { [t clickPagesRow:0]; }]];
     [steps addObject:[SKAskSelfTest sleep:1.0]];
     [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [t leftPaneListArea]; } name:@"rows-two-claude-selected"]];
+    [steps addObject:[SKAskSelfTest action:@"a selected pinned row's number against a document row's" run:^(SKAskSelfTest *t) {
+        NSTableView *pages = [t pagesTableView];
+        NSString *pinned = [t numberLookOfTable:pages row:[pages selectedRow]];
+        SKSTLog(@"ROW %@ selected pinned row %ld's number: %@; selected document row's: %@", [t scn], (long)[pages selectedRow], pinned ?: @"no cell", [t documentNumberLook] ?: @"no cell");
+        [t check:pinned && [pinned isEqualToString:[t documentNumberLook] ?: @""] name:@"pinned-selected-number-like-document" detail:[NSString stringWithFormat:@"pinned: %@; document: %@", pinned ?: @"no cell", [t documentNumberLook] ?: @"no cell"]];
+    }]];
     [steps addObject:[SKAskSelfTest action:@"put the page away" run:^(SKAskSelfTest *t) {
         if ([t overlayIsShown])
             SKSTCallVoid([t windowController], @"hideAskWorkPage", nil);

@@ -8,18 +8,20 @@
 //  Claude's pages in the contents pane's third tab: a section pinned above
 //  the document's thumbnails, one row per work page, oldest at the top, and
 //  one hairline under the last row. A row is made of the thumbnail table's
-//  own views (its image cell, its empty page-number cell, its row view with
-//  the rounded selection), taken from that table's nib prototypes, with the
-//  title in one line under the thumbnail. The thumbnail is the top of the
-//  page cut to the document's page proportions. Main thread only.
+//  own views, taken from that table's nib prototypes: its image cell (with
+//  a spinner or a warning on the thumbnail), its page-number cell showing
+//  1, 2, 3, ... in the list's order, and its row view with the rounded
+//  selection. No title in the row: the title is its tool tip. The thumbnail
+//  is the top of the page cut to the document's page proportions. Main
+//  thread only.
 //
-//  Identifiers for the self-test: SKAskPagesPinnedSection (the section) and
-//  SKAskPagesTable (its table).
+//  Identifiers for the self-test: SKAskPagesPinnedSection (the section),
+//  SKAskPagesTable (its table), and in both placements the cells
+//  SKAskPageThumbnailCell (image column) and SKAskPageNumberCell (page column).
 //
 //  With Claude's pages After the Last Page the section is not shown; the
 //  controller still holds the pages and makes their thumbnails, row objects
-//  and cell views for the thumbnail table itself (SKAskPageThumbnailCell in
-//  the image column, SKAskPageNumberCell in the page column).
+//  and cell views for the thumbnail table itself, by the same code.
 //
 
 #import <Cocoa/Cocoa.h>
@@ -46,8 +48,9 @@ extern const CGFloat SKAskPagesSectionHairlineHeight;
 
 @interface SKAskPagesListController : NSObject
 
-/// The table copies its look (highlight style, background, spacing) from
-/// `templateTableView`, Skim's thumbnail table.
+/// The table copies its look (highlight style, background, spacing, column
+/// widths) from `templateTableView`, Skim's thumbnail table. Its scroller
+/// is always an overlay scroller, so the columns always fit in its clip.
 - (instancetype)initWithTemplateTableView:(nullable NSTableView *)templateTableView NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
@@ -122,11 +125,12 @@ extern const CGFloat SKAskPagesSectionHairlineHeight;
 /// `label` (the number shown in the page column), the keys its cell views
 /// are bound to, like an SKThumbnail.
 - (id)thumbnailRowObjectForPage:(SKAskWorkPage *)page label:(NSString *)label;
-/// The cell view of the page's row in the thumbnail table `tv`: in the image
-/// column the table's own thumbnail cell view with the spinner and the
-/// warning over it and no title, in the page column the table's own number
-/// cell view, without the mark. The title is the tool tip of both.
-- (nullable NSView *)thumbnailTableView:(NSTableView *)tv viewForPage:(SKAskWorkPage *)page rowObject:(nullable id)rowObject tableColumn:(nullable NSTableColumn *)tableColumn owner:(nullable id)owner;
+/// The cell view of the page's row in `tv` (the thumbnail table, or this
+/// list's table): in the image column the thumbnail table's own thumbnail
+/// cell view with the spinner and the warning over it, in the page column
+/// its own number cell view, without the mark. The title is the tool tip
+/// of both.
+- (nullable NSView *)viewForPage:(SKAskWorkPage *)page inTableView:(NSTableView *)tv rowObject:(nullable id)rowObject tableColumn:(nullable NSTableColumn *)tableColumn owner:(nullable id)owner;
 
 @end
 

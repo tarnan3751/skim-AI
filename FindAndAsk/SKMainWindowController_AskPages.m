@@ -674,7 +674,7 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
         return nil;
     NSArray *rowObjects = [leftSideController.thumbnailArrayController arrangedObjects];
     id rowObject = row >= 0 && (NSUInteger)row < [rowObjects count] ? [rowObjects objectAtIndex:row] : nil;
-    return [leftSideController.askPagesListController thumbnailTableView:leftSideController.thumbnailTableView viewForPage:page rowObject:rowObject tableColumn:tableColumn owner:self];
+    return [leftSideController.askPagesListController viewForPage:page inTableView:leftSideController.thumbnailTableView rowObject:rowObject tableColumn:tableColumn owner:self];
 }
 
 - (NSSize)sizeOfAskPageThumbnailAtRow:(NSInteger)row {

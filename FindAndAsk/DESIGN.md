@@ -415,12 +415,16 @@ confuse it with page images, which are document pages sent *to* Claude.
   thumbnail, same rounded highlight, the reader's thumbnail size), with
   page-shaped thumbnails (the sheet's media box set to the document's page
   proportions from its top: a long sheet shows its top, a short one has
-  white paper below, so every row has the same height) and the title in one
-  line under them. The table follows its clip view's width like the nib's
-  tables, which is what gives the thumbnail column the document rows'
-  width. The section keeps the padding the table's style puts above the
-  first row and ends on a hairline at the bottom of its last row; when all
-  its rows show, nothing in it scrolls (`SKAskPagesClipView`). The open page has
+  white paper below, so every row has the same height). A row has no
+  title: it has a number in the page column, as a document row has (1, 2,
+  3, ... in the pinned list; on from the document's last page After the
+  Last Page), and the title is its tool tip. Both placements make their
+  cells with one method. The pinned table's columns are copies of the
+  thumbnail table's, so thumbnails and numbers of the two lists line up;
+  its scroll view always uses overlay scrollers, so its clip is the full
+  pane width and the table is never wider than its clip. The section keeps
+  the padding the table's style puts above its first row and below its
+  last, so with all rows showing nothing in it scrolls. The open page has
   no title bar: it is a sheet on the document view's background, with its
   page shadow, at the document's zoom; "Save as PDF…" is in the row's
   context menu. Switching is immediate and one thing is selected at a time
