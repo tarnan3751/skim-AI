@@ -188,6 +188,14 @@
     // the share of the pane the section may take follows the pane's height
     [sideView setPostsFrameChangedNotifications:YES];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sideViewFrameDidChange:) name:NSViewFrameDidChangeNotification object:sideView];
+    // The document's list keeps its scroller while the pinned list shows one
+    // (legacy scrollers only): see -updateThumbnailScrollerMatch.
+    thumbnailAutohidesScrollers = [[thumbnailTableView enclosingScrollView] autohidesScrollers];
+    thumbnailScrollerMatchesAskPages = NO;
+    NSClipView *askPagesClipView = [[askPagesListController scrollView] contentView];
+    [askPagesClipView setPostsFrameChangedNotifications:YES];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(askPagesClipViewFrameDidChange:) name:NSViewFrameDidChangeNotification object:askPagesClipView];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(preferredScrollerStyleDidChange:) name:NSPreferredScrollerStyleDidChangeNotification object:nil];
 }
 
 - (BOOL)showsAskPagesSegment {
@@ -296,6 +304,7 @@
         [sectionView removeFromSuperview];
     }
     [self updateThumbnailInsetForAskPagesSection];
+    [self scheduleThumbnailScrollerMatch];
 }
 
 // The reader's rule: no more of Claude's rows at a time than the document
@@ -337,6 +346,7 @@
         [[sectionView superview] layoutSubtreeIfNeeded];
         [askPagesListController settleScrollPosition];
     }
+    [self scheduleThumbnailScrollerMatch];
 }
 
 - (void)askPagesSectionFrameDidChange:(NSNotification *)notification {
@@ -372,6 +382,55 @@
         [clipView scrollToPoint:[clipView constrainBoundsRect:bounds].origin];
         [scrollView reflectScrolledClipView:clipView];
     }
+}
+
+#pragma mark The two lists as wide as each other
+
+// With legacy scrollers a list that scrolls is narrower by its scroller.
+// When the pinned list scrolls and the document's list below it does not
+// (a short document), the document's thumbnails are wider and sit further
+// right than Claude's. So, while the section shows, the scrollers are
+// legacy and the pinned list shows its scroller, the document's scroll view
+// shows its scroller too, inactive: both clips are then as wide, the
+// thumbnail table's columns follow its clip, and the pinned list copies
+// them. In every other state the thumbnail scroll view is as the nib made
+// it. With the same geometry a second evaluation changes nothing: forcing
+// the document's scroller changes no height in the pinned list.
+
+- (void)scheduleThumbnailScrollerMatch {
+    if (thumbnailScrollerMatchScheduled)
+        return;
+    thumbnailScrollerMatchScheduled = YES;
+    [self performSelector:@selector(updateThumbnailScrollerMatch) withObject:nil afterDelay:0.0 inModes:@[NSRunLoopCommonModes]];
+}
+
+- (void)updateThumbnailScrollerMatch {
+    thumbnailScrollerMatchScheduled = NO;
+    NSScrollView *thumbnailScrollView = [thumbnailTableView enclosingScrollView];
+    NSScrollView *askPagesScrollView = [askPagesListController scrollView];
+    NSView *sectionView = [askPagesListController sectionView];
+    BOOL match = NO;
+    if (thumbnailScrollView && askPagesScrollView && [sectionView superview] && [sectionView window] &&
+        [sectionView isHiddenOrHasHiddenAncestor] == NO && [mainController leftSidePaneIsOpen] &&
+        [askPagesScrollView scrollerStyle] == NSScrollerStyleLegacy && [thumbnailScrollView scrollerStyle] == NSScrollerStyleLegacy &&
+        [askPagesScrollView hasVerticalScroller]) {
+        // from the geometry after layout, not from the scroller's hidden flag
+        NSView *documentView = [askPagesScrollView documentView];
+        NSClipView *clipView = [askPagesScrollView contentView];
+        match = documentView && NSHeight([documentView frame]) > NSHeight([clipView bounds]) + 0.5;
+    }
+    if (match == thumbnailScrollerMatchesAskPages)
+        return;
+    thumbnailScrollerMatchesAskPages = match;
+    [thumbnailScrollView setAutohidesScrollers:match ? NO : thumbnailAutohidesScrollers];
+}
+
+- (void)askPagesClipViewFrameDidChange:(NSNotification *)notification {
+    [self scheduleThumbnailScrollerMatch];
+}
+
+- (void)preferredScrollerStyleDidChange:(NSNotification *)notification {
+    [self scheduleThumbnailScrollerMatch];
 }
 
 - (BOOL)requiresAlternateButtonForView:(NSView *)aView {

@@ -423,9 +423,13 @@ confuse it with page images, which are document pages sent *to* Claude.
   thumbnail table's, so thumbnails and numbers of the two lists line up;
   if its own clip view is narrower than that needs (its legacy scroller
   showing while the document's list has none), the thumbnail column gives
-  up the difference, so the table is never wider than its clip. (Forcing
-  overlay scrollers on its scroll view does not hold: AppKit sets the
-  style back.) The section keeps
+  up the difference, so the table is never wider than its clip. In that
+  one case (legacy scrollers, the pinned list scrolling, the document's
+  list not) the thumbnail table's scroll view keeps its scroller showing
+  too (`autohidesScrollers` NO, put back to the nib's value as soon as the
+  case ends), so both lists are the same width and stay in line. (Forcing
+  overlay scrollers on the pinned scroll view does not hold: AppKit sets
+  the style back.) The section keeps
   the padding the table's style puts above its first row and below its
   last, so with all rows showing nothing in it scrolls. The open page has
   no title bar: it is a sheet on the document view's background, with its

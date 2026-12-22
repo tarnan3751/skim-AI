@@ -65,6 +65,11 @@ NS_ASSUME_NONNULL_BEGIN
     NSArray<NSLayoutConstraint *> *askPagesSectionConstraints;
     CGFloat thumbnailBaseTopInset;
     BOOL askPagesSectionUpdateScheduled;
+    // the thumbnail scroll view's autohidesScrollers as the nib made it, and
+    // whether it is kept showing its scroller to match the pinned list's
+    BOOL thumbnailAutohidesScrollers;
+    BOOL thumbnailScrollerMatchesAskPages;
+    BOOL thumbnailScrollerMatchScheduled;
 }
 
 @property (nonatomic, nullable, strong) IBOutlet NSArrayController *findArrayController;
@@ -89,6 +94,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// then Claude's pages) instead of its thumbnails. NO binds it back to the
 /// thumbnails, as in the nib. Does nothing when it already is so.
 - (void)setThumbnailTableShowsAskPages:(BOOL)flag;
+
+/// With legacy scrollers, while the pinned section shows and its list shows
+/// its vertical scroller, the thumbnail scroll view shows its own too
+/// (autohidesScrollers NO), so both lists are as wide and their thumbnails
+/// and numbers line up; otherwise it is as the nib made it. Re-evaluated on
+/// the next turn of the run loop. Call when the pane opens or closes.
+- (void)scheduleThumbnailScrollerMatch;
 
 @end
 

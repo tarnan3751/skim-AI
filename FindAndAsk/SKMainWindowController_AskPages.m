@@ -381,6 +381,8 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
 }
 
 - (void)askPagesLeftSidePaneDidShowOrHide {
+    // the document's list matches the pinned list's scroller only while the pane is open
+    [leftSideController scheduleThumbnailScrollerMatch];
     if (mwcFlags.isChangingLeftSidePaneForAsk)
         return;
     // the reader (or full screen) closed the pane: it is no longer ours to close

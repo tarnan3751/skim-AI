@@ -428,6 +428,8 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 @property (nonatomic) BOOL pendingMenuEnabled;
 @property (nonatomic) BOOL thumbnailSizeChanged;
 @property (nonatomic) BOOL placementChanged;
+@property (nonatomic) BOOL nibAutohides;          // the thumbnail scroll view's autohidesScrollers before any page of Claude's
+@property (nonatomic) BOOL nibAutohidesRecorded;
 @property (nonatomic, copy) NSString *documentNumberLook;   // round 11: a selected document row's number (background style, colour)   // round 11: SKAskPagesPlacement set in the argument domain
 @property (nonatomic) BOOL watchListState;
 @property (nonatomic) BOOL watchedPaneOpen;
@@ -667,6 +669,7 @@ static void SKSTCollectTextFields(NSView *view, NSMutableArray *fields);   // ro
     NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
     [formatter setDateFormat:@"HH:mm:ss.SSS"];
     SKSTLog(@"BEGIN %@ timeout=%.0fs wallclock=%@", [scenario name], [scenario timeout], [formatter stringFromDate:[NSDate date]]);
+    [self recordNibScrollerSetting];
 
     NSUInteger gen = [self generation];
     __weak SKAskSelfTest *weakSelf = self;
@@ -5751,13 +5754,41 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
     }]];
     [steps addObject:[SKAskSelfTest wait:@"capture" timeout:8.0 required:NO until:^BOOL(SKAskSelfTest *t) { return [t pendingCapture] == nil || [[NSFileManager defaultManager] fileExistsAtPath:[t pendingCapture]]; }]];
     [steps addObject:[SKAskSelfTest action:@"capture result" run:^(SKAskSelfTest *t) { [t setPendingCapture:nil]; }]];
+    [steps addObject:[SKAskSelfTest action:@"both lists the same width; thumbnails in line" run:^(SKAskSelfTest *t) {
+        NSView *root = [[[t secondWindow] contentView] superview];
+        NSTableView *pinned = [t secondPagesTable];
+        NSTableView *docThumbs = (NSTableView *)SKSTFindView(root, @"SKThumbnailTable");
+        if ([docThumbs isKindOfClass:[NSTableView class]] == NO)
+            docThumbs = nil;
+        NSScrollView *docScroll = [docThumbs enclosingScrollView];
+        NSClipView *pinnedClip = [[pinned enclosingScrollView] contentView], *docClip = [docScroll contentView];
+        SKSTLog(@"CAP %@ clips: pinned %.1f wide, thumbnails %.1f wide; scroller style %ld; thumbnails autohidesScrollers %d, vertical scroller hidden %d", [t scn], NSWidth([pinnedClip frame]), NSWidth([docClip frame]), (long)[docScroll scrollerStyle], [docScroll autohidesScrollers], [[docScroll verticalScroller] isHidden]);
+        [t check:pinnedClip && docClip && fabs(NSWidth([pinnedClip frame]) - NSWidth([docClip frame])) <= 0.5 name:@"one-page-lists-same-width" detail:[NSString stringWithFormat:@"pinned clip %.1f, thumbnails' clip %.1f", NSWidth([pinnedClip frame]), NSWidth([docClip frame])]];
+        // the pinned row now in view (row 2 after the reveal) against the document's row
+        NSIndexSet *shown = [t wholeRowsShownIn:pinned];
+        NSInteger row = [shown count] ? (NSInteger)[shown firstIndex] : 0;
+        NSInteger image = [pinned columnWithIdentifier:@"image"], page = [pinned columnWithIdentifier:@"page"];
+        NSInteger docImage = [docThumbs columnWithIdentifier:@"image"], docPage = [docThumbs columnWithIdentifier:@"page"];
+        id a = image >= 0 ? [pinned viewAtColumn:image row:row makeIfNecessary:YES] : nil;
+        id b = page >= 0 ? [pinned viewAtColumn:page row:row makeIfNecessary:YES] : nil;
+        id c = docImage >= 0 ? [docThumbs viewAtColumn:docImage row:0 makeIfNecessary:YES] : nil;
+        id d = docPage >= 0 ? [docThumbs viewAtColumn:docPage row:0 makeIfNecessary:YES] : nil;
+        BOOL cells = [a isKindOfClass:[NSTableCellView class]] && [c isKindOfClass:[NSTableCellView class]];
+        if (cells)
+            [t checkPinnedRow:a number:[b isKindOfClass:[NSTableCellView class]] ? b : nil inLineWith:c number:[d isKindOfClass:[NSTableCellView class]] ? d : nil name:@"one-page-thumbnails-in-line"];
+        else
+            [t fail:@"one-page-thumbnails-in-line" detail:[NSString stringWithFormat:@"cells missing: pinned %@, document %@", [a className] ?: @"nil", [c className] ?: @"nil"]];
+    }]];
     [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [[t secondPagesTable] enclosingScrollView]; } name:@"one-page-list"]];
     [steps addObject:[SKAskSelfTest action:@"close the one-page window" run:^(SKAskSelfTest *t) {
         [t setPendingCapture:nil];
         [[t secondWindow] performClose:nil];
     }]];
     [steps addObject:[SKAskSelfTest wait:@"one-page window closed" timeout:5.0 required:NO until:^BOOL(SKAskSelfTest *t) { return [[t secondWindow] isVisible] == NO; }]];
-    [steps addObject:[SKAskSelfTest action:@"refocus the first window" run:^(SKAskSelfTest *t) { [[t window] makeKeyAndOrderFront:nil]; }]];
+    [steps addObject:[SKAskSelfTest action:@"refocus the first window; its thumbnail scroller as the nib made it" run:^(SKAskSelfTest *t) {
+        [[t window] makeKeyAndOrderFront:nil];
+        [t checkThumbnailScrollerAsNib:@"after-one-page"];
+    }]];
     [self addScenario:@"one-page-document-cap" timeout:150.0 steps:steps];
 }
 
@@ -5978,6 +6009,12 @@ static const NSInteger SKSTTabThumbnails = 0, SKSTTabOutline = 1, SKSTTabPages =
     CGFloat pageRatio = NSWidth(box) > 0.0 ? (swapped ? NSWidth(box) / NSHeight(box) : NSHeight(box) / NSWidth(box)) : 0.0;
     CGFloat thumbRatio = ownSize.width > 0.0 ? ownSize.height / ownSize.width : 0.0;
     [self check:pageRatio > 0.0 && fabs(thumbRatio - pageRatio) <= 0.04 * pageRatio name:[@"claude-thumbnail-page-shaped-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"thumbnail %.3f (h/w of %@), first page %.3f", thumbRatio, NSStringFromSize(ownSize), pageRatio]];
+    // in line with the document's rows (both in view): same image view minX and width, numbers ending together
+    NSInteger pageColumn = [pages columnWithIdentifier:@"page"], docPageColumn = [thumbs columnWithIdentifier:@"page"];
+    id pinnedNumber = pageColumn >= 0 && [pages numberOfRows] > 0 ? [pages viewAtColumn:pageColumn row:0 makeIfNecessary:NO] : nil;
+    id docNumber = docPageColumn >= 0 && [thumbs numberOfRows] > 0 ? [thumbs viewAtColumn:docPageColumn row:0 makeIfNecessary:NO] : nil;
+    if (cell && docCell && [cell window] && [docCell window])
+        [self checkPinnedRow:cell number:[pinnedNumber isKindOfClass:[NSTableCellView class]] ? pinnedNumber : nil inLineWith:docCell number:[docNumber isKindOfClass:[NSTableCellView class]] ? docNumber : nil name:[@"claude-row-in-line-with-document-" stringByAppendingString:moment]];
     for (NSInteger row = 0; row < [pages numberOfRows] && row < 3; row++)
         [self checkPinnedRowCells:row moment:moment];
     [self checkPinnedListWidths:moment];
@@ -6176,6 +6213,7 @@ static const NSInteger SKSTTabThumbnails = 0, SKSTTabOutline = 1, SKSTTabPages =
     [steps addObject:[SKAskSelfTest sleep:1.0]];
     [steps addObject:[SKAskSelfTest action:@"rows at the reader's thumbnail size; Save as PDF when Ready" run:^(SKAskSelfTest *t) {
         [t checkRowLikeness:@"size-as-set"];
+        [t checkThumbnailScrollerAsNib:@"pinned-not-scrolling"];
         BOOL enabled = NO;
         NSString *state = [t saveItemStateForRow:0 enabled:&enabled];
         SKSTLog(@"MENU %@ Save as PDF for a Ready page: %@", [t scn], state);
@@ -6750,6 +6788,7 @@ static void SKSTCollectTextFields(NSView *view, NSMutableArray *fields) {
         for (NSInteger r = MAX(pages - 1, 0); r < rows; r++)
             SKSTLog(@"AFTER %@ %@", [t scn], [t describeThumbnailRow:r]);
         [t check:rows == pages + 2 name:@"pages-after-row-count" detail:[NSString stringWithFormat:@"%ld rows, %ld document pages", (long)rows, (long)pages]];
+        [t checkThumbnailScrollerAsNib:@"after-the-last-page"];
         [t check:[t askPagesSegmentShown] == NO && [[t leftPaneTabs] segmentCount] == 2 name:@"pages-after-no-third-tab" detail:[t leftPaneTabsDescription]];
         [t check:[t viewIsShown:[t pinnedSection]] == NO name:@"pages-after-no-pinned-section" detail:[t pinnedSection] ? @"present and shown" : @"absent"];
         [t check:[claudes isEqualToArray:@[@(pages), @(pages + 1)]] name:@"pages-after-claudes-rows-last" detail:[NSString stringWithFormat:@"Claude's rows %@, expected %ld,%ld", [claudes componentsJoinedByString:@","], (long)pages, (long)(pages + 1)]];
@@ -7018,6 +7057,42 @@ static void SKSTCollectTextFields(NSView *view, NSMutableArray *fields) {
     [steps addObject:[SKAskSelfTest sleep:0.6]];
     [steps addObject:[SKAskSelfTest pagesAfterEnd]];
     [self addScenario:@"pages-after-safety" timeout:45.0 steps:steps];
+}
+
+#pragma mark Round 11: the thumbnail list's scroller as the nib made it
+
+// Once, before any page of Claude's exists: the thumbnail scroll view's
+// autohidesScrollers as the nib gave it.
+- (void)recordNibScrollerSetting {
+    if ([self nibAutohidesRecorded])
+        return;
+    NSScrollView *scroll = [[self thumbnailTable] enclosingScrollView];
+    if (scroll == nil || [[self sessionWorkPages] count] > 0)
+        return;
+    [self setNibAutohides:[scroll autohidesScrollers]];
+    [self setNibAutohidesRecorded:YES];
+    SKSTLog(@"INFO thumbnail scroll view as the nib made it: autohidesScrollers %d, scroller style %ld", [scroll autohidesScrollers], (long)[scroll scrollerStyle]);
+}
+
+- (void)checkThumbnailScrollerAsNib:(NSString *)moment {
+    NSScrollView *scroll = [[self thumbnailTable] enclosingScrollView];
+    if ([self nibAutohidesRecorded] == NO) {
+        SKSTLog(@"INFO %@ the nib's autohidesScrollers was not recorded: thumbnail-scroller-as-the-nib-made-it not checked (%@)", [self scn], moment);
+        return;
+    }
+    [self check:scroll && [scroll autohidesScrollers] == [self nibAutohides] name:[@"thumbnail-scroller-as-the-nib-made-it-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"autohidesScrollers %d, the nib's %d; scroller style %ld, vertical scroller hidden %d", [scroll autohidesScrollers], [self nibAutohides], (long)[scroll scrollerStyle], [[scroll verticalScroller] isHidden]]];
+}
+
+// A pinned row's thumbnail and number in line with a document row's, in window coordinates.
+- (void)checkPinnedRow:(NSTableCellView *)pinnedImage number:(NSTableCellView *)pinnedNumber inLineWith:(NSTableCellView *)docImage number:(NSTableCellView *)docNumber name:(NSString *)name {
+    NSRect a = [[pinnedImage imageView] convertRect:[[pinnedImage imageView] bounds] toView:nil];
+    NSRect b = [[docImage imageView] convertRect:[[docImage imageView] bounds] toView:nil];
+    NSRect c = [[pinnedNumber textField] convertRect:[[pinnedNumber textField] bounds] toView:nil];
+    NSRect d = [[docNumber textField] convertRect:[[docNumber textField] bounds] toView:nil];
+    SKSTLog(@"ROW %@ in line? pinned image view %@, document image view %@; pinned number %@, document number %@ (window)", [self scn], NSStringFromRect(a), NSStringFromRect(b), pinnedNumber ? NSStringFromRect(c) : @"-", docNumber ? NSStringFromRect(d) : @"-");
+    BOOL images = [pinnedImage imageView] && [docImage imageView] && fabs(NSMinX(a) - NSMinX(b)) <= 0.5 && fabs(NSWidth(a) - NSWidth(b)) <= 0.5;
+    BOOL numbers = pinnedNumber == nil || docNumber == nil || fabs(NSMaxX(c) - NSMaxX(d)) <= 0.5;
+    [self check:images && numbers name:name detail:[NSString stringWithFormat:@"image views x %.1f / %.1f, widths %.1f / %.1f; numbers end at %.1f / %.1f", NSMinX(a), NSMinX(b), NSWidth(a), NSWidth(b), NSMaxX(c), NSMaxX(d)]];
 }
 
 #pragma mark Round 11: is a thumbnail really drawn?
