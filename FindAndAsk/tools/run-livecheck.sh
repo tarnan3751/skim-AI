@@ -25,7 +25,8 @@
 #  Step names (the app checks them; an unknown one gives a NOT RUN verdict
 #  that names it): plain, read-pages, read-section, view-page, follow-up,
 #  passages-only, F1, F2, F3, F4, F5 (the 7-page document), long-section,
-#  long-section-loose, long-search, long-compare (a 40-page document).
+#  long-section-loose, long-search, long-compare (a 40-page document),
+#  page-grow, page-notebook (several turns in one conversation; GROW lines).
 #  Per step it also prints the session's own TOOLS lines (passages
 #  retrieved, every tool call with its arguments in short, each round).
 #
@@ -53,7 +54,7 @@ BIN="$APP/Contents/MacOS/Skim"
 for LIST_VALUE in "$STEPS" "$SECOND_STEPS"; do
     if [ -n "$LIST_VALUE" ] && ! printf '%s' "$LIST_VALUE" | grep -Eq '^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$'; then
         echo "LIVECHECK: the step list '$LIST_VALUE' is not a comma list of step names; nothing was run"
-        echo "LIVECHECK VERDICT: NOT RUN (bad step list '$LIST_VALUE'; names: plain, read-pages, read-section, view-page, follow-up, passages-only, F1, F2, F3, F4, F5, long-section, long-section-loose, long-search, long-compare)"
+        echo "LIVECHECK VERDICT: NOT RUN (bad step list '$LIST_VALUE'; names: plain, read-pages, read-section, view-page, follow-up, passages-only, F1, F2, F3, F4, F5, long-section, long-section-loose, long-search, long-compare, page-grow, page-notebook)"
         exit 0
     fi
 done
@@ -211,7 +212,7 @@ LIST="$OUT/images-to-print.txt"
 for pass in full second; do
     [ -d "$OUT/$pass-images" ] || continue
     # NN-<step>-p<page>-partNN.jpg: steps from the last, bands in order
-    ls "$OUT/$pass-images" 2>/dev/null | grep '\.jpg$' | sort -t- -k1,1nr -k3,3 -k4,4 | while read -r f; do
+    ls "$OUT/$pass-images" 2>/dev/null | grep '\.jpg$' | sort -t- -k1,1nr -k2 | while read -r f; do
         echo "$OUT/$pass-images/$f" >> "$LIST"
     done
 done

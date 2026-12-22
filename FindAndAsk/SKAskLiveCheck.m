@@ -462,6 +462,17 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
 // the long document's steps (section reading, search)
 @property (nonatomic) BOOL longDocument;
 @property (nonatomic) BOOL freshConversation;   // a New Conversation before it
+// several questions in one conversation (page-grow, page-notebook)
+@property (nonatomic, copy) NSArray<NSString *> *turns;
+@property (nonatomic) NSUInteger turnIndex;
+@property (nonatomic) BOOL bandsOnLastTurnOnly;
+@property (nonatomic, copy) NSString *turnLabel;          // "page-grow-t2": tags and image names
+@property (nonatomic, strong) NSMutableArray *turnFailures;
+@property (nonatomic, strong) NSMutableArray *turnWarnings;
+@property (nonatomic, strong) NSMutableArray<NSString *> *turnSummaries;   // per turn: pages, length, carry-over
+@property (nonatomic, strong) NSMutableSet<NSString *> *turnTitles;
+@property (nonatomic, weak) SKAskWorkPage *previousNewestPage;
+@property (nonatomic) BOOL titleChanged;
 @property (nonatomic, copy) NSString *longKind;                       // section, search, compare
 @property (nonatomic, copy) NSArray<NSArray<NSNumber *> *> *longSectionPages;   // [first, last], 1-based
 @property (nonatomic, copy) NSArray<NSArray<NSString *> *> *longCodes;
@@ -1030,6 +1041,32 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
     [step setQuestion:@"Make me a page with a timeline of the dated events in this document."];
     [step setMakesPages:YES];
     [steps addObject:step];
+
+    if (builtInDocument) {
+        // does Claude rewrite one page as it grows, or make new ones?
+        step = [[SKLCStep alloc] init];
+        [step setName:@"page-grow"];
+        [step setFreshConversation:YES];
+        [step setPurpose:@"one page grown over three explicit requests"];
+        [step setTurns:@[@"Make a page titled \"Study notes\" with a short summary of the lighthouse.",
+                         @"Add a section about the glacier to that page.",
+                         @"Add a small chart of the glacier's retreat to the same page, under the glacier section."]];
+        [step setQuestion:[[step turns] firstObject]];
+        [step setMakesPages:YES];
+        [steps addObject:step];
+
+        step = [[SKLCStep alloc] init];
+        [step setName:@"page-notebook"];
+        [step setFreshConversation:YES];
+        [step setPurpose:@"a standing instruction to keep one page, then ordinary questions"];
+        [step setTurns:@[@"From now on, answer on one page titled \"Notes\": put each answer on that page and keep adding to it instead of answering in the chat. First: when was the lighthouse built?",
+                         @"What erupted in 1911?",
+                         @"Who led the 2019 survey?"]];
+        [step setQuestion:[[step turns] firstObject]];
+        [step setMakesPages:YES];
+        [step setBandsOnLastTurnOnly:YES];
+        [steps addObject:step];
+    }
     return steps;
 }
 
@@ -1633,6 +1670,23 @@ static NSArray *SKLCPrefetchedPages(id answer) {
         [[self session] resetConversation];
         SKLCLog(@"%@ (a new conversation)", [self stepLabel:step]);
     }
+    if ([[step turns] count] > 0) {
+        [step setTurnIndex:0];
+        [step setTurnFailures:[NSMutableArray array]];
+        [step setTurnWarnings:[NSMutableArray array]];
+        [step setTurnSummaries:[NSMutableArray array]];
+        [step setTurnTitles:[NSMutableSet set]];
+        [step setPreviousNewestPage:nil];
+        [step setTitleChanged:NO];
+        [step setTurnLabel:[NSString stringWithFormat:@"%@-t1", [step name]]];
+        [step setQuestion:[[step turns] firstObject]];
+    }
+    [self askQuestion:[step question] ofStep:step];
+}
+
+// One question of a step (a multi-turn step asks several, one after another,
+// in the same conversation).
+- (void)askQuestion:(NSString *)question ofStep:(SKLCStep *)step {
     [self setMaxToolRounds:0];
     [self setRetries:0];
     [[self retryReasons] removeAllObjects];
@@ -1656,7 +1710,7 @@ static NSArray *SKLCPrefetchedPages(id answer) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(limit * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [weakSelf stepTimedOutWithToken:token];
     });
-    [[self session] ask:[step question]];
+    [[self session] ask:question];
 }
 
 - (void)endStep {
@@ -1740,6 +1794,10 @@ static NSArray *SKLCPrefetchedPages(id answer) {
 
 - (void)stepFinishedWithAnswer:(SKAskAnswer *)answer {
     SKLCStep *step = [[self steps] objectAtIndex:[self stepIndex]];
+    if ([[step turns] count] > 0) {
+        [self turnFinishedWithAnswer:answer ofStep:step];
+        return;
+    }
     double elapsed = CFAbsoluteTimeGetCurrent() - [self phaseStart];
     NSUInteger rounds = MAX([self maxToolRounds], [[self session] toolRoundCount]);
     [step setToolRounds:rounds];
@@ -1831,6 +1889,104 @@ static NSArray *SKLCPrefetchedPages(id answer) {
         return;
     }
     conclude();
+}
+
+#pragma mark Several turns in one conversation (page-grow, page-notebook)
+
+static NSArray<NSString *> *SKLCNonEmptyLines(NSString *text) {
+    NSMutableArray *lines = [NSMutableArray array];
+    for (NSString *line in [text ?: @"" componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if ([trimmed length] > 0)
+            [lines addObject:trimmed];
+    }
+    return lines;
+}
+
+- (void)turnFinishedWithAnswer:(SKAskAnswer *)answer ofStep:(SKLCStep *)step {
+    NSUInteger rounds = MAX([self maxToolRounds], [[self session] toolRoundCount]);
+    [self setTotalToolRounds:[self totalToolRounds] + rounds];
+    [self setAnyStepSucceeded:YES];
+    NSString *text = [answer text] ?: @"";
+    double elapsed = CFAbsoluteTimeGetCurrent() - [self phaseStart];
+    NSMutableArray *failures = [NSMutableArray array], *warnings = [NSMutableArray array];
+    __weak SKAskLiveCheck *weakSelf = self;
+    [self waitForPagesOfStep:step failures:failures warnings:warnings start:CFAbsoluteTimeGetCurrent() completion:^{
+        [weakSelf turnPagesSettledForStep:step text:text elapsed:elapsed failures:failures warnings:warnings];
+    }];
+}
+
+- (void)turnPagesSettledForStep:(SKLCStep *)step text:(NSString *)text elapsed:(double)elapsed failures:(NSArray *)failures warnings:(NSArray *)warnings {
+    NSUInteger turn = [step turnIndex] + 1, turns = [[step turns] count];
+    NSArray *all = [[self session] workPages] ?: @[];
+    NSArray *made = [self pagesOfStep];
+    SKAskWorkPage *newest = [made lastObject];
+    NSMutableArray *titles = [NSMutableArray array];
+    for (SKAskWorkPage *page in all)
+        [titles addObject:[NSString stringWithFormat:@"'%@'", SKLCOneLine([page title], 40)]];
+    NSMutableString *line = [NSMutableString stringWithFormat:@"GROW %@ t%lu/%lu: pages=%lu [%@]; made this turn: %lu", [step name], (unsigned long)turn, (unsigned long)turns, (unsigned long)[all count], [titles componentsJoinedByString:@", "], (unsigned long)[made count]];
+    NSString *carry = @"-";
+    if (newest) {
+        NSMutableArray *headings = [NSMutableArray array];
+        for (NSString *l in SKLCNonEmptyLines([newest content])) {
+            if ([l hasPrefix:@"#"] && [headings count] < 12)
+                [headings addObject:SKLCOneLine(l, 40)];
+        }
+        NSMutableArray *languages = [NSMutableArray array];
+        for (NSArray *f in SKLCFences([newest content]))
+            [languages addObject:[f objectAtIndex:0]];
+        NSNumber *seen = [[self pageSeen] objectForKey:newest], *done = [[self pageSettled] objectForKey:newest];
+        NSString *state = [newest state] == SKAskWorkPageStateReady ? @"Ready" : ([newest state] == SKAskWorkPageStateFailed ? @"Failed" : @"Pending");
+        [line appendFormat:@"; newest '%@' %@ typeset=%@ markdown=%luch headings=[%@] fences=[%@]", SKLCOneLine([newest title], 60), state, seen && done ? [NSString stringWithFormat:@"%.1fs", [done doubleValue] - [seen doubleValue]] : @"?", (unsigned long)[[newest content] length], [headings componentsJoinedByString:@" | "], [languages componentsJoinedByString:@", "]];
+        SKAskWorkPage *previous = [step previousNewestPage];
+        if (previous) {
+            NSArray *old = SKLCNonEmptyLines([previous content]);
+            NSSet *now = [NSSet setWithArray:SKLCNonEmptyLines([newest content])];
+            NSUInteger kept = 0;
+            for (NSString *l in old)
+                kept += [now containsObject:l] ? 1 : 0;
+            BOOL sameTitle = [[newest title] isEqualToString:[previous title]];
+            if (sameTitle == NO)
+                [step setTitleChanged:YES];
+            carry = [NSString stringWithFormat:@"%lu of %lu lines", (unsigned long)kept, (unsigned long)[old count]];
+            [line appendFormat:@"; carry-over from the previous page: %@ unchanged, title the same: %@", carry, sameTitle ? @"yes" : @"no"];
+        }
+        [[step turnTitles] addObject:[newest title] ?: @""];
+        [step setPreviousNewestPage:newest];
+    } else {
+        [line appendFormat:@"; no page this turn: \"%@\"", SKLCOneLine(text, 300)];
+    }
+    [line appendFormat:@"; chat=%luch; %.1fs", (unsigned long)[text length], elapsed];
+    SKLCWrite(line);
+    [[step turnSummaries] addObject:[NSString stringWithFormat:@"t%lu pages=%lu markdown=%@ carry=%@", (unsigned long)turn, (unsigned long)[all count], newest ? [NSString stringWithFormat:@"%lu", (unsigned long)[[newest content] length]] : @"-", carry]];
+    [[step turnFailures] addObjectsFromArray:failures];
+    for (NSString *warning in warnings)
+        [[step turnWarnings] addObject:[NSString stringWithFormat:@"t%lu: %@", (unsigned long)turn, warning]];
+
+    if (turn < turns && [self finished] == NO) {
+        [step setTurnIndex:turn];
+        [step setTurnLabel:[NSString stringWithFormat:@"%@-t%lu", [step name], (unsigned long)turn + 1]];
+        __weak SKAskLiveCheck *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(SKLC_GAP * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            SKAskLiveCheck *strongSelf = weakSelf;
+            if (strongSelf && [strongSelf finished] == NO)
+                [strongSelf askQuestion:[[step turns] objectAtIndex:turn] ofStep:step];
+        });
+        return;
+    }
+    BOOL sameTitles = [[step turnTitles] count] <= 1 && [step titleChanged] == NO;
+    SKLCLog(@"GROW %@ summary: titles the same on every turn: %@ [%@]; %@", [step name], sameTitles ? @"yes" : @"no", [[[step turnTitles] allObjects] componentsJoinedByString:@" | "], [[step turnSummaries] componentsJoinedByString:@"; "]);
+    NSString *result = [[step turnFailures] count] > 0 ? @"FAIL" : ([[step turnWarnings] count] > 0 ? @"WARN" : @"PASS");
+    [step setResult:result];
+    if ([[step turnFailures] count] > 0)
+        [step setFailureSummary:[[step turnFailures] firstObject]];
+    NSMutableString *stepLine = [NSMutableString stringWithFormat:@"%@ %@ turns=%lu pages=%lu", [self stepLabel:step], result, (unsigned long)turns, (unsigned long)[all count]];
+    if ([[step turnFailures] count] > 0)
+        [stepLine appendFormat:@" fail=[%@]", [[step turnFailures] componentsJoinedByString:@"; "]];
+    if ([[step turnWarnings] count] > 0)
+        [stepLine appendFormat:@" warn=[%@]", [[step turnWarnings] componentsJoinedByString:@"; "]];
+    SKLCWrite(stepLine);
+    [self endStep];
 }
 
 #pragma mark Claude's pages (round 8)
@@ -1930,7 +2086,7 @@ static NSBitmapImageRep *SKLCRenderBand(PDFPage *page, CGFloat pixelWidth, CGFlo
         [warnings addObject:@"no page was made"];
     for (NSUInteger p = 0; p < [pages count]; p++) {
         SKAskWorkPage *page = [pages objectAtIndex:p];
-        NSString *tag = [NSString stringWithFormat:@"%@ p%lu", [step name], (unsigned long)p + 1];
+        NSString *tag = [NSString stringWithFormat:@"%@ p%lu", [step turnLabel] ?: [step name], (unsigned long)p + 1];
         NSString *state = [page state] == SKAskWorkPageStateReady ? @"Ready" : ([page state] == SKAskWorkPageStateFailed ? @"Failed" : @"Pending");
         NSNumber *seen = [[self pageSeen] objectForKey:page], *done = [[self pageSettled] objectForKey:page];
         NSString *typeset = seen && done ? [NSString stringWithFormat:@"%.1fs", [done doubleValue] - [seen doubleValue]] : @"?";
@@ -1990,7 +2146,9 @@ static NSBitmapImageRep *SKLCRenderBand(PDFPage *page, CGFloat pixelWidth, CGFlo
                 SKLCLog(@"%@ | (no fence found for this entry)", prefix);
             }
         }
-        [self writeBandsOf:pdfPage step:stepNumber name:[step name] page:p + 1];
+        BOOL lastTurn = [[step turns] count] == 0 || [step turnIndex] + 1 >= [[step turns] count];
+        if ([step bandsOnLastTurnOnly] == NO || lastTurn)
+            [self writeBandsOf:pdfPage step:stepNumber name:[step turnLabel] ?: [step name] page:p + 1];
     }
     if (fallbacks > 0)
         [warnings addObject:[NSString stringWithFormat:@"%lu figure%@ fell back (FIGURE-SOURCE lines)", (unsigned long)fallbacks, fallbacks == 1 ? @"" : @"s"]];
