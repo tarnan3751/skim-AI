@@ -445,8 +445,10 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
 
     // a new page is shown in the list, not opened: the reader may be reading the answer.
     // After the Last Page it is only added at the end: the pane, its tab,
-    // its scrolling and its selection stay as they are.
-    if (isNew && [self interactionMode] != SKPresentationMode && [SKAskSettings pagesPlacement] == SKAskPagesPlacementTop) {
+    // its scrolling and its selection stay as they are. The same in Pages
+    // Only at the Top (the reader's choice): the page is added to the
+    // pinned list and nothing on screen changes by itself.
+    if (isNew && [self interactionMode] != SKPresentationMode && [SKAskSettings pagesPlacement] == SKAskPagesPlacementTop && [[findAskController session] pagesOnly] == NO) {
         if ([self isFindAskBarVisible])
             [self openLeftSidePaneForAskAnimate:YES];
         [self showAskPagesTabUnlessSearching];

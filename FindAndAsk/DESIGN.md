@@ -390,7 +390,10 @@ confuse it with page images, which are document pages sent *to* Claude.
   where they are needed; a reply without a page becomes a page made from its
   text. The page does not open by itself (the reader's choice): it is added
   to the list, and the reader goes to its row and opens it; only a page
-  that is open and is written again is followed in place. An
+  that is open and is written again is followed in place. Nor does the
+  pane open, change its tab or select the new row in this mode, in either
+  placement (outside Pages Only, a new page at the Top still brings the
+  pages tab forward with its row selected). An
   error shows nothing in the bar in this mode (the reader's choice): the
   failed exchange is in the transcript, which appears when the mode is
   changed back. The transcript is written as always but not attached to the
