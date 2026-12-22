@@ -260,6 +260,9 @@
         [self updateAskPagesSectionHeight];
         // its real height, before the thumbnails' inset is taken from it
         [containerView layoutSubtreeIfNeeded];
+        // back in the pane: the rows are made again where the table now is
+        // (after leaving the tab and coming back the section showed none)
+        [askPagesListController reloadRows];
         [askPagesListController settleScrollPosition];
     } else if (show == NO && [sectionView superview]) {
         [NSLayoutConstraint deactivateConstraints:askPagesSectionConstraints];

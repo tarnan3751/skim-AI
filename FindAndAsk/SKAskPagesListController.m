@@ -70,31 +70,6 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 
 @end
 
-// The table's style pads it above the first row and below the last, as it
-// pads the thumbnail list. The section keeps the padding above its first
-// row, so that row sits where the first thumbnail of the document sits in
-// its list, and ends at the bottom of its last row, on the hairline. When
-// all its rows show, there is nothing to scroll: without this the padding
-// below the last row could still be scrolled into view, a nudge of a few
-// points. With more rows than show, it scrolls as any list does, from the
-// padding above the first row to the padding below the last.
-@interface SKAskPagesClipView : NSClipView
-@end
-
-@implementation SKAskPagesClipView
-
-- (NSRect)constrainBoundsRect:(NSRect)proposedBounds {
-    NSRect rect = [super constrainBoundsRect:proposedBounds];
-    NSTableView *table = [self documentView];
-    if ([table isKindOfClass:[NSTableView class]] == NO || [table numberOfRows] == 0 || [self isFlipped] == NO)
-        return rect;
-    if (NSMaxY([table rectOfRow:[table numberOfRows] - 1]) <= NSHeight(rect) + 0.5)
-        rect.origin.y = 0.0;
-    return rect;
-}
-
-@end
-
 // What a row shows, in the shape the thumbnail table's cell views are bound
 // to (objectValue.image, objectValue.label, as an SKThumbnail): the number
 // column stays empty for Claude's pages.
@@ -347,7 +322,6 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         [self updateColumnsFromTemplate];
 
         scrollView = [[NSScrollView alloc] initWithFrame:frame];
-        [scrollView setContentView:[[SKAskPagesClipView alloc] initWithFrame:[[scrollView contentView] frame]]];
         NSScrollView *templateScrollView = [aTemplateTableView enclosingScrollView];
         [scrollView setBorderType:NSNoBorder];
         [scrollView setHasVerticalScroller:YES];
@@ -442,21 +416,30 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 
 #pragma mark Likeness to the thumbnail table
 
-// The page number column as wide as the thumbnail table's, so the
-// thumbnails of both are exactly as wide.
+// Both columns exactly as wide as the thumbnail table's, which lies in the
+// same pane: the thumbnails of both lists are then the same width and sit
+// in the same place. Set rather than left to the table's own column
+// resizing, which left the thumbnail column at NSTableColumn's default
+// 100 pt on the Mac runs.
 - (void)updateColumnsFromTemplate {
-    NSTableColumn *templateColumn = [templateTableView tableColumnWithIdentifier:SKThumbnailPageColumnIdentifier];
-    NSTableColumn *pageColumn = [tableView tableColumnWithIdentifier:SKThumbnailPageColumnIdentifier];
-    if (templateColumn == nil || pageColumn == nil)
-        return;
-    CGFloat width = [templateColumn width];
-    if (fabs([pageColumn width] - width) < 0.5)
-        return;
-    [pageColumn setMinWidth:fmin([templateColumn minWidth], width)];
-    [pageColumn setMaxWidth:fmax([templateColumn maxWidth], width)];
-    [pageColumn setWidth:width];
-    [tableView noteHeightOfRowsChanged];
-    [self contentHeightDidChange];
+    BOOL changed = NO;
+    for (NSString *identifier in @[SKThumbnailPageColumnIdentifier, SKThumbnailImageColumnIdentifier]) {
+        NSTableColumn *templateColumn = [templateTableView tableColumnWithIdentifier:identifier];
+        NSTableColumn *column = [tableView tableColumnWithIdentifier:identifier];
+        if (templateColumn == nil || column == nil)
+            continue;
+        CGFloat width = [templateColumn width];
+        if (width < 1.0 || fabs([column width] - width) < 0.5)
+            continue;
+        [column setMinWidth:fmin([templateColumn minWidth], width)];
+        [column setMaxWidth:fmax([templateColumn maxWidth], width)];
+        [column setWidth:width];
+        changed = YES;
+    }
+    if (changed) {
+        [tableView noteHeightOfRowsChanged];
+        [self contentHeightDidChange];
+    }
 }
 
 - (void)templateColumnDidResize:(NSNotification *)notification {
@@ -495,9 +478,15 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         return 0.0;
     if (maximumVisibleRows > 0 && (NSUInteger)count > maximumVisibleRows)
         count = (NSInteger)maximumVisibleRows;
-    // the padding the table's style puts above the first row, and the rows;
-    // not the padding below the last (see SKAskPagesClipView)
+    // The table's style pads it above the first row and below the last, as
+    // it pads the thumbnail list. All rows showing: the whole table, with
+    // both paddings, so the section is exactly as tall as what it holds
+    // and nothing in it can scroll, not even by the padding. More rows
+    // than may show: the padding above the first row and whole rows; it
+    // then scrolls as any list does, to the last rows over their padding.
     CGFloat height = ceil(NSMaxY([tableView rectOfRow:count - 1]));
+    if (count == [tableView numberOfRows])
+        height += fmax(0.0, floor(NSMinY([tableView rectOfRow:0])));
     return height <= maximumHeight ? height : fmax(0.0, maximumHeight);
 }
 
@@ -549,6 +538,13 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
     [self reloadKeepingSelection:[self currentVersionOfPage:selected]];
 }
 
+// The section was put back into the pane (the reader came back to the
+// tab): the table makes its rows again, for the place it is now in.
+- (void)reloadRows {
+    [self updateColumnsFromTemplate];
+    [self reloadKeepingSelection:[self selectedPage]];
+}
+
 - (void)reloadKeepingSelection:(SKAskWorkPage *)selected {
     updatingSelection = YES;
     [tableView reloadData];
@@ -574,7 +570,7 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 
 // Scrolls only as far as needed for the row to show whole, with its top at
 // the top when it has to move up (the first row under its padding, as at
-// rest); within what SKAskPagesClipView allows.
+// rest).
 - (void)revealRow:(NSInteger)row {
     if (row < 0 || row >= [tableView numberOfRows])
         return;

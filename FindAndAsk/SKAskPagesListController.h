@@ -70,10 +70,11 @@ extern const CGFloat SKAskPagesSectionHairlineHeight;
 /// the reader's own rule. 0: no limit. See -preferredHeightWithMaximumHeight:.
 @property (nonatomic) NSUInteger maximumVisibleRows;
 
-/// The height of the section's rows: the first maximumVisibleRows rows,
-/// whole, under the padding the table's style puts above the first, if
-/// they fit in maximumHeight, else maximumHeight (the section then
-/// scrolls). 0 without pages. The hairline is not included.
+/// The height of the section's rows: all of them with the table's padding
+/// above the first and below the last, or, with more rows than
+/// maximumVisibleRows, that many whole rows under the padding above the
+/// first; if that fits in maximumHeight, else maximumHeight (the section
+/// then scrolls). 0 without pages. The hairline is not included.
 - (CGFloat)preferredHeightWithMaximumHeight:(CGFloat)maximumHeight;
 
 /// The hairline under the rows; hidden when the section fills the pane, as
@@ -84,8 +85,12 @@ extern const CGFloat SKAskPagesSectionHairlineHeight;
 /// row at the top, and brings a row selected with -selectPage: into view.
 - (void)settleScrollPosition;
 
-/// Takes the thumbnail table's page-number column width again.
+/// Takes the thumbnail table's column widths again.
 - (void)updateColumnsFromTemplate;
+
+/// Call when the section has been put back into the pane and laid out: the
+/// table makes its rows again.
+- (void)reloadRows;
 
 /// Reloads the list; the selected page stays selected if it is still there.
 @property (nonatomic, copy) NSArray<SKAskWorkPage *> *pages;
