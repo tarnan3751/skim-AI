@@ -258,6 +258,9 @@ grep -aE '^SKASK-SELFTEST t=[0-9.]+ (FIGURE |WARN [^ ]+ FIGURE-NOTE )' "$SELFTES
 section "Round 10: the bars' icons and placeholders, the list's cap, the look"
 grep -aE '^SKASK-SELFTEST t=[0-9.]+ (ICON|CAP|LOOK|ROW|SELECT|SCROLL|PINNED) ' "$SELFTEST_LINES" || echo "(no round-10 lines from the self-test)"
 
+section "Round 11: Claude's pages after the last page"
+grep -aE '^SKASK-SELFTEST t=[0-9.]+ (AFTER|KEY|MENU) ' "$SELFTEST_LINES" | grep -a 'pages-after' || echo "(no pages-after lines from the self-test)"
+
 section "Pages Only (round 9: the mode's prompt, the panel, the status label, replacement, references)"
 grep -aE ' REQ-(EXPECT|INFO) [A-Z]* ?#[0-9]+ .*(Pages Only|page reference)' "$REPLAY_LOG" || echo "(no Pages Only lines from the replay server)"
 grep -aE '^SKASK-SELFTEST t=[0-9.]+ (PAGESONLY|STATUS [^ ]+ [a-z-]+:|MENU [^ ]+ (Pages Only|chose Pages Only))' "$SELFTEST_LINES" || echo "(no Pages Only lines from the self-test)"
@@ -371,7 +374,7 @@ done
 BUDGET=${SKASK_PRINT_BUDGET:-1000000}
 PRINTED=" "
 # the newest features' images first (round 10's look: icons, the bars' left ends, a page open in light and dark, the list, the one-page document; then Pages Only, the figures page, the drag range, many pages, tools)
-for F in "$OUT"/snapshots/*-icon-sheet-*.png "$OUT"/screens-small/*-screen-region-*-left-end*.jpg "$OUT"/snapshots/*-icon-*-left-end-2x.png \
+for F in "$OUT"/screens-small/*-screen-region-pages-after-list-end-*.jpg "$OUT"/screens-small/*-screen-pages-after-page-open.jpg "$OUT"/snapshots/*-icon-sheet-*.png "$OUT"/screens-small/*-screen-region-*-left-end*.jpg "$OUT"/snapshots/*-icon-*-left-end-2x.png \
          "$OUT"/screens-small/*-screen-look-page-open-*.jpg "$OUT"/screens-small/*-screen-region-look-list-*.jpg "$OUT"/snapshots/*-look-list-2x-*.png "$OUT"/screens-small/*-screen-region-rows-two-claude-*.jpg "$OUT"/screens-small/*-screen-region-pages-tab-after-switch-revealed-*.jpg "$OUT"/screens-small/*-screen-region-rows-after-return-*.jpg "$OUT"/screens-small/*-screen-region-combined-tab-return-*.jpg "$OUT"/screens-small/*-screen-region-pages-only-two-rows.jpg \
          "$OUT"/screens-small/*-screen-one-page-document-cap.jpg "$OUT"/screens-small/*-screen-region-one-page-list.jpg \
          "$OUT"/snapshots/*-pages-only-references-typeset*.jpg "$OUT"/screens-small/*-screen-pages-only-*.jpg "$OUT"/snapshots/*-work-page-figures-*.jpg "$OUT"/screens-small/*-screen-pages-figures-*.jpg "$OUT"/screens-small/*-screen-answer-height-*.jpg "$OUT"/screens-small/*-screen-pages-many-*.jpg "$OUT"/screens-small/*-screen-tool-*.jpg "$OUT"/screens-small/*.jpg "$OUT"/snapshots/*-work-page-*.jpg "$OUT"/snapshots/99-*.jpg \

@@ -16,6 +16,7 @@ NSString * const SKAskTestEndpointKey = @"SKAskTestEndpoint";
 NSString * const SKAskPageImagesModeKey = @"SKAskPageImagesMode";
 NSString * const SKAskWorkPagesModeKey = @"SKAskWorkPagesMode";
 NSString * const SKAskReadingModeKey = @"SKAskReadingMode";
+NSString * const SKAskPagesPlacementKey = @"SKAskPagesPlacement";
 NSString * const SKAskAnswerHeightFractionKey = @"SKAskAnswerHeightFraction";
 const double SKAskDefaultAnswerHeightFraction = 0.18;
 // The real limits are in points, where the panel is laid out
@@ -320,6 +321,19 @@ static NSMutableDictionary *SKAskKeychainQuery(void) {
         [[NSUserDefaults standardUserDefaults] setObject:[NSNumber numberWithInteger:mode] forKey:SKAskWorkPagesModeKey];
     else
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:SKAskWorkPagesModeKey];
+}
+
+#pragma mark Pages placement
+
++ (SKAskPagesPlacement)pagesPlacement {
+    return SKAskPagesPlacementForDefaultsValue([[NSUserDefaults standardUserDefaults] objectForKey:SKAskPagesPlacementKey]);
+}
+
++ (void)setPagesPlacement:(SKAskPagesPlacement)placement {
+    if (placement == SKAskPagesPlacementAfterLastPage)
+        [[NSUserDefaults standardUserDefaults] setObject:[NSNumber numberWithInteger:placement] forKey:SKAskPagesPlacementKey];
+    else
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:SKAskPagesPlacementKey];
 }
 
 #pragma mark Answer area

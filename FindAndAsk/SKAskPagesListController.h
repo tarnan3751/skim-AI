@@ -16,6 +16,11 @@
 //  Identifiers for the self-test: SKAskPagesPinnedSection (the section) and
 //  SKAskPagesTable (its table).
 //
+//  With Claude's pages After the Last Page the section is not shown; the
+//  controller still holds the pages and makes their thumbnails, row objects
+//  and cell views for the thumbnail table itself (SKAskPageThumbnailCell in
+//  the image column, SKAskPageNumberCell in the page column).
+//
 
 #import <Cocoa/Cocoa.h>
 
@@ -33,6 +38,10 @@ extern const CGFloat SKAskPagesSectionHairlineHeight;
 - (void)askPagesListController:(SKAskPagesListController *)controller activatePage:(SKAskWorkPage *)page;
 /// "Save as PDF…" in a row's context menu; only for a Ready page.
 - (void)askPagesListController:(SKAskPagesListController *)controller savePageAsPDF:(SKAskWorkPage *)page;
+@optional
+/// A listed page started or stopped being replaced by a new version (its
+/// spinner). Ready and Failed come through the session's notifications.
+- (void)askPagesListController:(SKAskPagesListController *)controller pageDidChangeStatus:(SKAskWorkPage *)page;
 @end
 
 @interface SKAskPagesListController : NSObject
@@ -102,6 +111,22 @@ extern const CGFloat SKAskPagesSectionHairlineHeight;
 /// view at the next -settleScrollPosition. nil deselects.
 - (void)selectPage:(nullable SKAskWorkPage *)page;
 @property (nonatomic, nullable, readonly) SKAskWorkPage *selectedPage;
+
+// For Claude's rows in the thumbnail table (After the Last Page).
+
+/// The page's thumbnail, as the rows of this list show it: the top of the
+/// sheet in the document's page proportions, at Skim's thumbnail size.
+/// Cached; drawn again when the thumbnail size or the screen scale changes.
+- (nullable NSImage *)thumbnailForPage:(SKAskWorkPage *)page;
+/// An object for the thumbnail table's content: `image` (the thumbnail) and
+/// `label` (the number shown in the page column), the keys its cell views
+/// are bound to, like an SKThumbnail.
+- (id)thumbnailRowObjectForPage:(SKAskWorkPage *)page label:(NSString *)label;
+/// The cell view of the page's row in the thumbnail table `tv`: in the image
+/// column the table's own thumbnail cell view with the spinner and the
+/// warning over it and no title, in the page column the table's own number
+/// cell view, without the mark. The title is the tool tip of both.
+- (nullable NSView *)thumbnailTableView:(NSTableView *)tv viewForPage:(SKAskWorkPage *)page rowObject:(nullable id)rowObject tableColumn:(nullable NSTableColumn *)tableColumn owner:(nullable id)owner;
 
 @end
 

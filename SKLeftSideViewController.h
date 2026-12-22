@@ -84,6 +84,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// away from SKSidePaneStateAskPages before removing it.
 @property (nonatomic) BOOL showsAskPagesSegment;
 
+/// Claude's pages After the Last Page: the thumbnail table's rows come from
+/// the main controller's askThumbnailTableContents (the document's thumbnails,
+/// then Claude's pages) instead of its thumbnails. NO binds it back to the
+/// thumbnails, as in the nib. Does nothing when it already is so.
+- (void)setThumbnailTableShowsAskPages:(BOOL)flag;
+
 @end
 
 NS_ASSUME_NONNULL_END

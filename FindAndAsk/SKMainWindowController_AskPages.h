@@ -10,6 +10,13 @@
 //  opening with the Find and Ask bar. Everything lives in memory, in this
 //  window, for as long as the conversation does.
 //
+//  With Claude's pages After the Last Page (SKAskSettings pagesPlacement)
+//  there is no third tab: the pages are rows of the thumbnail table after
+//  the document's last page, numbered on, in the contents pane only. Rows
+//  0 ..< [thumbnails count] are the document's, the rows after them Claude's
+//  (-isAskPageThumbnailRow:, the one place that knows it). The table's
+//  content is bound to askThumbnailTableContents instead of thumbnails then.
+//
 
 #import <Cocoa/Cocoa.h>
 #import "SKMainWindowController.h"
@@ -19,6 +26,10 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @class SKAskWorkPage;
+
+/// The main controller's key the thumbnail table's content is bound to while
+/// Claude's pages are After the Last Page.
+extern NSString * const SKAskThumbnailTableContentsKey;
 
 @interface SKMainWindowController (SKAskPages) <SKAskPagesListControllerDelegate, SKAskPageOverlayViewDelegate>
 
@@ -55,6 +66,57 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)askPagesDocumentDidChange;
 /// Action of the document thumbnail table.
 - (IBAction)askPagesThumbnailTableClicked:(nullable id)sender;
+
+// Claude's pages After the Last Page: rows of the thumbnail table.
+
+/// The document's thumbnails, then one row object per page of Claude's (see
+/// -[SKAskPagesListController thumbnailRowObjectForPage:label:]); just the
+/// thumbnails at the Top, in presentation, or without document thumbnails.
+/// KVO-compliant; follows `thumbnails`.
+@property (nonatomic, readonly) NSArray *askThumbnailTableContents;
+/// YES for a row of the thumbnail table that is not a page of the document
+/// but one of Claude's. Always NO at the Top.
+- (BOOL)isAskPageThumbnailRow:(NSInteger)row;
+/// The page of Claude's a row of the thumbnail table shows; nil for a row of
+/// the document (and at the Top).
+- (nullable SKAskWorkPage *)askWorkPageAtThumbnailRow:(NSInteger)row;
+/// The thumbnail table's row of the page (or of its newest version); -1 when
+/// it has none (and at the Top).
+- (NSInteger)thumbnailRowOfAskWorkPage:(nullable SKAskWorkPage *)page;
+
+// For Skim's thumbnail table code: each is called only for a row for which
+// -isAskPageThumbnailRow: is YES.
+
+/// The cell view of the row (the table's own views, see SKAskPagesListController).
+- (nullable NSView *)viewForAskPageThumbnailRow:(NSInteger)row tableColumn:(nullable NSTableColumn *)tableColumn;
+/// The size of the row's thumbnail, for the row height a document row of
+/// that thumbnail size has.
+- (NSSize)sizeOfAskPageThumbnailAtRow:(NSInteger)row;
+/// The reader selected or clicked the row: its page opens over the document.
+- (void)activateAskPageThumbnailRow:(NSInteger)row;
+/// The row's context menu: "Save as PDF…" alone.
+- (void)addItemsForAskPageThumbnailRow:(NSInteger)row toMenu:(NSMenu *)menu;
+- (IBAction)saveAskPageFromThumbnailMenu:(nullable id)sender;
+- (BOOL)validateSaveAskPageFromThumbnailMenuItem:(NSMenuItem *)menuItem;
+/// The widest of Claude's page numbers as measured with `cell` (the page
+/// column's data cell), at most `maxWidth`; 0 without rows of Claude's.
+- (CGFloat)widthOfAskPageNumbersWithCell:(NSCell *)cell maximumWidth:(CGFloat)maxWidth;
+
+// For SKMainWindowController's own files.
+
+/// SKAskPagesPlacementKey changed in user defaults.
+- (void)askPagesPlacementDidChange;
+/// Puts Claude's rows into, or takes them out of, the thumbnail table as the
+/// setting and the interaction mode say, with the pages as they are now, and
+/// puts back the one selection. Does nothing at the Top.
+- (void)updateAskThumbnailRows;
+/// At the end of -resetThumbnails (selection changes still ignored): an open
+/// page of Claude's keeps its row selected.
+- (void)askPagesThumbnailsDidReset;
+/// The thumbnail size or the screen scale may have changed.
+- (void)askPagesThumbnailRenderingDidChange;
+/// Presentation mode was entered or left.
+- (void)askPagesInteractionModeDidChange;
 
 @end
 

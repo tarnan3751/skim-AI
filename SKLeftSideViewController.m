@@ -65,6 +65,9 @@
 
 #define SKThumbnailTableIdentifier @"SKThumbnailTable"
 
+// the main controller's keys the thumbnail table's content is bound to
+#define SKThumbnailsKey @"thumbnails"
+
 // The pinned section of Claude's pages: its height is wished for below 490
 // (the bar's) and 500 (the window holding its size).
 #define ASK_PAGES_SECTION_HEIGHT_PRIORITY 480.0
@@ -216,6 +219,29 @@
 
 - (SKTableView *)askPagesTableView {
     return [askPagesListController tableView];
+}
+
+// The nib binds the thumbnail array controller's content to the owner
+// controller's selection.thumbnails; this changes only the last key, and
+// keeps the object and the options of that binding.
+- (void)setThumbnailTableShowsAskPages:(BOOL)flag {
+    NSDictionary *info = [thumbnailArrayController infoForBinding:NSContentArrayBinding];
+    id observedObject = [info objectForKey:NSObservedObjectKey];
+    NSString *keyPath = [info objectForKey:NSObservedKeyPathKey];
+    if (observedObject == nil || [keyPath length] == 0)
+        return;
+    NSString *key = flag ? SKAskThumbnailTableContentsKey : SKThumbnailsKey;
+    NSRange lastDot = [keyPath rangeOfString:@"." options:NSBackwardsSearch];
+    NSString *newKeyPath = lastDot.location == NSNotFound ? key : [[keyPath substringToIndex:NSMaxRange(lastDot)] stringByAppendingString:key];
+    if ([newKeyPath isEqualToString:keyPath])
+        return;
+    NSMutableDictionary *options = [NSMutableDictionary dictionary];
+    [[info objectForKey:NSOptionsKey] enumerateKeysAndObjectsUsingBlock:^(id optionKey, id value, BOOL *stop){
+        if (value != [NSNull null])
+            [options setObject:value forKey:optionKey];
+    }];
+    [thumbnailArrayController unbind:NSContentArrayBinding];
+    [thumbnailArrayController bind:NSContentArrayBinding toObject:observedObject withKeyPath:newKeyPath options:[options count] ? options : nil];
 }
 
 - (NSArray *)tableViews {

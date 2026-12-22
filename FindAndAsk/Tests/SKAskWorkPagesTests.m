@@ -12,6 +12,7 @@
 #import "SKAskWorkPage.h"
 #import "SKAskAnswer.h"
 #import "SKAskChunk.h"
+#import "SKAskSettings.h"
 
 static NSArray *SKAskWorkChunks(void) {
     return @[[[SKAskChunk alloc] initWithChunkIndex:0 pageIndex:0 pageRange:NSMakeRange(0, 16) text:@"The sky is blue." pageLabel:@"1"]];
@@ -604,4 +605,38 @@ SKASK_TEST(work_page_list_pending_page_stop_and_new_conversation) {
     // after the reset the same title is a new page again
     SKAskWorkPage *e = SKAskVersionPage(1, @"Notes");
     SKAskAssertEqualInt([list addPage:e mayReplace:YES pagesOfSameReply:@[e] earlier:NULL], SKAskWorkPageListAdded);
+}
+
+#pragma mark Claude's pages in the contents pane (SKAskSettings.h)
+
+SKASK_TEST(pages_placement_defaults_value) {
+    SKAskAssertEqualInt(SKAskPagesPlacementForDefaultsValue(nil), SKAskPagesPlacementTop);
+    SKAskAssertEqualInt(SKAskPagesPlacementForDefaultsValue(@0), SKAskPagesPlacementTop);
+    SKAskAssertEqualInt(SKAskPagesPlacementForDefaultsValue(@1), SKAskPagesPlacementAfterLastPage);
+    SKAskAssertEqualInt(SKAskPagesPlacementForDefaultsValue(@"1"), SKAskPagesPlacementAfterLastPage);
+    SKAskAssertEqualInt(SKAskPagesPlacementForDefaultsValue(@2), SKAskPagesPlacementTop);
+    SKAskAssertEqualInt(SKAskPagesPlacementForDefaultsValue(@(-1)), SKAskPagesPlacementTop);
+    SKAskAssertEqualInt(SKAskPagesPlacementForDefaultsValue(@[]), SKAskPagesPlacementTop);
+    SKAskAssertEqualInt(SKAskPagesPlacementTop, 0);
+    SKAskAssertEqualInt(SKAskPagesPlacementAfterLastPage, 1);
+}
+
+SKASK_TEST(pages_number_labels_follow_the_last_page) {
+    // a plain integer label: on from it
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(@"8", 8, 3), (@[@"9", @"10", @"11"]));
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(@"250", 12, 2), (@[@"251", @"252"]));
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(@"0", 1, 1), (@[@"1"]));
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(@"007", 7, 1), (@[@"8"]));
+    // anything else: on from the page count
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(@"xii", 14, 2), (@[@"15", @"16"]));
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(@"A-3", 5, 1), (@[@"6"]));
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(@" 8", 8, 1), (@[@"9"]));
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(@"-4", 4, 1), (@[@"5"]));
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(@"", 3, 1), (@[@"4"]));
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(nil, 3, 1), (@[@"4"]));
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(@"٣", 3, 1), (@[@"4"]));   // Arabic-Indic three is not ASCII
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(@"1234567890123456789", 9, 1), (@[@"10"]));   // too long to add to safely
+    SKAskAssertEqualObjects(SKAskPagesNumberLabels(@"999999999999999999", 9, 2), (@[@"1000000000000000000", @"1000000000000000001"]));
+    // no pages, no labels
+    SKAskAssertEqualInt([SKAskPagesNumberLabels(@"8", 8, 0) count], 0);
 }

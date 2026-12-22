@@ -109,6 +109,7 @@
 #import "SKApplication.h"
 #import "SKAskAnswer.h"
 #import "SKMainWindowController_AskPages.h"
+#import "SKAskSettings.h"
 
 #define MULTIPLICATION_SIGN_CHARACTER (unichar)0x00d7
 
@@ -800,6 +801,9 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
         }
         if ([tv headerView])
             labelWidth = fmax(labelWidth, fmin(ceil([[tableColumn headerCell] cellSize].width), MAX_PAGE_COLUMN_WIDTH));
+        // the numbers of Claude's pages after the last page (0 at the Top)
+        if ([tv isEqual:leftSideController.thumbnailTableView])
+            labelWidth = fmax(labelWidth, [self widthOfAskPageNumbersWithCell:cell maximumWidth:MAX_PAGE_COLUMN_WIDTH]);
         [tableColumn setMinWidth:labelWidth];
         [tableColumn setMaxWidth:labelWidth];
         [tableColumn setWidth:labelWidth];
@@ -926,6 +930,9 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     NSEnumerator *thumbnailEnum = [thumbnails objectEnumerator];
     for (NSString *label in pageLabels)
         [[thumbnailEnum nextObject] setLabel:label];
+    
+    // Claude's pages after the last page are numbered on from its new label
+    [self updateAskThumbnailRows];
     
     PDFDocument *pdfDoc = [self pdfDocument];
     for (PDFPage *page in pdfDoc) {
@@ -2748,7 +2755,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
                             SKDarkBackgroundColorKey, SKDarkFullScreenBackgroundColorKey,
                             SKThumbnailSizeKey, SKSnapshotThumbnailSizeKey,
                             SKInterpolationQualityKey,
-                            SKTableFontSizeKey])
+                            SKTableFontSizeKey, SKAskPagesPlacementKey])
         [sud addObserver:self forKeyPath:key options:0 context:&SKMainWindowDefaultsObservationContext];
     if (@available(macOS 10.14, *))
         [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:&SKMainWindowAppObservationContext];
@@ -2764,7 +2771,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
                             SKDarkBackgroundColorKey, SKDarkFullScreenBackgroundColorKey,
                             SKThumbnailSizeKey, SKSnapshotThumbnailSizeKey,
                             SKInterpolationQualityKey,
-                            SKTableFontSizeKey]) {
+                            SKTableFontSizeKey, SKAskPagesPlacementKey]) {
         @try { [sud removeObserver:self forKeyPath:key context:&SKMainWindowDefaultsObservationContext]; }
         @catch (id e) {}
     }
@@ -2861,6 +2868,9 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
         } else if ([keyPath isEqualToString:SKThumbnailSizeKey]) {
             [self resetThumbnailSizeIfNeeded];
             [leftSideController.thumbnailTableView noteHeightOfRowsChanged];
+            [self askPagesThumbnailRenderingDidChange];
+        } else if ([keyPath isEqualToString:SKAskPagesPlacementKey]) {
+            [self askPagesPlacementDidChange];
         } else if ([keyPath isEqualToString:SKSnapshotThumbnailSizeKey]) {
             [self resetSnapshotSizeIfNeeded];
             [rightSideController.snapshotTableView noteHeightOfRowsChanged];
@@ -3210,6 +3220,8 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     [self setThumbnails:newThumbnails];
     NSIndexSet *indexes = [NSIndexSet indexSetWithIndex:[[pdfView currentPage] pageIndex]];
     [leftSideController.thumbnailTableView selectRowIndexes:indexes byExtendingSelection:NO];
+    // After the Last Page an open page of Claude's keeps its row selected
+    [self askPagesThumbnailsDidReset];
     if (overviewView) {
         [overviewView reloadData];
         [overviewView setSelectionIndexes:indexes];

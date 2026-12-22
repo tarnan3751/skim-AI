@@ -426,6 +426,27 @@ confuse it with page images, which are document pages sent *to* Claude.
   context menu. Switching is immediate and one thing is selected at a time
   across both lists. The section shows at most as many rows at once as the
   document has pages and may fill the pane (the reader's rule).
+- **Where Claude's pages are listed** is the reader's choice
+  (`SKAskPagesPlacement`, in the Ask options menu): At the Top (the pinned
+  section of the third tab, the default) or After the Last Page. After the
+  Last Page they are extra rows of the normal thumbnail table, after the
+  document's last thumbnail, numbered on from its label (k+1, k+2, ... when
+  that is a plain integer, else from the page count), with no title (it is
+  the tool tip) and no third tab. This is the contents pane only: the
+  document view, the page field and count, the Overview, printing and
+  saving see the document's pages and nothing else, and no page of
+  Claude's is ever part of the PDF. The thumbnail table's rows come from a
+  binding (`thumbnailArrayController.contentArray` to
+  `selection.thumbnails`), so in this option the binding's last key is
+  changed to `askThumbnailTableContents` (the thumbnails, then one row
+  object per page; KVO-dependent on `thumbnails`, so everything that
+  rebuilds thumbnails brings the rows back renumbered) and changed back at
+  the Top. `-isAskPageThumbnailRow:` is the one place that knows the
+  mapping, and every Skim method that takes a thumbnail row has an early
+  branch on it (never a page index past the document's pages). Selecting a
+  row of Claude's opens its page, selecting a document row puts it away;
+  adding or typesetting a page never scrolls the list, opens the pane or
+  changes its tab. No rows of Claude's in presentation.
 - **The left pane does not follow the document** (a change to Skim's own
   behaviour, at the reader's request): a page change selects the row but
   never scrolls the pane; `-revealCurrentPageInLeftSidePane` runs only when
@@ -434,7 +455,8 @@ confuse it with page images, which are document pages sent *to* Claude.
   does not leave clear.
 - Nothing is written to disk: a page is `NSData` that lives as long as the
   conversation. The overlay's "Save as PDF…" panel is the one exception.
-- Modes (`SKAskWorkPagesMode`): Automatic, Only When Asked, Off. Off with no
+- Modes (`SKAskWorkPagesMode`): Automatic, Only When Asked, Off, Pages
+  Only. Off with no
   pages in the conversation gives byte-for-byte the earlier request.
 - The left side pane gets a third tab (`SKSidePaneStateAskPages`, built in
   code in `SKLeftSideViewController`; the find tables moved to

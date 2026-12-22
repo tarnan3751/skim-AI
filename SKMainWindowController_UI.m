@@ -279,6 +279,7 @@
         if (fabs(oldScale - [[self window] backingScaleFactor]) > 0.0) {
             [self allThumbnailsNeedUpdate];
             [self allSnapshotsNeedUpdate];
+            [self askPagesThumbnailRenderingDidChange];
         }
     }
 }
@@ -329,6 +330,9 @@
 #define MAX_HIGHLIGHTS 5
 
 - (NSInteger)thumbnailHighlightLevelForRow:(NSInteger)row {
+    // a row of Claude's (After the Last Page) is never a recent page
+    if ([self isAskPageThumbnailRow:row])
+        return 0;
     if ([[NSUserDefaults standardUserDefaults] boolForKey:SKDisableHistoryHighlightsKey] == NO) {
         NSInteger i, iMax = MIN([lastViewedPages count], MAX_HIGHLIGHTS);
         for (i = 0; i < iMax; i++) {
@@ -432,6 +436,11 @@ static void SKRevealRowBelowTopInset(NSTableView *tableView, NSInteger row) {
         NSUInteger pageIndex = [page pageIndex];
         if (pageIndex != NSNotFound && (NSInteger)pageIndex < [leftSideController.thumbnailTableView numberOfRows])
             SKRevealRowBelowTopInset(leftSideController.thumbnailTableView, (NSInteger)pageIndex);
+    } else {
+        // After the Last Page the open page of Claude's is a row of this list (none at the Top)
+        NSInteger row = [self thumbnailRowOfAskWorkPage:[self displayedAskWorkPage]];
+        if (row >= 0)
+            SKRevealRowBelowTopInset(leftSideController.thumbnailTableView, row);
     }
 }
 
@@ -497,6 +506,9 @@ static void SKRevealRowBelowTopInset(NSTableView *tableView, NSInteger row) {
 
 - (id<NSPasteboardWriting>)tableView:(NSTableView *)tv pasteboardWriterForRow:(NSInteger)row {
     if ([tv isEqual:leftSideController.thumbnailTableView]) {
+        // a row of Claude's is not dragged
+        if ([self isAskPageThumbnailRow:row])
+            return nil;
         if ([[pdfView document] isLocked] == NO) {
             PDFPage *page = [[pdfView document] pageAtIndex:row];
             return [page filePromiseForPageIndexes:nil];
@@ -536,6 +548,8 @@ static void SKRevealRowBelowTopInset(NSTableView *tableView, NSInteger row) {
 // on 10.6 this is ignored, and the cell based tableview uses the datasource methods
 - (NSView *)tableView:(NSTableView *)tv viewForTableColumn:(NSTableColumn *)tableColumn row:(NSInteger)row {
     if ([tv isEqual:leftSideController.thumbnailTableView]) {
+        if ([self isAskPageThumbnailRow:row])
+            return [self viewForAskPageThumbnailRow:row tableColumn:tableColumn];
         NSTableCellView *view = [tv makeViewWithIdentifier:[tableColumn identifier] owner:self];
         if ([[tableColumn identifier] isEqualToString:PAGE_COLUMNID])
             [[view imageView] setObjectValue:(NSUInteger)row == markedPage.pageIndex ? [NSImage markImage] : nil];
@@ -580,6 +594,11 @@ static void SKRevealRowBelowTopInset(NSTableView *tableView, NSInteger row) {
     if ([tv isEqual:leftSideController.thumbnailTableView]) {
         if (mwcFlags.updatingThumbnailSelection == 0) {
             NSInteger row = [leftSideController.thumbnailTableView selectedRow];
+            // a row of Claude's (After the Last Page) opens its page
+            if ([self isAskPageThumbnailRow:row]) {
+                [self activateAskPageThumbnailRow:row];
+                return;
+            }
             // picking a page of the document leaves Claude's page
             [self hideAskWorkPageAnimating:NO];
             if ([self interactionMode] == SKPresentationMode) {
@@ -615,6 +634,9 @@ static void SKRevealRowBelowTopInset(NSTableView *tableView, NSInteger row) {
 
 - (BOOL)tableView:(NSTableView *)tv commandSelectRow:(NSInteger)row {
     if ([tv isEqual:leftSideController.thumbnailTableView]) {
+        // no snapshot of a page of Claude's: the click is ignored
+        if ([self isAskPageThumbnailRow:row])
+            return YES;
         NSRect rect = [[[pdfView document] pageAtIndex:row] boundsForBox:kPDFDisplayBoxCropBox];
         
         rect.origin.y = NSMidY(rect) - 0.5 * SNAPSHOT_HEIGHT;
@@ -662,7 +684,11 @@ static void SKRevealRowBelowTopInset(NSTableView *tableView, NSInteger row) {
     NSSize thumbSize = NSZeroSize;
     CGFloat thumbHeight = 0.0, rowHeight = [tv rowHeight];
     if ([tv isEqual:leftSideController.thumbnailTableView]) {
-        thumbSize = [[thumbnails objectAtIndex:row] size];
+        // a row of Claude's is sized exactly as a document row with its thumbnail
+        if ([self isAskPageThumbnailRow:row])
+            thumbSize = [self sizeOfAskPageThumbnailAtRow:row];
+        else
+            thumbSize = [[thumbnails objectAtIndex:row] size];
         thumbHeight = thumbnailSize;
     } else if ([tv isEqual:rightSideController.snapshotTableView]) {
         thumbSize = [[(SKSnapshotWindowController *)[[rightSideController.snapshotArrayController arrangedObjects] objectAtIndex:row] thumbnail] size];
@@ -715,6 +741,9 @@ static void SKRevealRowBelowTopInset(NSTableView *tableView, NSInteger row) {
 - (void)tableView:(NSTableView *)tv copyRowsWithIndexes:(NSIndexSet *)rowIndexes {
     if ([tv isEqual:leftSideController.thumbnailTableView]) {
         NSUInteger idx = [rowIndexes firstIndex];
+        // a page of Claude's is not copied (rows of Claude's come last)
+        if ([rowIndexes count] && [self isAskPageThumbnailRow:(NSInteger)[rowIndexes lastIndex]])
+            return;
         if (idx != NSNotFound && [[pdfView document] isLocked] == NO) {
             PDFPage *page = [[pdfView document] pageAtIndex:idx];
             [page writeToClipboardForPageIndexes:nil];
@@ -755,6 +784,8 @@ static void SKRevealRowBelowTopInset(NSTableView *tableView, NSInteger row) {
 
 - (BOOL)tableView:(NSTableView *)tv canCopyRowsWithIndexes:(NSIndexSet *)rowIndexes {
     if ([tv isEqual:leftSideController.thumbnailTableView]) {
+        if ([rowIndexes count] && [self isAskPageThumbnailRow:(NSInteger)[rowIndexes lastIndex]])
+            return NO;
         return [rowIndexes count] > 0 && [[self pdfDocument] isLocked] == NO;
     } else if ([tv isEqual:leftSideController.findTableView] ||
          [tv isEqual:leftSideController.groupedFindTableView]) {
@@ -1181,7 +1212,7 @@ static void SKRevealRowBelowTopInset(NSTableView *tableView, NSInteger row) {
 
 - (void)copyPageURL:(id)sender {
     NSUInteger idx = [[sender representedObject] firstIndex];
-    if (idx != NSNotFound) {
+    if (idx != NSNotFound && [self isAskPageThumbnailRow:(NSInteger)idx] == NO) {
         PDFPage *page = [[pdfView document] pageAtIndex:idx];
         NSURL *skimURL = [page skimURL];
         if (skimURL != nil) {
@@ -1413,7 +1444,10 @@ static void SKRevealRowBelowTopInset(NSTableView *tableView, NSInteger row) {
         return;
     if ([menu isEqual:[leftSideController.thumbnailTableView menu]]) {
         NSInteger row = [leftSideController.thumbnailTableView clickedRow];
-        if (row != -1) {
+        if ([self isAskPageThumbnailRow:row]) {
+            // a row of Claude's: its own item, none of the document's
+            [self addItemsForAskPageThumbnailRow:row toMenu:menu];
+        } else if (row != -1) {
             item = [menu addItemWithTitle:NSLocalizedString(@"Copy", @"Menu item title") action:@selector(copyPage:) target:self];
             [item setRepresentedObject:[NSIndexSet indexSetWithIndex:row]];
             item = [menu addItemWithTitle:NSLocalizedString(@"Copy URL", @"Menu item title") action:@selector(copyPageURL:) target:self];
@@ -1918,6 +1952,8 @@ static void SKRevealRowBelowTopInset(NSTableView *tableView, NSInteger row) {
         else
             [menuItem setTitle:NSLocalizedString(@"Show Notes Pane", @"Menu item title")];
         return [self interactionMode] != SKPresentationMode;
+    } else if (action == @selector(saveAskPageFromThumbnailMenu:)) {
+        return [self validateSaveAskPageFromThumbnailMenuItem:menuItem];
     } else if (action == @selector(changeLeftSidePaneState:)) {
         [menuItem setState:(SKLeftSidePaneState)mwcFlags.leftSidePaneState != (SKLeftSidePaneState)[menuItem tag] ? NSControlStateValueOff : [self displaysFindPane] == NO ? NSControlStateValueOn : NSControlStateValueMixed];
         if ((SKLeftSidePaneState)[menuItem tag] == SKSidePaneStateAskPages)

@@ -248,6 +248,8 @@ static CGFloat fullScreenToolbarOffset = 0.0;
     [normalWindow setDelegate:nil];
     
     interactionMode = SKPresentationMode;
+    // no rows of Claude's in the presentation's contents (After the Last Page)
+    [self askPagesInteractionModeDidChange];
     
     NSScreen *screen = [normalWindow screen];
     if ([self presentationNotesDocument] && [self presentationNotesDocument] != [self document]) {
@@ -354,6 +356,8 @@ static CGFloat fullScreenToolbarOffset = 0.0;
     [presentationWindow makeFirstResponder:nil];
     
     interactionMode = SKNormalMode;
+    
+    [self askPagesInteractionModeDidChange];
     
     if (activity) {
         [[NSProcessInfo processInfo] endActivity:activity];

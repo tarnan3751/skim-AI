@@ -47,6 +47,7 @@
 #define PAGE_IMAGES_MODE_TAG_BASE 100
 #define WORK_PAGES_MODE_TAG_BASE  200
 #define READING_MODE_TAG_BASE     300
+#define PAGES_PLACEMENT_TAG_BASE  210
 // The status label never gets wider than this (or than Find's "Not found"),
 // so a long "Reading pp. 12–30…" truncates instead of squeezing the field.
 #define MAX_STATUS_WIDTH    160.0
@@ -180,6 +181,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 - (IBAction)selectPageImagesMode:(id)sender;
 - (IBAction)selectReadingMode:(id)sender;
 - (IBAction)selectWorkPagesMode:(id)sender;
+- (IBAction)selectPagesPlacement:(id)sender;
 - (IBAction)showAPIKeySheet:(id)sender;
 - (IBAction)newConversation:(id)sender;
 - (IBAction)copyAnswer:(id)sender;
@@ -450,6 +452,19 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
             [item setRepresentedObject:mode];
             [item setIndentationLevel:1];
             [item setToolTip:[modeInfo objectAtIndex:2]];
+        }
+        // where the pages are listed: tags 210 and 211
+        [menu addItem:[NSMenuItem separatorItem]];
+        [menu addItemWithTitle:NSLocalizedString(@"Claude’s Pages in the Contents Pane", @"Menu item title") action:NULL target:nil];
+        NSArray<NSArray *> *placements = @[
+            @[@(SKAskPagesPlacementTop), NSLocalizedString(@"At the Top", @"Menu item title"), NSLocalizedString(@"Claude’s pages are pinned above the thumbnails, in a tab of their own", @"Tool tip message")],
+            @[@(SKAskPagesPlacementAfterLastPage), NSLocalizedString(@"After the Last Page", @"Menu item title"), NSLocalizedString(@"Claude’s pages follow the document’s last page in the thumbnails, numbered on; the document itself is not changed", @"Tool tip message")]];
+        for (NSArray *placementInfo in placements) {
+            NSNumber *placement = [placementInfo objectAtIndex:0];
+            NSMenuItem *item = [menu addItemWithTitle:[placementInfo objectAtIndex:1] action:@selector(selectPagesPlacement:) target:self tag:PAGES_PLACEMENT_TAG_BASE + [placement integerValue]];
+            [item setRepresentedObject:placement];
+            [item setIndentationLevel:1];
+            [item setToolTip:[placementInfo objectAtIndex:2]];
         }
     }
     [menu addItem:[NSMenuItem separatorItem]];
@@ -1018,6 +1033,12 @@ static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
         [SKAskSettings setWorkPagesMode:(SKAskWorkPagesMode)[mode integerValue]];
 }
 
+- (IBAction)selectPagesPlacement:(id)sender {
+    id placement = [sender respondsToSelector:@selector(representedObject)] ? [sender representedObject] : nil;
+    if ([placement isKindOfClass:[NSNumber class]])
+        [SKAskSettings setPagesPlacement:(SKAskPagesPlacement)[placement integerValue]];
+}
+
 - (IBAction)selectModel:(id)sender {
     NSString *model = [self modelForMenuItem:sender];
     if (model)
@@ -1091,6 +1112,11 @@ static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
     } else if (action == @selector(selectWorkPagesMode:)) {
         id mode = [menuItem representedObject];
         BOOL isCurrent = [mode isKindOfClass:[NSNumber class]] && [mode integerValue] == (NSInteger)[SKAskSettings workPagesMode];
+        [menuItem setState:isCurrent ? NSControlStateValueOn : NSControlStateValueOff];
+        return YES;
+    } else if (action == @selector(selectPagesPlacement:)) {
+        id placement = [menuItem representedObject];
+        BOOL isCurrent = [placement isKindOfClass:[NSNumber class]] && [placement integerValue] == (NSInteger)[SKAskSettings pagesPlacement];
         [menuItem setState:isCurrent ? NSControlStateValueOn : NSControlStateValueOff];
         return YES;
     } else if (action == @selector(selectModel:)) {

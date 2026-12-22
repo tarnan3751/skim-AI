@@ -38,6 +38,11 @@
 static NSString * const SKThumbnailImageColumnIdentifier = @"image";
 static NSString * const SKThumbnailPageColumnIdentifier = @"page";
 static NSString * const SKAskPageCellIdentifier = @"SKAskPageCell";
+// Claude's rows in the thumbnail table itself (After the Last Page): their
+// own reuse identifiers, so a view that shows a spinner, a tool tip or no
+// mark is never handed to a document row
+static NSString * const SKAskPageThumbnailCellIdentifier = @"SKAskPageThumbnailCell";
+static NSString * const SKAskPageNumberCellIdentifier = @"SKAskPageNumberCell";
 
 // Identifiers the self-test finds the views by
 static NSString * const SKAskPagesTableIdentifier = @"SKAskPagesTable";
@@ -72,21 +77,24 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 
 // What a row shows, in the shape the thumbnail table's cell views are bound
 // to (objectValue.image, objectValue.label, as an SKThumbnail): the number
-// column stays empty for Claude's pages.
+// column stays empty in the pinned list, and holds the number that follows
+// the document's in the thumbnail table.
 @interface SKAskPageRowItem : NSObject
 @property (nonatomic, strong) NSImage *image;
 @property (nonatomic, copy) NSString *label;
+@property (nonatomic, strong) SKAskWorkPage *page;
 @end
 
 @implementation SKAskPageRowItem
-@synthesize image, label;
+@synthesize image, label, page;
 @end
 
 #pragma mark -
 
 // The thumbnail table's own image cell view (thumbnail, shadow, colour
 // filters, sizing), with the title in one line under it. The spinner and the
-// warning sit on the middle of the thumbnail.
+// warning sit on the middle of the thumbnail. Without a title font there is
+// no title: the cell is the thumbnail alone, as in a document row.
 @interface SKAskPageCellView : NSTableCellView
 - (instancetype)initWithFrame:(NSRect)frameRect thumbnailCellView:(NSTableCellView *)thumbnailCellView titleFont:(NSFont *)titleFont;
 @property (nonatomic, readonly) NSTableCellView *thumbnailCellView;
@@ -106,7 +114,7 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         [self addSubview:thumbnailCellView];
         [self setImageView:[thumbnailCellView imageView]];
 
-        NSTextField *titleField = [NSTextField labelWithString:@""];
+        NSTextField *titleField = titleFont ? [NSTextField labelWithString:@""] : nil;
         [titleField setTranslatesAutoresizingMaskIntoConstraints:NO];
         [titleField setFont:titleFont];
         [titleField setTextColor:[NSColor secondaryLabelColor]];
@@ -117,8 +125,10 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         [titleField setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         [titleField setContentHuggingPriority:480.0 forOrientation:NSLayoutConstraintOrientationVertical];
         [titleField setContentCompressionResistancePriority:480.0 forOrientation:NSLayoutConstraintOrientationVertical];
-        [self addSubview:titleField];
-        [self setTextField:titleField];
+        if (titleField) {
+            [self addSubview:titleField];
+            [self setTextField:titleField];
+        }
 
         spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0.0, 0.0, 16.0, 16.0)];
         [spinner setTranslatesAutoresizingMaskIntoConstraints:NO];
@@ -135,14 +145,19 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         [warningView setHidden:YES];
         [self addSubview:warningView];
 
+        if (titleField) {
+            [NSLayoutConstraint activateConstraints:@[
+                [[titleField topAnchor] constraintEqualToAnchor:[thumbnailCellView bottomAnchor] constant:TITLE_SPACING],
+                [[titleField leadingAnchor] constraintEqualToAnchor:[self leadingAnchor] constant:TITLE_INSET],
+                [[self trailingAnchor] constraintEqualToAnchor:[titleField trailingAnchor] constant:TITLE_INSET],
+                [[self bottomAnchor] constraintEqualToAnchor:[titleField bottomAnchor] constant:TITLE_BOTTOM_MARGIN]]];
+        } else {
+            [[[self bottomAnchor] constraintEqualToAnchor:[thumbnailCellView bottomAnchor]] setActive:YES];
+        }
         [NSLayoutConstraint activateConstraints:@[
             [[thumbnailCellView topAnchor] constraintEqualToAnchor:[self topAnchor]],
             [[thumbnailCellView leadingAnchor] constraintEqualToAnchor:[self leadingAnchor]],
             [[self trailingAnchor] constraintEqualToAnchor:[thumbnailCellView trailingAnchor]],
-            [[titleField topAnchor] constraintEqualToAnchor:[thumbnailCellView bottomAnchor] constant:TITLE_SPACING],
-            [[titleField leadingAnchor] constraintEqualToAnchor:[self leadingAnchor] constant:TITLE_INSET],
-            [[self trailingAnchor] constraintEqualToAnchor:[titleField trailingAnchor] constant:TITLE_INSET],
-            [[self bottomAnchor] constraintEqualToAnchor:[titleField bottomAnchor] constant:TITLE_BOTTOM_MARGIN],
             [[spinner centerXAnchor] constraintEqualToAnchor:[thumbnailCellView centerXAnchor]],
             [[spinner centerYAnchor] constraintEqualToAnchor:[thumbnailCellView centerYAnchor]],
             [[warningView centerXAnchor] constraintEqualToAnchor:[thumbnailCellView centerXAnchor]],
@@ -164,8 +179,13 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
     [thumbnailCellView setBackgroundStyle:backgroundStyle];
 }
 
-// Nothing in a row is clickable on its own: clicks go to the table.
+// Nothing in a row is clickable on its own: clicks go to the table. In the
+// pinned list the table takes them itself (SKAskPagesTableView); in the
+// thumbnail table the cell is the view under the mouse, so its tool tip (the
+// title) shows, and passes the clicks on to the table like a document row's.
 - (NSView *)hitTest:(NSPoint)point {
+    if ([self textField] == nil && [super hitTest:point] != nil)
+        return self;
     return nil;
 }
 
@@ -239,8 +259,11 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
     SKAskPagesTableView *tableView;
     __weak NSTableView *templateTableView;
     NSArray<SKAskWorkPage *> *pages;
-    // thumbnails by page (identity), dropped when the page changes or goes
+    // thumbnails by page (identity), dropped when the page changes or goes,
+    // and all of them when the size or the screen scale they were drawn at changes
     NSMapTable<SKAskWorkPage *, NSImage *> *thumbnails;
+    CGFloat thumbnailsCacheSize;
+    CGFloat thumbnailsScale;
     // the pages whose beingReplaced is observed (the rows' spinners)
     NSMutableArray<SKAskWorkPage *> *observedPages;
     NSFont *titleFont;
@@ -279,12 +302,15 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         // The columns of the thumbnail table: the thumbnail, then the page
         // number column (empty here), as wide as there.
         tableView = [[SKAskPagesTableView alloc] initWithFrame:frame];
-        // as the nib's tables: it follows the clip view's width, so the
-        // first column (the thumbnail) takes the width the page column leaves
+        // As the nib's tables, it follows the clip view's width; its columns
+        // do not: they are only ever the thumbnail table's widths
+        // (-updateColumnsFromTemplate). Resized with our own clip view, the
+        // thumbnail column was wider than the document's when the two lists
+        // showed different scrollers, and the thumbnails were out of line.
         [tableView setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
         NSTableColumn *imageColumn = [[NSTableColumn alloc] initWithIdentifier:SKThumbnailImageColumnIdentifier];
         [imageColumn setEditable:NO];
-        [imageColumn setResizingMask:NSTableColumnAutoresizingMask];
+        [imageColumn setResizingMask:NSTableColumnNoResizing];
         [tableView addTableColumn:imageColumn];
         NSTableColumn *pageColumn = [[NSTableColumn alloc] initWithIdentifier:SKThumbnailPageColumnIdentifier];
         [pageColumn setEditable:NO];
@@ -292,7 +318,7 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         [pageColumn setWidth:0.0];
         [tableView addTableColumn:pageColumn];
         [tableView setHeaderView:nil];
-        [tableView setColumnAutoresizingStyle:NSTableViewFirstColumnOnlyAutoresizingStyle];
+        [tableView setColumnAutoresizingStyle:NSTableViewNoColumnAutoresizing];
         [tableView setAllowsColumnReordering:NO];
         [tableView setAllowsColumnResizing:NO];
         [tableView setAllowsMultipleSelection:NO];
@@ -303,7 +329,6 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
             [tableView setBackgroundColor:[aTemplateTableView backgroundColor]];
             [tableView setIntercellSpacing:[aTemplateTableView intercellSpacing]];
             [tableView setRowHeight:[aTemplateTableView rowHeight]];
-            [tableView setColumnAutoresizingStyle:[aTemplateTableView columnAutoresizingStyle]];
             if (@available(macOS 11.0, *))
                 [tableView setStyle:[aTemplateTableView style]];
             [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(templateColumnDidResize:) name:NSTableViewColumnDidResizeNotification object:aTemplateTableView];
@@ -404,6 +429,9 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
             updatingSelection = YES;
             [tableView reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:row] columnIndexes:[NSIndexSet indexSetWithIndex:0]];
             updatingSelection = NO;
+            // the same spinner on the page's row in the thumbnail table (After the Last Page)
+            if ([delegate respondsToSelector:@selector(askPagesListController:pageDidChangeStatus:)])
+                [delegate askPagesListController:self pageDidChangeStatus:[pages objectAtIndex:row]];
         }
     } else {
         [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
@@ -568,22 +596,21 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         contentHeightDidChangeHandler();
 }
 
-// Scrolls only as far as needed for the row to show whole, with its top at
-// the top when it has to move up (the first row under its padding, as at
-// rest).
+// A row that shows whole stays where it is. Otherwise its top goes to the
+// top (the first row under its padding, as at rest), never its bottom to the
+// bottom, which left a cut sliver of the row above it at the top; the clip
+// view's constraint then puts the last rows at the end of the list, over the
+// padding below them.
 - (void)revealRow:(NSInteger)row {
     if (row < 0 || row >= [tableView numberOfRows])
         return;
     NSClipView *clipView = [scrollView contentView];
     NSRect visible = [clipView bounds];
     NSRect rowRect = [tableView rectOfRow:row];
-    NSPoint origin = visible.origin;
-    if (NSMinY(rowRect) < NSMinY(visible) || NSHeight(rowRect) >= NSHeight(visible))
-        origin.y = row == 0 ? 0.0 : NSMinY(rowRect);
-    else if (NSMaxY(rowRect) > NSMaxY(visible))
-        origin.y = NSMaxY(rowRect) - NSHeight(visible);
-    visible.origin = origin;
-    origin = [clipView constrainBoundsRect:visible].origin;
+    if (NSMinY(rowRect) >= NSMinY(visible) && NSMaxY(rowRect) <= NSMaxY(visible))
+        return;
+    visible.origin.y = row == 0 ? 0.0 : NSMinY(rowRect);
+    NSPoint origin = [clipView constrainBoundsRect:visible].origin;
     if (NSEqualPoints(origin, [clipView bounds].origin) == NO) {
         [clipView scrollToPoint:origin];
         [scrollView reflectScrolledClipView:clipView];
@@ -712,16 +739,27 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 // that failed) shows a blank page of that shape, like Skim's placeholders.
 // Synchronous: a replaced page's row has its new image before it is drawn.
 - (NSImage *)thumbnailForPage:(SKAskWorkPage *)page {
-    NSImage *image = [thumbnails objectForKey:page];
-    if (image)
-        return image;
-
+    if (page == nil)
+        return nil;
     CGFloat size = CACHE_SIZE_FOR_SIZE([self thumbnailSize]);
+    // the screen of this list, or of the thumbnail table when this list is
+    // not shown (After the Last Page)
     CGFloat scale = [[tableView window] backingScaleFactor];
+    if (scale <= 0.0)
+        scale = [[templateTableView window] backingScaleFactor];
     if (scale <= 0.0)
         scale = [[NSScreen mainScreen] backingScaleFactor];
     if (scale <= 0.0)
         scale = 2.0;
+    if (fabs(size - thumbnailsCacheSize) > 0.01 || fabs(scale - thumbnailsScale) > 0.01) {
+        [thumbnails removeAllObjects];
+        thumbnailsCacheSize = size;
+        thumbnailsScale = scale;
+    }
+
+    NSImage *image = [thumbnails objectForKey:page];
+    if (image)
+        return image;
 
     PDFDocument *document = nil;
     PDFPage *pdfPage = nil;
@@ -755,7 +793,57 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
     SKAskPageRowItem *item = [[SKAskPageRowItem alloc] init];
     [item setImage:[self thumbnailForPage:page]];
     [item setLabel:@""];
+    [item setPage:page];
     return item;
+}
+
+#pragma mark Rows in the thumbnail table
+
+- (id)thumbnailRowObjectForPage:(SKAskWorkPage *)page label:(NSString *)label {
+    SKAskPageRowItem *item = [self itemForPage:page];
+    [item setLabel:label ?: @""];
+    return item;
+}
+
+// Made by the thumbnail table from its own nib prototypes, as for a document
+// row, then given an identifier of their own: the table keeps them for
+// Claude's rows only.
+- (NSView *)thumbnailTableView:(NSTableView *)tv viewForPage:(SKAskWorkPage *)page rowObject:(id)rowObject tableColumn:(NSTableColumn *)tableColumn owner:(id)owner {
+    if (tv == nil || page == nil)
+        return nil;
+    NSString *title = [page title] ?: @"";
+
+    if ([[tableColumn identifier] isEqualToString:SKThumbnailPageColumnIdentifier]) {
+        NSTableCellView *view = [tv makeViewWithIdentifier:SKAskPageNumberCellIdentifier owner:owner];
+        if (view == nil) {
+            view = [tv makeViewWithIdentifier:SKThumbnailPageColumnIdentifier owner:owner];
+            if ([view isKindOfClass:[NSTableCellView class]] == NO)
+                return nil;
+            [view setIdentifier:SKAskPageNumberCellIdentifier];
+        }
+        [view setObjectValue:rowObject];
+        // the mark (Skim's marked page) is the document's alone
+        [[view imageView] setObjectValue:nil];
+        [view setToolTip:title];
+        [[view textField] setToolTip:title];
+        return view;
+    }
+
+    SKAskPageCellView *view = [tv makeViewWithIdentifier:SKAskPageThumbnailCellIdentifier owner:owner];
+    if ([view isKindOfClass:[SKAskPageCellView class]] == NO) {
+        NSView *thumbnailCellView = [tv makeViewWithIdentifier:SKThumbnailImageColumnIdentifier owner:owner];
+        if ([thumbnailCellView isKindOfClass:[NSTableCellView class]] == NO)
+            return nil;
+        [thumbnailCellView setIdentifier:SKThumbnailImageColumnIdentifier];
+        view = [[SKAskPageCellView alloc] initWithFrame:NSMakeRect(0.0, 0.0, [tableColumn width], [tv rowHeight]) thumbnailCellView:(NSTableCellView *)thumbnailCellView titleFont:nil];
+        [view setIdentifier:SKAskPageThumbnailCellIdentifier];
+    }
+    [self updateStatusOfCellView:view forPage:page];
+    [view setObjectValue:rowObject];
+    if ([rowObject isKindOfClass:[SKAskPageRowItem class]])
+        [[view imageView] setImage:[(SKAskPageRowItem *)rowObject image]];
+    [view setToolTip:title];
+    return view;
 }
 
 // A cell view of the thumbnail table, made by it from its own nib prototype
@@ -815,12 +903,17 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         view = [[SKAskPageCellView alloc] initWithFrame:NSMakeRect(0.0, 0.0, [tableColumn width], [tv rowHeight]) thumbnailCellView:thumbnailCellView titleFont:titleFont];
         [view setIdentifier:SKAskPageCellIdentifier];
     }
-    SKAskWorkPageState state = [page state];
     [view setObjectValue:item];
     // also directly: a cell made by hand has no binding
     [[view imageView] setImage:[item image]];
     [[view textField] setStringValue:[page title]];
     [[view textField] setToolTip:[page title]];
+    [self updateStatusOfCellView:view forPage:page];
+    return view;
+}
+
+- (void)updateStatusOfCellView:(SKAskPageCellView *)view forPage:(SKAskWorkPage *)page {
+    SKAskWorkPageState state = [page state];
     [[view warningView] setHidden:state != SKAskWorkPageStateFailed];
     // also while a new version is written: the row keeps its thumbnail and stays openable
     BOOL busy = state == SKAskWorkPageStatePending || [page isBeingReplaced];
@@ -829,7 +922,6 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         [[view spinner] startAnimation:nil];
     else
         [[view spinner] stopAnimation:nil];
-    return view;
 }
 
 // the thumbnail table's row view, with its rounded selection

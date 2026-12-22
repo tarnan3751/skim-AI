@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#include <stdlib.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -31,6 +32,45 @@ typedef NS_ENUM(NSInteger, SKAskWorkPagesMode) {
     SKAskWorkPagesModePagesOnly        // (3) no chat: every reply is one page (ROUND9.md); without a typesetter it behaves as Automatic
 };
 extern NSString * const SKAskWorkPagesModeKey;          // @"SKAskWorkPagesMode"
+
+/// Where Claude's pages are listed in the contents pane.
+typedef NS_ENUM(NSInteger, SKAskPagesPlacement) {
+    SKAskPagesPlacementTop = 0,          // pinned above the thumbnails, in a tab of their own
+    SKAskPagesPlacementAfterLastPage = 1 // rows of the thumbnail list after the document's last page, numbered on
+};
+extern NSString * const SKAskPagesPlacementKey;         // NSNumber in user defaults, @"SKAskPagesPlacement"
+
+/// The placement a user defaults value stands for: Top unless it is the
+/// number of After the Last Page. Pure, for +pagesPlacement and the tests.
+static inline SKAskPagesPlacement SKAskPagesPlacementForDefaultsValue(id _Nullable value) {
+    NSInteger placement = [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : SKAskPagesPlacementTop;
+    return placement == SKAskPagesPlacementAfterLastPage ? SKAskPagesPlacementAfterLastPage : SKAskPagesPlacementTop;
+}
+
+/// The page numbers shown for `count` of Claude's pages after the document's
+/// last page: k+1, k+2, ... when the last page's displayed label is a plain
+/// integer k (ASCII digits only), otherwise pageCount+1, pageCount+2, ...
+/// Pure, for the contents pane and the tests.
+static inline NSArray<NSString *> *SKAskPagesNumberLabels(NSString * _Nullable lastPageLabel, NSUInteger pageCount, NSUInteger count) {
+    unsigned long long first = (unsigned long long)pageCount;
+    NSUInteger length = [lastPageLabel length];
+    // at most 18 digits, so k plus any count of pages cannot overflow
+    if (length > 0 && length <= 18) {
+        BOOL digitsOnly = YES;
+        NSUInteger i;
+        for (i = 0; i < length && digitsOnly; i++) {
+            unichar c = [lastPageLabel characterAtIndex:i];
+            digitsOnly = c >= '0' && c <= '9';
+        }
+        if (digitsOnly)
+            first = strtoull([lastPageLabel UTF8String], NULL, 10);
+    }
+    NSMutableArray<NSString *> *labels = [NSMutableArray arrayWithCapacity:count];
+    NSUInteger i;
+    for (i = 0; i < count; i++)
+        [labels addObject:[NSString stringWithFormat:@"%llu", first + 1 + (unsigned long long)i]];
+    return labels;
+}
 
 /// How much of the document Claude can get beyond the retrieved passages.
 typedef NS_ENUM(NSInteger, SKAskReadingMode) {
@@ -79,6 +119,11 @@ extern NSNotificationName const SKAskAPIKeyDidChangeNotification;
 /// Automatic when unset or out of range.
 + (SKAskWorkPagesMode)workPagesMode;
 + (void)setWorkPagesMode:(SKAskWorkPagesMode)mode;
+
+/// At the Top when unset or out of range. Observe it with KVO on
+/// NSUserDefaults (SKAskPagesPlacementKey).
++ (SKAskPagesPlacement)pagesPlacement;
++ (void)setPagesPlacement:(SKAskPagesPlacement)placement;
 
 + (double)answerHeightFraction;                         // default when unset; always clamped
 + (void)setAnswerHeightFraction:(double)fraction;       // clamped; pass 0 to go back to the default
