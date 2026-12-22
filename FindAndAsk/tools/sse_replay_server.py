@@ -278,8 +278,11 @@ PAGE_PROMPT_MARKERS = ("skim_page", "```mermaid", "```dot", "```vega-lite", "```
 # absent otherwise; and the sentence about page references that the page
 # instructions of the other modes gain. EMPTY = not pinned yet (the final
 # text comes from the lead): the checks are then skipped and say so.
-PAGES_ONLY_MARKERS = ()
-PAGE_REFERENCE_MARKERS = ()
+# Pinned from +[SKAskRequestBuilder workPagesPromptParagraphForMode:] and
+# +pageReferencesSentence (round 9, commit 1f6f117)
+PAGES_ONLY_MARKERS = ("Pages only: the reader has turned the chat off", "Text outside the section is never shown.",
+                      "well-edited handout", "A new question gets a new page")
+PAGE_REFERENCE_MARKERS = ("give the page it comes from as (p. 12)",)
 
 
 def system_text(body):

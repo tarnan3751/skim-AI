@@ -63,7 +63,9 @@
     NSMenu *menu = [NSMenu menu];
     [menu addItemWithTitle:NSLocalizedString(@"Ignore Case", @"Menu item title") action:@selector(toggleCaseInsensitiveFind:) target:self];
     [findField setSearchMenuTemplate:menu];
-    [findField setPlaceholderString:NSLocalizedString(@"Find", @"placeholder")];
+    // the same word as the Find and Ask bar's field; VoiceOver still says Find
+    [findField setPlaceholderString:NSLocalizedString(@"Inquire", @"placeholder")];
+    [findField setAccessibilityLabel:NSLocalizedString(@"Find", @"Accessibility description")];
 
     [navigationButton setHelp:NSLocalizedString(@"Find previous", @"Tool tip message") forSegment:0];
     [navigationButton setHelp:NSLocalizedString(@"Find next", @"Tool tip message") forSegment:1];

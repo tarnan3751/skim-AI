@@ -5,30 +5,32 @@
 //  Part of the Find and Ask addition to Skim. Distributed under the same
 //  BSD license as Skim; see the LICENSE file.
 //
-//  Shows one work page over the PDF, inside the main window: a slim header
-//  (title, "Save as PDF…", close) above the typeset page in a PDF view
-//  (continuous, scaled to the width, text selectable), or, for a page that
-//  could not be typeset, its source as text. Its owner pins its left, right
-//  and bottom edges to the PDF area with required constraints and keeps its
-//  top below the title bar and the bars over the PDF; nothing in it has an
-//  intrinsic size above priority 480, so it can never resize the window.
+//  Shows one work page over the PDF, inside the main window, the way the
+//  document shows its pages: no chrome of its own, the typeset sheet in a PDF
+//  view on the document view's ground, with its page breaks and shadow, at
+//  its zoom (-matchDocumentView:), text selectable; for a page still being
+//  typeset a quiet spinner, for one that could not be typeset its source as
+//  text, both on that ground. Its owner pins its left, right and bottom edges
+//  to the PDF area with required constraints and keeps its top below the
+//  title bar and the bars over the PDF; nothing in it has an intrinsic size
+//  above priority 480 and nothing can go below a height of 0, so it can
+//  never resize the window.
 //
 //  Identifiers for the self-test: SKAskPageOverlay (this view),
-//  SKAskPageOverlayTitle, SKAskPageOverlayPDFView, SKAskPageOverlayTextView,
-//  SKAskPageOverlayCloseButton.
+//  SKAskPageOverlayPDFView, SKAskPageOverlayTextView.
 //
-//  Writes nothing anywhere, except the file the reader picks in the save
-//  panel of "Save as PDF…".
+//  Writes nothing anywhere.
 //
 
 #import <Cocoa/Cocoa.h>
+#import <Quartz/Quartz.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
 @class SKAskPageOverlayView, SKAskWorkPage;
 
 @protocol SKAskPageOverlayViewDelegate <NSObject>
-/// The close button, or Esc with the focus in the overlay.
+/// Esc with the focus in the overlay.
 - (void)askPageOverlayViewDidClose:(SKAskPageOverlayView *)overlayView;
 /// A click on a page reference such as (p. 12): the zero-based index of a
 /// page of the document, always below documentPageCount.
@@ -51,6 +53,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// Pages of the document the page's references (workPage.pageLinks) may go
 /// to; a reference to any other page is plain text: no cursor, no click.
 @property (nonatomic) NSUInteger documentPageCount;
+
+/// The document's PDF view's ground, page breaks, interpolation and zoom
+/// (auto-scaling, or its scale factor), for the page to look like a page of
+/// the document. Call when showing a page and when the document's zoom changes.
+- (void)matchDocumentView:(PDFView *)documentView;
+
+/// The PDF view the typeset page is shown in.
+@property (nonatomic, readonly) PDFView *pageView;
 
 /// What should have the focus while the overlay shows.
 @property (nonatomic, readonly) NSView *preferredFirstResponder;

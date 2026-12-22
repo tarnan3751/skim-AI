@@ -113,6 +113,7 @@ static CGFloat fullScreenToolbarOffset = 0.0;
     [self setLeftSidePaneState:SKSidePaneStateThumbnail];
     [sideWindow makeFirstResponder:leftSideController.thumbnailTableView];
     [sideWindow attachToWindow:[self window]];
+    [self revealCurrentPageInLeftSidePane];
 }
 
 - (void)hideSideWindow {

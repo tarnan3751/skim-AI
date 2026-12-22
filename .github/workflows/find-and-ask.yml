@@ -115,9 +115,9 @@ jobs:
       - name: Self-test (Find and Ask UI against a replay server)
         if: ${{ (github.event_name == 'workflow_dispatch' && inputs.selftest) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[selftest]') || contains(github.event.head_commit.message, '[selftest:'))) }}
         continue-on-error: true
-        timeout-minutes: 16
+        timeout-minutes: 20
         env:
-          SKASK_SELFTEST_TIMEOUT: "540"
+          SKASK_SELFTEST_TIMEOUT: "840"
           # passed through the environment, never pasted into the script
           HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |

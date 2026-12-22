@@ -65,10 +65,8 @@
 
 #define SKThumbnailTableIdentifier @"SKThumbnailTable"
 
-// The pinned section of Claude's pages: at most this share of the pane, then
-// it scrolls on its own; its height is wished for below 490 (the bar's) and
-// 500 (the window holding its size).
-#define ASK_PAGES_SECTION_MAX_FRACTION 0.45
+// The pinned section of Claude's pages: its height is wished for below 490
+// (the bar's) and 500 (the window holding its size).
 #define ASK_PAGES_SECTION_HEIGHT_PRIORITY 480.0
 
 @implementation SKLeftSideViewController
@@ -184,6 +182,9 @@
     askPagesSectionHeightConstraint = [[sectionView heightAnchor] constraintEqualToConstant:0.0];
     [askPagesSectionHeightConstraint setPriority:ASK_PAGES_SECTION_HEIGHT_PRIORITY];
     [askPagesSectionHeightConstraint setActive:YES];
+    // the share of the pane the section may take follows the pane's height
+    [sideView setPostsFrameChangedNotifications:YES];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sideViewFrameDidChange:) name:NSViewFrameDidChangeNotification object:sideView];
 }
 
 - (BOOL)showsAskPagesSegment {
@@ -252,8 +253,10 @@
             [[sectionView leadingAnchor] constraintEqualToAnchor:[thumbnailScrollView leadingAnchor]],
             [[thumbnailScrollView trailingAnchor] constraintEqualToAnchor:[sectionView trailingAnchor]],
             [[sectionView topAnchor] constraintEqualToAnchor:[topBar bottomAnchor]],
-            [[sectionView heightAnchor] constraintLessThanOrEqualToAnchor:[sideView heightAnchor] multiplier:ASK_PAGES_SECTION_MAX_FRACTION]];
+            // never past the bottom of the pane, which it may fill
+            [[sideView bottomAnchor] constraintGreaterThanOrEqualToAnchor:[sectionView bottomAnchor]]];
         [NSLayoutConstraint activateConstraints:askPagesSectionConstraints];
+        [askPagesListController updateColumnsFromTemplate];
         [self updateAskPagesSectionHeight];
         // its real height, before the thumbnails' inset is taken from it
         [containerView layoutSubtreeIfNeeded];
@@ -265,9 +268,25 @@
     [self updateThumbnailInsetForAskPagesSection];
 }
 
+// The reader's rule: no more of Claude's rows at a time than the document
+// has pages, whole, with the hairline and the thumbnails under them. More
+// than the pane can show: the whole pane under the top bar, scrolling, with
+// no hairline and no sliver of thumbnails (they are one tab away). The
+// required constraint keeps it inside the pane if the pane shrinks first.
 - (void)updateAskPagesSectionHeight {
-    CGFloat contentHeight = [askPagesListController contentHeight];
-    [askPagesSectionHeightConstraint setConstant:contentHeight > 0.0 ? contentHeight + SKAskPagesSectionHairlineHeight : 0.0];
+    NSRect topBarRect = [sideView convertRect:[topBar bounds] fromView:topBar];
+    CGFloat available = [sideView isFlipped] ? NSHeight([sideView bounds]) - NSMaxY(topBarRect) : NSMinY(topBarRect) - NSMinY([sideView bounds]);
+    available = fmax(0.0, floor(available));
+    CGFloat rowsHeight = [askPagesListController preferredHeightWithMaximumHeight:fmax(0.0, available - SKAskPagesSectionHairlineHeight)];
+    BOOL fillsPane = rowsHeight > 0.0 && rowsHeight + SKAskPagesSectionHairlineHeight >= available - 0.5;
+    [askPagesListController setShowsHairline:fillsPane == NO];
+    CGFloat height = rowsHeight <= 0.0 ? 0.0 : fillsPane ? available : rowsHeight + SKAskPagesSectionHairlineHeight;
+    [askPagesSectionHeightConstraint setConstant:height];
+}
+
+- (void)sideViewFrameDidChange:(NSNotification *)notification {
+    if ([[askPagesListController sectionView] superview])
+        [self scheduleAskPagesSectionUpdate];
 }
 
 // The list reports changes from inside layout passes; constraints and insets

@@ -89,3 +89,18 @@ SKASK_TEST(error_headers_and_long_messages) {
     SKAskAssertEqualInt([[SKAskErrors errorForHTTPStatus:409 body:nil headers:nil] code], SKAskErrorAPI);
     SKAskAssertTrue([[[SKAskErrors errorForHTTPStatus:404 body:SKAskErrorBody(@"not_found_error", nil)] localizedRecoverySuggestion] rangeOfString:@"model"].location != NSNotFound);
 }
+
+SKASK_TEST(error_page_failed_code) {
+    // the code the bar keys its short status text on: appended, earlier values unchanged
+    SKAskAssertEqualInt(SKAskErrorMissingAPIKey, 1);
+    SKAskAssertEqualInt(SKAskErrorCancelled, 8);
+    SKAskAssertEqualInt(SKAskErrorPageFailed, 9);
+    NSError *underlying = [NSError errorWithDomain:@"SKAskPageTypesetterErrorDomain" code:3 userInfo:nil];
+    NSError *pageFailed = [SKAskErrors errorWithCode:SKAskErrorPageFailed description:@"The page “Tides” could not be made." suggestion:@"Ask again, perhaps for a simpler page." underlyingError:underlying];
+    SKAskAssertEqualObjects([pageFailed domain], SKAskErrorDomain);
+    SKAskAssertEqualInt([pageFailed code], SKAskErrorPageFailed);
+    SKAskAssertEqualObjects([[pageFailed userInfo] objectForKey:NSUnderlyingErrorKey], underlying);
+    SKAskAssertEqualObjects([pageFailed localizedRecoverySuggestion], @"Ask again, perhaps for a simpler page.");
+    // typesetting is not a request: never retried
+    SKAskAssertTrue(SKAskDelay(1, pageFailed, NO) < 0.0);
+}

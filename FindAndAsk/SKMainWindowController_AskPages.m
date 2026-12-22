@@ -16,8 +16,9 @@
 #import "SKAskWorkPage.h"
 #import "NSView_SKExtensions.h"
 #import "NSWindow_SKExtensions.h"
+#import "PDFPage_SKExtensions.h"
 
-#define OVERLAY_FADE_DURATION 0.25
+#define MAX_FILE_NAME_LENGTH 100
 // how soon a page that is ready to open by itself tries again while a mouse button is down
 #define AUTO_OPEN_RETRY_DELAY 0.2
 // Keeps the overlay's top below the title bar and the bars over the PDF:
@@ -154,8 +155,13 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
         askPageOverlay = [[SKAskPageOverlayView alloc] initWithFrame:[[pdfSplitViewController view] frame]];
         [askPageOverlay setTranslatesAutoresizingMaskIntoConstraints:NO];
         [askPageOverlay setDelegate:self];
+        // the page keeps the document's zoom when the reader changes it
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleAskPageDocumentScaleChangedNotification:) name:PDFViewScaleChangedNotification object:pdfView];
     }
     [askPageOverlay setDocumentPageCount:[[pdfView document] pageCount]];
+    // the document's ground, page breaks and zoom, set before the page so it
+    // is laid out once, at the document's scale
+    [askPageOverlay matchDocumentView:pdfView];
     [askPageOverlay setPage:page];
 
     if ([askPageOverlay superview] == nil) {
@@ -167,13 +173,7 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
         else if ([findController isViewLoaded] && [[findController view] superview] == hostView)
             barView = [findController view];
 
-        if ([NSView shouldShowFadeAnimation] && [self mayAnimateAroundBar]) {
-            CATransition *transition = [CATransition animation];
-            [transition setDuration:OVERLAY_FADE_DURATION];
-            [transition setTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionDefault]];
-            [[hostView layer] addAnimation:transition forKey:@"askPageOverlay"];
-        }
-
+        // no fade: as immediate as going from one document page to another
         [askPageOverlay setFrame:[pdfArea frame]];
         // under the bars, whose answer panel and buttons stay on top and usable
         if (barView)
@@ -202,9 +202,61 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
     if (takingFocus || focusIsOnDocument)
         [window makeFirstResponder:[askPageOverlay preferredFirstResponder]];
 
+    // one selection across both lists: Claude's row, not the document's thumbnail
+    [self setDocumentThumbnailSelectionShown:NO];
     [leftSideController.askPagesListController selectPage:page];
     if ([self leftSidePaneIsOpen])
         [self showAskPagesTabUnlessSearching];
+}
+
+// While one of Claude's pages is shown no document thumbnail is selected;
+// back on the document, the thumbnail of its current page is, as always.
+// The thumbnail table normally forbids an empty selection, so it is allowed
+// only while a page of Claude's is shown.
+- (void)setDocumentThumbnailSelectionShown:(BOOL)shown {
+    SKTableView *thumbnailTableView = leftSideController.thumbnailTableView;
+    if (thumbnailTableView == nil)
+        return;
+    mwcFlags.updatingThumbnailSelection = 1;
+    if (shown) {
+        [thumbnailTableView setAllowsEmptySelection:NO];
+        PDFPage *currentPage = [pdfView currentPage];
+        NSUInteger pageIndex = currentPage ? [currentPage pageIndex] : NSNotFound;
+        if (pageIndex != NSNotFound && (NSInteger)pageIndex < [thumbnailTableView numberOfRows])
+            [thumbnailTableView selectRowIndexes:[NSIndexSet indexSetWithIndex:pageIndex] byExtendingSelection:NO];
+    } else {
+        [thumbnailTableView setAllowsEmptySelection:YES];
+        [thumbnailTableView deselectAll:nil];
+    }
+    mwcFlags.updatingThumbnailSelection = 0;
+}
+
+- (void)handleAskPageDocumentScaleChangedNotification:(NSNotification *)notification {
+    if ([askPageOverlay superview])
+        [askPageOverlay matchDocumentView:pdfView];
+}
+
+// The thumbnails' proportions and the reader's rule for how many of Claude's
+// rows show at a time both come from the document.
+- (void)updateAskPagesDocumentMetrics {
+    SKAskPagesListController *listController = leftSideController.askPagesListController;
+    PDFDocument *document = [pdfView document];
+    if (listController == nil || document == nil || [document isLocked])
+        return;
+    [listController setMaximumVisibleRows:[document pageCount]];
+    if ([document pageCount] > 0) {
+        PDFPage *firstPage = [document pageAtIndex:0];
+        NSSize size = [firstPage boundsForBox:[pdfView displayBox]].size;
+        if (([firstPage rotation] % 180) == 90)
+            size = NSMakeSize(size.height, size.width);
+        if (size.width > 0.0 && size.height > 0.0)
+            [listController setPageAspectRatio:size.height / size.width];
+    }
+    [askPageOverlay setDocumentPageCount:[document pageCount]];
+}
+
+- (void)askPagesDocumentDidChange {
+    [self updateAskPagesDocumentMetrics];
 }
 
 - (void)hideAskWorkPage {
@@ -218,13 +270,7 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
     NSWindow *window = [self window];
     BOOL hadFocus = [window firstResponderIsDescendantOf:askPageOverlay];
 
-    if (animate && [NSView shouldShowFadeAnimation] && [self mayAnimateAroundBar]) {
-        CATransition *transition = [CATransition animation];
-        [transition setDuration:OVERLAY_FADE_DURATION];
-        [transition setTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionDefault]];
-        [[hostView layer] addAnimation:transition forKey:@"askPageOverlay"];
-    }
-
+    // no fade (animate is kept for the callers; nothing animates now)
     if (askPageOverlayBarConstraints) {
         [NSLayoutConstraint deactivateConstraints:askPageOverlayBarConstraints];
         askPageOverlayBarConstraints = nil;
@@ -233,6 +279,7 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
     // let go of the typeset document; the page itself stays in the list, no longer selected
     [askPageOverlay setPage:nil];
     [leftSideController.askPagesListController selectPage:nil];
+    [self setDocumentThumbnailSelectionShown:YES];
     if (hadFocus)
         [window makeFirstResponder:pdfView];
     [window recalculateKeyViewLoop];
@@ -250,6 +297,7 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
     [leftSideController.askPagesListController setCurrentVersionOfPageHandler:^SKAskWorkPage *(SKAskWorkPage *aPage){
         return [weakSelf currentVersionOfAskWorkPage:aPage];
     }];
+    [self updateAskPagesDocumentMetrics];
     [leftSideController.askPagesListController setPages:[session workPages]];
 }
 
@@ -341,6 +389,7 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
 // does not matter which the session posts, or whether both.
 - (void)updateAskPagesWithChangedPage:(SKAskWorkPage *)page replacedPage:(SKAskWorkPage *)oldPage {
     SKAskPagesListController *listController = leftSideController.askPagesListController;
+    [self updateAskPagesDocumentMetrics];
     NSArray<SKAskWorkPage *> *pages = [self askWorkPages];
     NSArray<SKAskWorkPage *> *listedPages = [listController pages];
     BOOL isListed = NO;
@@ -391,12 +440,24 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
         if ([askPagesToOpen indexOfObjectIdenticalTo:page] == NSNotFound)
             [askPagesToOpen addObject:page];
     }
-    if (pagesOnly && isReplacement && [self displayedAskWorkPage] != page)
-        [self openAskWorkPageByItself:page];
+    // a new version opens once Ready; it can come in still Pending (the same
+    // title twice in one reply), and then waits like a new page
+    if (pagesOnly && isReplacement && [self displayedAskWorkPage] != page) {
+        if ([page state] == SKAskWorkPageStateReady) {
+            [self openAskWorkPageByItself:page];
+        } else if ([page state] == SKAskWorkPageStatePending) {
+            if (askPagesToOpen == nil)
+                askPagesToOpen = [[NSMutableArray alloc] init];
+            if ([askPagesToOpen indexOfObjectIdenticalTo:page] == NSNotFound)
+                [askPagesToOpen addObject:page];
+        }
+    }
     if (page && [askPagesToOpen indexOfObjectIdenticalTo:page] != NSNotFound) {
         if ([page state] == SKAskWorkPageStateReady) {
             [askPagesToOpen removeObjectIdenticalTo:page];
-            [self openAskWorkPageByItself:page];
+            // already being written again: its new version opens instead, when Ready
+            if ([page isBeingReplaced] == NO)
+                [self openAskWorkPageByItself:page];
         } else if ([page state] == SKAskWorkPageStateFailed) {
             [askPagesToOpen removeObjectIdenticalTo:page];
         }
@@ -459,6 +520,48 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
 
 - (void)askPagesListController:(SKAskPagesListController *)controller activatePage:(SKAskWorkPage *)page {
     [self showAskWorkPage:page];
+}
+
+- (NSString *)suggestedFileNameForAskWorkPage:(SKAskWorkPage *)page {
+    NSString *name = [[page title] stringByReplacingOccurrencesOfString:@"/" withString:@"-"];
+    name = [name stringByReplacingOccurrencesOfString:@":" withString:@"-"];
+    name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([name hasPrefix:@"."])
+        name = [name substringFromIndex:1];
+    if ([name length] > MAX_FILE_NAME_LENGTH)
+        name = [name substringWithRange:[name rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, MAX_FILE_NAME_LENGTH)]];
+    if ([name length] == 0)
+        name = NSLocalizedString(@"Claude's Page", @"Default file name for a page Claude made");
+    return [name stringByAppendingPathExtension:@"pdf"] ?: name;
+}
+
+// "Save as PDF…" from the row's context menu: the one place in Find and Ask
+// that writes a file, where the reader says, when the reader says.
+- (void)askPagesListController:(SKAskPagesListController *)controller savePageAsPDF:(SKAskWorkPage *)page {
+    page = [self currentVersionOfAskWorkPage:page];
+    NSData *data = [page state] == SKAskWorkPageStateReady ? [page PDFData] : nil;
+    NSWindow *window = [self window];
+    if (data == nil || window == nil || [window attachedSheet]) {
+        NSBeep();
+        return;
+    }
+    NSSavePanel *savePanel = [NSSavePanel savePanel];
+    [savePanel setAllowedFileTypes:@[@"pdf"]];
+    [savePanel setCanSelectHiddenExtension:YES];
+    [savePanel setNameFieldStringValue:[self suggestedFileNameForAskWorkPage:page]];
+    [savePanel beginSheetModalForWindow:window completionHandler:^(NSModalResponse result){
+        if (result != NSModalResponseOK)
+            return;
+        NSURL *url = [savePanel URL];
+        NSError *error = nil;
+        if (url && [data writeToURL:url options:NSDataWritingAtomic error:&error] == NO) {
+            // after the save panel's sheet has gone
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSAlert *alert = error ? [NSAlert alertWithError:error] : [[NSAlert alloc] init];
+                [alert beginSheetModalForWindow:window completionHandler:nil];
+            });
+        }
+    }];
 }
 
 #pragma mark SKAskPageOverlayViewDelegate

@@ -2370,6 +2370,12 @@ static NSBitmapImageRep *SKLCRenderBand(PDFPage *page, CGFloat pixelWidth, CGFlo
 }
 
 - (void)askSession:(SKAskSession *)session didFailWithError:(NSError *)error {
+    // a page that could not be made is reported after didFinishAnswer: (round 9):
+    // the step goes on (its page shows as Failed); only the message is logged
+    if (session == [self session] && [self stepActive] == NO && [self finished] == NO) {
+        SKLCLog(@"PAGE-ERROR after the answer: %@ \"%@\"", SKLCErrorCodeName(error), SKLCOneLine([error localizedDescription], 200));
+        return;
+    }
     if (session != [self session] || [self stepActive] == NO)
         return;
     [self noteProgress];

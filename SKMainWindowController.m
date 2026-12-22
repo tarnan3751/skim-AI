@@ -577,6 +577,10 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     // Update page states
     [self handlePageChangedNotification:nil];
     [toolbarController handlePageChangedNotification:nil];
+    // the window opening brings the pane into view: its row once, after the first layout
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self revealCurrentPageInLeftSidePane];
+    });
     
     // Observe notifications and KVO
     [self registerForNotifications];
@@ -1256,6 +1260,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     
     // after the first document, this is the same file read again (reload, revert)
     [findAskController setReloadedPDFDocument:pdfDocument];
+    [self askPagesDocumentDidChange];
     
     [secondaryPdfView setDocument:pdfDocument];
     
@@ -1357,6 +1362,7 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
         mwcFlags.leftSidePaneState = newLeftSidePaneState;
         
         [leftSideController displayTableAtIndex:mwcFlags.leftSidePaneState];
+        [self revealCurrentPageInLeftSidePane];
     }
 }
 
@@ -2937,6 +2943,8 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
         } else if ([item viewController] == leftSideController) {
             [toolbarController leftSidePaneDidShowOrHide:[item isCollapsed] == NO];
             [self askPagesLeftSidePaneDidShowOrHide];
+            if ([item isCollapsed] == NO)
+                [self revealCurrentPageInLeftSidePane];
         } else if ([item viewController] == rightSideController) {
             [toolbarController rightSidePaneDidShowOrHide:[item isCollapsed] == NO];
         }
@@ -3202,7 +3210,6 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
     [self setThumbnails:newThumbnails];
     NSIndexSet *indexes = [NSIndexSet indexSetWithIndex:[[pdfView currentPage] pageIndex]];
     [leftSideController.thumbnailTableView selectRowIndexes:indexes byExtendingSelection:NO];
-    [leftSideController.thumbnailTableView scrollRowToVisible:[indexes firstIndex]];
     if (overviewView) {
         [overviewView reloadData];
         [overviewView setSelectionIndexes:indexes];

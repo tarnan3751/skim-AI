@@ -10,48 +10,44 @@
 #import <Quartz/Quartz.h>
 #import "SKAskWorkPage.h"
 #import "SKBasePDFView.h"
-#import "SKTopBarView.h"
 #import "PDFView_SKExtensions.h"
 
-#define HEADER_HEIGHT       28.0
-#define HEADER_MARGIN       8.0
-#define HEADER_SPACING      6.0
 #define TEXT_INSET          16.0
-#define MAX_FILE_NAME_LENGTH 100
+#define PENDING_SPACING     6.0
 // Below the 490 of the bar's answer height and the 500 at which the window
 // holds its size: nothing in the overlay can ask the window for room.
 #define CONTENT_PRIORITY    480.0
-// The overlay keeps room for its header (485) over staying below the answer
-// panel (the window controller's 480), so a panel dragged nearly to the
-// bottom covers the header instead of crushing it; below the answer height
-// (490), so it never pushes the panel. The header's own height (488) gives
-// way only in a PDF area shorter than the header.
-#define MIN_HEIGHT_PRIORITY 485.0
-#define HEADER_HEIGHT_PRIORITY 488.0
+
+// A press and release this close together, on the same reference, is a click;
+// anything more is a text selection or a scroll, which PDFView handles.
+#define LINK_CLICK_SLOP     3.0
 
 // Identifiers the self-test finds the views by
 static NSString * const SKAskPageOverlayIdentifier = @"SKAskPageOverlay";
-static NSString * const SKAskPageOverlayTitleIdentifier = @"SKAskPageOverlayTitle";
 static NSString * const SKAskPageOverlayPDFViewIdentifier = @"SKAskPageOverlayPDFView";
 static NSString * const SKAskPageOverlayTextViewIdentifier = @"SKAskPageOverlayTextView";
-static NSString * const SKAskPageOverlayCloseButtonIdentifier = @"SKAskPageOverlayCloseButton";
-static NSString * const SKAskPageOverlaySaveButtonIdentifier = @"SKAskPageOverlaySaveButton";
 
 static BOOL SKAskIsEscapeEvent(NSEvent *event) {
     NSEventModifierFlags flags = [event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask;
     return [[event charactersIgnoringModifiers] isEqualToString:@"\033"] && (flags & ~NSEventModifierFlagFunction) == 0;
 }
 
-static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
-    [view setContentHuggingPriority:horizontal forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [view setContentCompressionResistancePriority:horizontal forOrientation:NSLayoutConstraintOrientationHorizontal];
+static void SKAskSetLowPriorities(NSView *view) {
+    [view setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [view setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
     [view setContentHuggingPriority:CONTENT_PRIORITY forOrientation:NSLayoutConstraintOrientationVertical];
     [view setContentCompressionResistancePriority:CONTENT_PRIORITY forOrientation:NSLayoutConstraintOrientationVertical];
 }
 
+// SKBasePDFView's own "to the top of the document": the top of the page
+// with its page-break margin above it, as the document shows a page.
+@interface SKBasePDFView (SKAskPrivateDeclarations)
+- (void)verticallyScrollToTop;
+@end
+
 #pragma mark -
 
-// NSTextView binds Esc to completion; here it closes the overlay like
+// NSTextView binds Esc to completion; here it puts the page away like
 // everywhere else in it.
 @interface SKAskPageSourceTextView : NSTextView
 @end
@@ -77,23 +73,21 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 - (void)followLinkToDocumentPageAtIndex:(NSUInteger)pageIndex;
 @end
 
-// A press and release this close together, on the same reference, is a click;
-// anything more is a text selection or a scroll, which PDFView handles.
-#define LINK_CLICK_SLOP 3.0
-
 // PDFView does not promise to turn Esc into -cancelOperation: up the
 // responder chain, so this view does it, as the find bar's container does.
 // Keys and clicks also tell the overlay the reader has taken over the
 // scroll position.
 //
 // Page references are found by hit-testing the rectangles the typesetter
-// reported, not through link annotations: nothing in the document can then
-// be a URL, be opened elsewhere or be offered as a link to copy, and PDFView
-// keeps doing text selection over a reference. Like SKPDFView, the cursor
-// comes from the area of interest.
+// reported, in page space (so at any scale and with any margins), not
+// through link annotations: nothing in the page can then be a URL, be
+// opened elsewhere or be offered as a link to copy, and PDFView keeps doing
+// text selection over a reference. Like SKPDFView, the cursor comes from the
+// area of interest.
 @interface SKAskPagePDFView : SKBasePDFView {
     NSUInteger linkPageIndexAtMouseDown;
     NSPoint mouseDownLocation;
+    NSTimeInterval mouseDownTimestamp;
 }
 @property (nonatomic, weak) SKAskPageOverlayView *overlay;
 @end
@@ -107,6 +101,7 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
     if (self) {
         linkPageIndexAtMouseDown = NSNotFound;
         mouseDownLocation = NSZeroPoint;
+        mouseDownTimestamp = 0.0;
     }
     return self;
 }
@@ -134,11 +129,11 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 // A click on a reference: down and up on the same one, without moving. Both
 // ways PDFView may track are covered: in a loop inside -mouseDown: (the
 // mouse-up is then the current event when it returns), or with the mouse-up
-// delivered to -mouseUp:.
+// delivered to -mouseUp:. A mouse-up older than the press is not its release.
 - (void)finishLinkClickWithEvent:(NSEvent *)upEvent {
     NSUInteger pageIndex = linkPageIndexAtMouseDown;
     linkPageIndexAtMouseDown = NSNotFound;
-    if (pageIndex == NSNotFound || [upEvent type] != NSEventTypeLeftMouseUp || [upEvent window] != [self window])
+    if (pageIndex == NSNotFound || [upEvent type] != NSEventTypeLeftMouseUp || [upEvent window] != [self window] || [upEvent timestamp] < mouseDownTimestamp)
         return;
     NSPoint upLocation = [upEvent locationInWindow];
     if (fabs(upLocation.x - mouseDownLocation.x) > LINK_CLICK_SLOP || fabs(upLocation.y - mouseDownLocation.y) > LINK_CLICK_SLOP)
@@ -160,6 +155,7 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 - (void)mouseDown:(NSEvent *)event {
     [overlay readerDidInteractWithPage];
     mouseDownLocation = [event locationInWindow];
+    mouseDownTimestamp = [event timestamp];
     linkPageIndexAtMouseDown = [event clickCount] == 1 ? [overlay documentPageIndexOfLinkAtWindowPoint:mouseDownLocation] : NSNotFound;
     [super mouseDown:event];
     if (linkPageIndexAtMouseDown != NSNotFound && [[NSApp currentEvent] type] == NSEventTypeLeftMouseUp)
@@ -181,28 +177,29 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 #pragma mark -
 
 @interface SKAskPageOverlayView () <PDFViewDelegate>
-- (IBAction)saveAsPDF:(id)sender;
-- (IBAction)close:(id)sender;
 @end
 
+// No chrome of its own: the page is shown as the document shows its pages,
+// on the document view's ground, as a sheet with the same page breaks and
+// shadow, at the same zoom (-matchDocumentView:).
 @implementation SKAskPageOverlayView {
-    SKTopBarView *header;
-    NSTextField *titleField;
-    NSButton *saveButton;
-    NSButton *closeButton;
     SKAskPagePDFView *pdfView;
     NSScrollView *textScrollView;
     SKAskPageSourceTextView *textView;
     NSView *pendingView;
     NSProgressIndicator *pendingSpinner;
+    NSTextField *pendingLabel;
     SKAskWorkPage *page;
     SKAskWorkPageState shownState;
     BOOL showsPage;
+    NSColor *pageBackgroundColor;
+    BOOL documentAutoScales;
+    CGFloat documentScaleFactor;
     // A newly shown page is held at its top (a new version of the page shown
     // at the reader's place), through the PDF view's first layouts and
-    // auto-scaling and while the overlay's height changes, until the reader
-    // scrolls. The place is a distance below the top of the page, so it
-    // survives a new version of a different height.
+    // scaling and while the overlay's height changes, until the reader
+    // scrolls. The place is a distance below the top of the page in page
+    // space, so it survives a new version of a different height and any zoom.
     BOOL keepsPagePosition;
     CGFloat pagePositionFromTop;
     BOOL pagePositionScrollScheduled;
@@ -210,25 +207,15 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 }
 
 @synthesize delegate, documentPageCount;
-@dynamic page, preferredFirstResponder;
+@dynamic page, preferredFirstResponder, pageView;
 
-- (NSButton *)headerButton {
-    NSButton *button = [[NSButton alloc] initWithFrame:NSMakeRect(0.0, 0.0, 20.0, 20.0)];
-    [button setTranslatesAutoresizingMaskIntoConstraints:NO];
-    [button setTarget:self];
-    [[button cell] setControlSize:NSControlSizeSmall];
-    [button setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
-    SKAskSetLowPriorities(button, CONTENT_PRIORITY);
-    return button;
-}
-
-// the part below the header: one of the PDF view, the source text, the spinner
+// One of the PDF view, the source text, the spinner, filling the overlay.
 - (void)addContentView:(NSView *)view {
     [view setTranslatesAutoresizingMaskIntoConstraints:NO];
     [view setHidden:YES];
-    [self addSubview:view positioned:NSWindowBelow relativeTo:header];
+    [self addSubview:view];
     [NSLayoutConstraint activateConstraints:@[
-        [[view topAnchor] constraintEqualToAnchor:[header bottomAnchor]],
+        [[view topAnchor] constraintEqualToAnchor:[self topAnchor]],
         // never a negative height, however far the answer panel is dragged down
         [[view heightAnchor] constraintGreaterThanOrEqualToConstant:0.0],
         [[view leadingAnchor] constraintEqualToAnchor:[self leadingAnchor]],
@@ -241,6 +228,9 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
     if (self) {
         showsPage = NO;
         shownState = SKAskWorkPageStatePending;
+        pageBackgroundColor = [PDFView defaultBackgroundColor];
+        documentAutoScales = YES;
+        documentScaleFactor = 1.0;
 
         [self setIdentifier:SKAskPageOverlayIdentifier];
         // views no longer clip to their bounds by default since macOS 14; a
@@ -251,88 +241,27 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
         [self setAccessibilityRole:NSAccessibilityGroupRole];
         [self setAccessibilityLabel:NSLocalizedString(@"Claude's page", @"Accessibility description")];
 
-        // The header: an SKTopBarView like the find bar and the contents
-        // pane's top bar, so it reads as one more bar over the PDF.
-        header = [[SKTopBarView alloc] initWithFrame:NSMakeRect(0.0, 0.0, NSWidth(frameRect), HEADER_HEIGHT)];
-        [header setTranslatesAutoresizingMaskIntoConstraints:NO];
-        [header setStyle:SKTopBarStyleSearchBar];
-
-        titleField = [NSTextField labelWithString:@""];
-        [titleField setTranslatesAutoresizingMaskIntoConstraints:NO];
-        [titleField setIdentifier:SKAskPageOverlayTitleIdentifier];
-        [titleField setFont:[NSFont systemFontOfSize:[NSFont systemFontSize] weight:NSFontWeightMedium]];
-        [[titleField cell] setLineBreakMode:NSLineBreakByTruncatingTail];
-        [[titleField cell] setUsesSingleLineMode:YES];
-        // the title gives way first in a narrow window
-        SKAskSetLowPriorities(titleField, NSLayoutPriorityDefaultLow);
-        [header addSubview:titleField];
-
-        saveButton = [self headerButton];
-        [saveButton setIdentifier:SKAskPageOverlaySaveButtonIdentifier];
-        [saveButton setTitle:NSLocalizedString(@"Save as PDF…", @"Button title")];
-        [saveButton setBezelStyle:NSBezelStyleRecessed];
-        [saveButton setShowsBorderOnlyWhileMouseInside:YES];
-        [saveButton setAction:@selector(saveAsPDF:)];
-        [saveButton setToolTip:NSLocalizedString(@"Save this page as a PDF file", @"Tool tip message")];
-        [header addSubview:saveButton];
-
-        closeButton = [self headerButton];
-        [closeButton setIdentifier:SKAskPageOverlayCloseButtonIdentifier];
-        NSImage *closeImage = nil;
-        if (@available(macOS 11.0, *))
-            closeImage = [NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:NSLocalizedString(@"Close", @"Accessibility description")];
-        if (closeImage == nil)
-            closeImage = [NSImage imageNamed:NSImageNameStopProgressFreestandingTemplate];
-        [closeButton setImage:closeImage];
-        [closeButton setImagePosition:NSImageOnly];
-        [closeButton setBordered:NO];
-        if (@available(macOS 10.14, *))
-            [closeButton setContentTintColor:[NSColor secondaryLabelColor]];
-        [closeButton setAction:@selector(close:)];
-        [closeButton setToolTip:NSLocalizedString(@"Back to the document", @"Tool tip message")];
-        [closeButton setAccessibilityLabel:NSLocalizedString(@"Close", @"Accessibility description")];
-        [header addSubview:closeButton];
-
-        [self addSubview:header];
-
-        NSLayoutConstraint *headerHeightConstraint = [[header heightAnchor] constraintEqualToConstant:HEADER_HEIGHT];
-        [headerHeightConstraint setPriority:HEADER_HEIGHT_PRIORITY];
-        NSLayoutConstraint *minHeightConstraint = [[self heightAnchor] constraintGreaterThanOrEqualToConstant:HEADER_HEIGHT];
-        [minHeightConstraint setPriority:MIN_HEIGHT_PRIORITY];
-        [NSLayoutConstraint activateConstraints:@[
-            [[header topAnchor] constraintEqualToAnchor:[self topAnchor]],
-            [[header leadingAnchor] constraintEqualToAnchor:[self leadingAnchor]],
-            [[self trailingAnchor] constraintEqualToAnchor:[header trailingAnchor]],
-            headerHeightConstraint,
-            minHeightConstraint,
-            [[titleField leadingAnchor] constraintEqualToAnchor:[header leadingAnchor] constant:HEADER_MARGIN],
-            [[titleField centerYAnchor] constraintEqualToAnchor:[header centerYAnchor]],
-            [[saveButton leadingAnchor] constraintGreaterThanOrEqualToAnchor:[titleField trailingAnchor] constant:HEADER_SPACING],
-            [[saveButton centerYAnchor] constraintEqualToAnchor:[header centerYAnchor]],
-            [[closeButton leadingAnchor] constraintEqualToAnchor:[saveButton trailingAnchor] constant:HEADER_SPACING],
-            [[closeButton centerYAnchor] constraintEqualToAnchor:[header centerYAnchor]],
-            [[header trailingAnchor] constraintEqualToAnchor:[closeButton trailingAnchor] constant:HEADER_MARGIN]]];
-
         // a Ready page: Skim's own PDF view class, so the page gets the reader's
         // color settings (dark mode inversion, sepia) like the document does
-        pdfView = [[SKAskPagePDFView alloc] initWithFrame:NSMakeRect(0.0, 0.0, NSWidth(frameRect), fmax(0.0, NSHeight(frameRect) - HEADER_HEIGHT))];
+        pdfView = [[SKAskPagePDFView alloc] initWithFrame:[self bounds]];
         [pdfView setIdentifier:SKAskPageOverlayPDFViewIdentifier];
         [pdfView setDisplayMode:kPDFDisplaySinglePageContinuous];
         [pdfView setDisplaysPageBreaks:YES];
         [pdfView setAutoScales:YES];
-        [pdfView setBackgroundColor:[PDFView defaultBackgroundColor]];
+        [pdfView setBackgroundColor:pageBackgroundColor];
         [pdfView setDelegate:self];
         [pdfView setOverlay:self];
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleWillStartLiveScrollNotification:) name:NSScrollViewWillStartLiveScrollNotification object:[pdfView embeddedScrollView]];
-        SKAskSetLowPriorities(pdfView, NSLayoutPriorityDefaultLow);
+        SKAskSetLowPriorities(pdfView);
         [self addContentView:pdfView];
 
-        // a Failed page: what Claude wrote, as plain text
-        textScrollView = [[NSScrollView alloc] initWithFrame:[pdfView frame]];
+        // a Failed page: what Claude wrote, as plain text on the same ground
+        textScrollView = [[NSScrollView alloc] initWithFrame:[self bounds]];
         [textScrollView setBorderType:NSNoBorder];
         [textScrollView setHasVerticalScroller:YES];
         [textScrollView setHasHorizontalScroller:NO];
         [textScrollView setAutohidesScrollers:YES];
+        [textScrollView setDrawsBackground:NO];
         NSSize contentSize = [textScrollView contentSize];
         textView = [[SKAskPageSourceTextView alloc] initWithFrame:NSMakeRect(0.0, 0.0, contentSize.width, contentSize.height)];
         [textView setIdentifier:SKAskPageOverlayTextViewIdentifier];
@@ -340,6 +269,7 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
         [textView setSelectable:YES];
         [textView setRichText:NO];
         [textView setImportsGraphics:NO];
+        [textView setDrawsBackground:NO];
         [textView setTextContainerInset:NSMakeSize(TEXT_INSET, TEXT_INSET)];
         [textView setMinSize:NSMakeSize(0.0, contentSize.height)];
         [textView setMaxSize:NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX)];
@@ -352,8 +282,8 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
         [textScrollView setDocumentView:textView];
         [self addContentView:textScrollView];
 
-        // a Pending page: it is still being typeset
-        pendingView = [[NSView alloc] initWithFrame:[pdfView frame]];
+        // a Pending page: a quiet spinner on the ground
+        pendingView = [[NSView alloc] initWithFrame:[self bounds]];
         if (@available(macOS 14.0, *))
             [pendingView setClipsToBounds:YES];
         pendingSpinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0.0, 0.0, 32.0, 32.0)];
@@ -362,16 +292,16 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
         [pendingSpinner setIndeterminate:YES];
         [pendingSpinner setDisplayedWhenStopped:NO];
         [pendingView addSubview:pendingSpinner];
-        NSTextField *pendingLabel = [NSTextField labelWithString:NSLocalizedString(@"Typesetting…", @"Status of a page Claude made that is not ready yet")];
+        pendingLabel = [NSTextField labelWithString:NSLocalizedString(@"Typesetting…", @"Status of a page Claude made that is not ready yet")];
         [pendingLabel setTranslatesAutoresizingMaskIntoConstraints:NO];
         [pendingLabel setTextColor:[NSColor secondaryLabelColor]];
-        SKAskSetLowPriorities(pendingLabel, NSLayoutPriorityDefaultLow);
+        SKAskSetLowPriorities(pendingLabel);
         [pendingView addSubview:pendingLabel];
         [NSLayoutConstraint activateConstraints:@[
             [[pendingSpinner centerXAnchor] constraintEqualToAnchor:[pendingView centerXAnchor]],
             [[pendingSpinner centerYAnchor] constraintEqualToAnchor:[pendingView centerYAnchor]],
             [[pendingLabel centerXAnchor] constraintEqualToAnchor:[pendingView centerXAnchor]],
-            [[pendingLabel topAnchor] constraintEqualToAnchor:[pendingSpinner bottomAnchor] constant:HEADER_SPACING]]];
+            [[pendingLabel topAnchor] constraintEqualToAnchor:[pendingSpinner bottomAnchor] constant:PENDING_SPACING]]];
         [self addContentView:pendingView];
     }
     return self;
@@ -384,12 +314,52 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
-    // The PDF view's background, also behind the header and the spinner.
-    // Only within the bounds: views do not clip to them by default since
-    // macOS 14, and the dirty rect can reach beyond them (it painted over
-    // the title bar above the bars).
-    [[PDFView defaultBackgroundColor] setFill];
+    // The document view's ground, also behind the spinner and the source
+    // text. Only within the bounds: views do not clip to them by default
+    // since macOS 14, and the dirty rect can reach beyond them.
+    [pageBackgroundColor setFill];
     NSRectFill(NSIntersectionRect(dirtyRect, [self bounds]));
+}
+
+// so Esc reaches -keyDown: while a page is still being typeset
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+
+#pragma mark Like the document
+
+- (PDFView *)pageView {
+    return pdfView;
+}
+
+- (void)applyDocumentScale {
+    if (documentAutoScales) {
+        if ([pdfView autoScales] == NO)
+            [pdfView setAutoScales:YES];
+    } else {
+        if ([pdfView autoScales])
+            [pdfView setAutoScales:NO];
+        if (documentScaleFactor > 0.0 && fabs([pdfView scaleFactor] - documentScaleFactor) > 0.0001)
+            [pdfView setScaleFactor:documentScaleFactor];
+    }
+}
+
+- (void)matchDocumentView:(PDFView *)documentView {
+    if (documentView == nil)
+        return;
+    NSColor *color = [documentView backgroundColor] ?: [PDFView defaultBackgroundColor];
+    if ([color isEqual:pageBackgroundColor] == NO) {
+        pageBackgroundColor = color;
+        [pdfView setBackgroundColor:color];
+        [self setNeedsDisplay:YES];
+    }
+    if ([pdfView displaysPageBreaks] != [documentView displaysPageBreaks])
+        [pdfView setDisplaysPageBreaks:[documentView displaysPageBreaks]];
+    if ([pdfView interpolationQuality] != [documentView interpolationQuality])
+        [pdfView setInterpolationQuality:[documentView interpolationQuality]];
+    documentAutoScales = [documentView autoScales];
+    documentScaleFactor = [documentView scaleFactor];
+    [self applyDocumentScale];
 }
 
 #pragma mark Page position
@@ -398,6 +368,10 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
     PDFDocument *document = [pdfView document];
     if ([pdfView isHidden] || [pdfView window] == nil || [document pageCount] == 0)
         return;
+    if (pagePositionFromTop <= 0.0) {
+        [pdfView verticallyScrollToTop];
+        return;
+    }
     PDFPage *firstPage = [document pageAtIndex:0];
     NSRect bounds = [firstPage boundsForBox:[pdfView displayBox]];
     // within the page; past its end the clip view stops at the bottom
@@ -407,7 +381,8 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
     [pdfView scrollToSKDestination:destination];
 }
 
-// How far below the top of the page the top of the view is now
+// How far below the top of the page the top of the view is now, in page
+// space; 0 when the top of the page (or the margin above it) shows.
 - (CGFloat)currentPagePositionFromTop {
     if (keepsPagePosition)
         return pagePositionFromTop;
@@ -421,7 +396,7 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
     return fmax(0.0, NSMaxY([firstPage boundsForBox:[pdfView displayBox]]) - point.y);
 }
 
-// After the layout pass, once the PDF view has its size and its auto scale
+// After the layout pass, once the PDF view has its size and its scale
 - (void)schedulePagePositionScroll {
     if (keepsPagePosition == NO || pagePositionScrollScheduled)
         return;
@@ -460,6 +435,7 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
         return NSNotFound;
     NSPoint viewPoint = [pdfView convertPoint:windowPoint fromView:nil];
     PDFPage *firstPage = [document pageAtIndex:0];
+    // the sheet itself, not the margin or the ground around it
     if (NSMouseInRect(viewPoint, [pdfView bounds], [pdfView isFlipped]) == NO || [pdfView pageForPoint:viewPoint nearest:NO] != firstPage)
         return NSNotFound;
     NSPoint point = [pdfView convertPoint:viewPoint toPage:firstPage];
@@ -492,7 +468,7 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
         return pdfView;
     if (showsPage && [textScrollView isHidden] == NO)
         return textView;
-    return closeButton;
+    return self;
 }
 
 - (SKAskWorkPage *)page {
@@ -534,16 +510,14 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
         showsPage = NO;
         [pdfView setDocument:nil];
         [textView setString:@""];
-        [titleField setStringValue:@""];
-        [saveButton setHidden:YES];
+        [self setAccessibilityLabel:NSLocalizedString(@"Claude's page", @"Accessibility description")];
         [self showContentView:nil];
         return;
     }
 
     showsPage = YES;
     shownState = [page state];
-    [titleField setStringValue:[page title]];
-    [titleField setToolTip:[page title]];
+    [self setAccessibilityLabel:[page title]];
 
     PDFDocument *document = nil;
     if (shownState == SKAskWorkPageStateReady && [page PDFData])
@@ -552,8 +526,9 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
     if ([document pageCount] > 0) {
         pageLinks = [[page pageLinks] copy];
         [pdfView setDocument:document];
+        // setting a document can reset the scale
+        [self applyDocumentScale];
         [textView setString:@""];
-        [saveButton setHidden:NO];
         [self showContentView:pdfView];
         // a new document: its top (or the reader's place in the version it
         // replaces), now and after PDFKit has done its bookkeeping (as Skim's snapshots wait)
@@ -568,12 +543,10 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
     } else if (shownState == SKAskWorkPageStatePending) {
         [pdfView setDocument:nil];
         [textView setString:@""];
-        [saveButton setHidden:YES];
         [self showContentView:pendingView];
     } else {
         // Failed, or Ready with data PDFKit cannot read: still show what Claude wrote
         [pdfView setDocument:nil];
-        [saveButton setHidden:YES];
         [self setSourceText];
         [self showContentView:textScrollView];
     }
@@ -586,7 +559,7 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
     NSString *reason = [[page error] localizedDescription];
     NSString *note = NSLocalizedString(@"This page could not be typeset. This is what Claude wrote for it:", @"Shown above the source of a page Claude made that failed to typeset");
     NSDictionary *noteAttributes = @{NSFontAttributeName: [NSFont systemFontOfSize:[NSFont systemFontSize]], NSForegroundColorAttributeName: [NSColor secondaryLabelColor]};
-    NSDictionary *sourceAttributes = @{NSFontAttributeName: [NSFont userFixedPitchFontOfSize:[NSFont smallSystemFontSize]] ?: [NSFont systemFontOfSize:[NSFont smallSystemFontSize]], NSForegroundColorAttributeName: [NSColor textColor]};
+    NSDictionary *sourceAttributes = @{NSFontAttributeName: [NSFont userFixedPitchFontOfSize:[NSFont smallSystemFontSize]] ?: [NSFont systemFontOfSize:[NSFont smallSystemFontSize]], NSForegroundColorAttributeName: [NSColor labelColor]};
     NSMutableAttributedString *text = [[NSMutableAttributedString alloc] initWithString:note attributes:noteAttributes];
     if ([reason length] > 0)
         [text appendAttributedString:[[NSAttributedString alloc] initWithString:[@"\n" stringByAppendingString:reason] attributes:noteAttributes]];
@@ -597,50 +570,6 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 }
 
 #pragma mark Actions
-
-- (NSString *)suggestedFileName {
-    NSString *name = [[page title] stringByReplacingOccurrencesOfString:@"/" withString:@"-"];
-    name = [name stringByReplacingOccurrencesOfString:@":" withString:@"-"];
-    name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    while ([name hasPrefix:@"."])
-        name = [name substringFromIndex:1];
-    if ([name length] > MAX_FILE_NAME_LENGTH)
-        name = [name substringWithRange:[name rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, MAX_FILE_NAME_LENGTH)]];
-    if ([name length] == 0)
-        name = NSLocalizedString(@"Claude's Page", @"Default file name for a page Claude made");
-    return [name stringByAppendingPathExtension:@"pdf"] ?: name;
-}
-
-// The one place in Find and Ask that writes a file: where the reader says, when the reader says.
-- (IBAction)saveAsPDF:(id)sender {
-    NSData *data = [page state] == SKAskWorkPageStateReady ? [page PDFData] : nil;
-    NSWindow *window = [self window];
-    if (data == nil || window == nil) {
-        NSBeep();
-        return;
-    }
-    NSSavePanel *savePanel = [NSSavePanel savePanel];
-    [savePanel setAllowedFileTypes:@[@"pdf"]];
-    [savePanel setCanSelectHiddenExtension:YES];
-    [savePanel setNameFieldStringValue:[self suggestedFileName]];
-    [savePanel beginSheetModalForWindow:window completionHandler:^(NSModalResponse result){
-        if (result != NSModalResponseOK)
-            return;
-        NSURL *url = [savePanel URL];
-        NSError *error = nil;
-        if (url && [data writeToURL:url options:NSDataWritingAtomic error:&error] == NO) {
-            // after the save panel's sheet has gone
-            dispatch_async(dispatch_get_main_queue(), ^{
-                NSAlert *alert = error ? [NSAlert alertWithError:error] : [[NSAlert alloc] init];
-                [alert beginSheetModalForWindow:window completionHandler:nil];
-            });
-        }
-    }];
-}
-
-- (IBAction)close:(id)sender {
-    [delegate askPageOverlayViewDidClose:self];
-}
 
 - (void)cancelOperation:(id)sender {
     [delegate askPageOverlayViewDidClose:self];
@@ -656,7 +585,7 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 #pragma mark PDFViewDelegate
 
 // The page is model output about an arbitrary PDF: a link in it does not get
-// to open anything outside the app. Links within the page still work.
+// to open anything outside the app.
 - (void)PDFViewWillClickOnLink:(PDFView *)sender withURL:(NSURL *)url {
 }
 

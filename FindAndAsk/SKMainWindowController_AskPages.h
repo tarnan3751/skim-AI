@@ -51,6 +51,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)askPagesTopBarsDidChange;
 /// The contents pane was collapsed or expanded, by anyone.
 - (void)askPagesLeftSidePaneDidShowOrHide;
+/// The document was read again (reload): page count and proportions.
+- (void)askPagesDocumentDidChange;
 /// Action of the document thumbnail table.
 - (IBAction)askPagesThumbnailTableClicked:(nullable id)sender;
 

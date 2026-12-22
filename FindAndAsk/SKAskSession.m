@@ -1327,7 +1327,7 @@ static NSArray<SKAskCitation *> *SKAskShiftedCitations(NSArray<SKAskCitation *> 
     if (reported == nil)
         return;
     SKAskSessionLog(@"work page %lu could not be made: reported", (unsigned long)[reported number]);
-    NSError *error = [SKAskErrors errorWithCode:SKAskErrorAPI
+    NSError *error = [SKAskErrors errorWithCode:SKAskErrorPageFailed
                                     description:[NSString stringWithFormat:NSLocalizedString(@"The page “%@” could not be made.", @"Find and Ask error description; argument is the page title"), [reported title]]
                                      suggestion:NSLocalizedString(@"Ask again, perhaps for a simpler page.", @"Find and Ask error recovery suggestion when a page could not be typeset")
                                 underlyingError:[reported error]];

@@ -15,7 +15,7 @@
 #  permission is needed; the optional screencapture attempt may fail.
 #
 #  Usage: run-selftest.sh path/to/Skim.app [output-dir]
-#  Environment: SKASK_SELFTEST_TIMEOUT (seconds, default 720: the app's own
+#  Environment: SKASK_SELFTEST_TIMEOUT (seconds, default 840: the app's own
 #  limit; the script kills the app 60 s later), SKASK_SELFTEST_ONLY
 #  (comma-separated scenario name parts, e.g. "S03,S12").
 #
@@ -24,7 +24,7 @@ set -u
 
 APP=${1:?usage: $0 path/to/Skim.app [output-dir]}
 OUT=${2:-$PWD/build/selftest}
-APP_TIMEOUT=${SKASK_SELFTEST_TIMEOUT:-720}
+APP_TIMEOUT=${SKASK_SELFTEST_TIMEOUT:-840}
 SCRIPT_TIMEOUT=$((APP_TIMEOUT + 60))
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
@@ -255,6 +255,9 @@ section "Figures on Claude's pages (round 8: what rendered in WKWebView)"
 grep -aE ' FIGURES-SENT #' "$REPLAY_LOG" || echo "(no figures page was sent)"
 grep -aE '^SKASK-SELFTEST t=[0-9.]+ (FIGURE |WARN [^ ]+ FIGURE-NOTE )' "$SELFTEST_LINES" || echo "(no FIGURE lines from the self-test)"
 
+section "Round 10: the bars' icons and placeholders, the list's cap, the look"
+grep -aE '^SKASK-SELFTEST t=[0-9.]+ (ICON|CAP|LOOK|ROW|SELECT|SCROLL|PINNED) ' "$SELFTEST_LINES" || echo "(no round-10 lines from the self-test)"
+
 section "Pages Only (round 9: the mode's prompt, the panel, the status label, replacement, references)"
 grep -aE ' REQ-(EXPECT|INFO) [A-Z]* ?#[0-9]+ .*(Pages Only|page reference)' "$REPLAY_LOG" || echo "(no Pages Only lines from the replay server)"
 grep -aE '^SKASK-SELFTEST t=[0-9.]+ (PAGESONLY|STATUS [^ ]+ [a-z-]+:|MENU [^ ]+ (Pages Only|chose Pages Only))' "$SELFTEST_LINES" || echo "(no Pages Only lines from the self-test)"
@@ -347,6 +350,10 @@ mkdir -p "$OUT/screens-small"
 for SRC in "$OUT"/screens/*.jpg; do
     [ -f "$SRC" ] || continue
     DST="$OUT/screens-small/$(basename "$SRC")"
+    case "$SRC" in
+        # captures of a region (the list, a bar's left end) are printed as taken
+        *-screen-region-*) cp "$SRC" "$DST"; continue ;;
+    esac
     if command -v sips > /dev/null 2>&1; then
         limit 20 sips -Z 800 -s format jpeg -s formatOptions 40 "$SRC" --out "$DST" > /dev/null 2>&1 || rm -f "$DST"
     elif [ "$(wc -c < "$SRC" | tr -d ' ')" -le 90000 ]; then
@@ -363,8 +370,11 @@ done
 # raised from 500,000 in round 8 for the figures page printed whole
 BUDGET=${SKASK_PRINT_BUDGET:-1000000}
 PRINTED=" "
-# the newest features' images first (Pages Only, the figures page, the drag range, many pages, tools)
-for F in "$OUT"/snapshots/*-pages-only-references-typeset*.jpg "$OUT"/screens-small/*-screen-pages-only-*.jpg "$OUT"/snapshots/*-work-page-figures-*.jpg "$OUT"/screens-small/*-screen-pages-figures-*.jpg "$OUT"/screens-small/*-screen-answer-height-*.jpg "$OUT"/screens-small/*-screen-pages-many-*.jpg "$OUT"/screens-small/*-screen-tool-*.jpg "$OUT"/screens-small/*.jpg "$OUT"/snapshots/*-work-page-*.jpg "$OUT"/snapshots/99-*.jpg \
+# the newest features' images first (round 10's look: icons, the bars' left ends, a page open in light and dark, the list, the one-page document; then Pages Only, the figures page, the drag range, many pages, tools)
+for F in "$OUT"/snapshots/*-icon-sheet-*.png "$OUT"/screens-small/*-screen-region-*-left-end*.jpg "$OUT"/snapshots/*-icon-*-left-end-2x.png \
+         "$OUT"/screens-small/*-screen-look-page-open-*.jpg "$OUT"/screens-small/*-screen-region-look-list-*.jpg "$OUT"/snapshots/*-look-list-2x-*.png "$OUT"/screens-small/*-screen-region-rows-claude-above-document.jpg \
+         "$OUT"/screens-small/*-screen-one-page-document-cap.jpg "$OUT"/screens-small/*-screen-region-one-page-list.jpg \
+         "$OUT"/snapshots/*-pages-only-references-typeset*.jpg "$OUT"/screens-small/*-screen-pages-only-*.jpg "$OUT"/snapshots/*-work-page-figures-*.jpg "$OUT"/screens-small/*-screen-pages-figures-*.jpg "$OUT"/screens-small/*-screen-answer-height-*.jpg "$OUT"/screens-small/*-screen-pages-many-*.jpg "$OUT"/screens-small/*-screen-tool-*.jpg "$OUT"/screens-small/*.jpg "$OUT"/snapshots/*-work-page-*.jpg "$OUT"/snapshots/99-*.jpg \
          "$OUT"/sent/*.jpg "$OUT"/snapshots/[0-9]*.jpg "$OUT"/snapshots/*.png; do
     [ -f "$F" ] || continue
     # the first globs repeat files of the later ones: print each once

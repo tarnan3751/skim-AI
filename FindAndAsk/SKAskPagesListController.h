@@ -6,11 +6,12 @@
 //  BSD license as Skim; see the LICENSE file.
 //
 //  Claude's pages in the contents pane's third tab: a section pinned above
-//  the document's thumbnails, one row per work page, oldest at the top, each
-//  a thumbnail of the top of the page (cut to the shape of a Letter page)
-//  with its title under it, and a hairline under the last row. Built in code
-//  and styled from Skim's own thumbnail table, so it reads as part of it.
-//  Main thread only.
+//  the document's thumbnails, one row per work page, oldest at the top, and
+//  one hairline under the last row. A row is made of the thumbnail table's
+//  own views (its image cell, its empty page-number cell, its row view with
+//  the rounded selection), taken from that table's nib prototypes, with the
+//  title in one line under the thumbnail. The thumbnail is the top of the
+//  page cut to the document's page proportions. Main thread only.
 //
 //  Identifiers for the self-test: SKAskPagesPinnedSection (the section) and
 //  SKAskPagesTable (its table).
@@ -30,6 +31,8 @@ extern const CGFloat SKAskPagesSectionHairlineHeight;
 /// selection made with the keyboard, or Return. Never sent for a selection
 /// made through -selectPage: or -setPages:.
 - (void)askPagesListController:(SKAskPagesListController *)controller activatePage:(SKAskWorkPage *)page;
+/// "Save as PDF…" in a row's context menu; only for a Ready page.
+- (void)askPagesListController:(SKAskPagesListController *)controller savePageAsPDF:(SKAskWorkPage *)page;
 @end
 
 @interface SKAskPagesListController : NSObject
@@ -58,6 +61,26 @@ extern const CGFloat SKAskPagesSectionHairlineHeight;
 @property (nonatomic, nullable, copy) SKAskWorkPage * (^currentVersionOfPageHandler)(SKAskWorkPage *page);
 
 @property (nonatomic, nullable, weak) id <SKAskPagesListControllerDelegate> delegate;
+
+/// Height over width of the document's pages: the thumbnails show the top
+/// of each page cut to it. Letter until set.
+@property (nonatomic) CGFloat pageAspectRatio;
+
+/// At most this many rows are shown at a time: the document's page count,
+/// the reader's own rule. 0: no limit. See -preferredHeightWithMaximumHeight:.
+@property (nonatomic) NSUInteger maximumVisibleRows;
+
+/// The height of the section's rows: the first maximumVisibleRows rows,
+/// whole, if they fit in maximumHeight, else maximumHeight (the section
+/// then scrolls). 0 without pages. The hairline is not included.
+- (CGFloat)preferredHeightWithMaximumHeight:(CGFloat)maximumHeight;
+
+/// The hairline under the rows; hidden when the section fills the pane, as
+/// there is nothing under it to separate.
+@property (nonatomic) BOOL showsHairline;
+
+/// Takes the thumbnail table's page-number column width again.
+- (void)updateColumnsFromTemplate;
 
 /// Reloads the list; the selected page stays selected if it is still there.
 @property (nonatomic, copy) NSArray<SKAskWorkPage *> *pages;

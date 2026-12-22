@@ -359,8 +359,10 @@
     // Get index of current page.
     NSUInteger pageIndex = [[pdfView currentPage] pageIndex];
     mwcFlags.updatingThumbnailSelection = 1;
-    [leftSideController.thumbnailTableView selectRowIndexes:[NSIndexSet indexSetWithIndex:pageIndex] byExtendingSelection:NO];
-    [leftSideController.thumbnailTableView scrollRowToVisible:pageIndex];
+    // one selection at a time: while a page of Claude's is shown, its row has it;
+    // selected where it is, not scrolled to (-revealCurrentPageInLeftSidePane)
+    if ([self displayedAskWorkPage] == nil)
+        [leftSideController.thumbnailTableView selectRowIndexes:[NSIndexSet indexSetWithIndex:pageIndex] byExtendingSelection:NO];
     
     if (overviewView) {
         [overviewView setSelectionIndexes:[NSIndexSet indexSetWithIndex:pageIndex]];
@@ -376,6 +378,32 @@
     if (overviewView) {
         for (NSIndexPath *indexPath in [overviewView indexPathsForVisibleItems])
             [(SKThumbnailItem *)[overviewView itemAtIndexPath:indexPath] setHighlightLevel:[self thumbnailHighlightLevelForRow:[indexPath item]]];
+    }
+}
+
+// The fork's choice (Find and Ask), for every document: the contents pane
+// never follows the document. A change of the current page (scrolling, Page
+// Down, the page field, a search hit, back and forward, a page reference)
+// only moves the selection highlight, wherever the row is; the pane scrolls
+// only when the reader scrolls it. This is the one place that reveals the
+// current page's row, and it is called only when the reader brings the pane
+// or one of its tabs into view: the pane is opened, a tab is chosen, the
+// search results give the pane back, the presentation side window shows,
+// the window opens. Stock Skim revealed the row on every page change.
+- (void)revealCurrentPageInLeftSidePane {
+    if ([self leftSidePaneIsOpen] == NO || [self displaysFindPane])
+        return;
+    PDFPage *page = [pdfView currentPage];
+    if (page == nil)
+        return;
+    if (mwcFlags.leftSidePaneState == SKSidePaneStateOutline) {
+        NSInteger row = [leftSideController.tocOutlineView selectedRow];
+        if (row >= 0)
+            [leftSideController.tocOutlineView scrollRowToVisible:row];
+    } else if ([self displayedAskWorkPage] == nil) {
+        NSUInteger pageIndex = [page pageIndex];
+        if (pageIndex != NSNotFound && (NSInteger)pageIndex < [leftSideController.thumbnailTableView numberOfRows])
+            [leftSideController.thumbnailTableView scrollRowToVisible:pageIndex];
     }
 }
 

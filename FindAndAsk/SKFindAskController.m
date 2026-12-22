@@ -63,8 +63,6 @@
 // Links in the transcript: this prefix and an index into linkTargets (a
 // citation to reveal, or a question to ask again).
 static NSString * const SKAskLinkPrefix = @"skim-find-and-ask:";
-// Links in the Pages Only error notice: an index into noticeLinkTargets
-static NSString * const SKAskNoticeLinkPrefix = @"skim-find-and-ask-notice:";
 
 static char SKAskPagesOnlyObservationContext;
 
@@ -214,20 +212,20 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 // find bar); only Stop, Esc while answering, a new question, New
 // Conversation, another document and closing the window stop it.
 //
-// Pages Only (session.pagesOnly): there is no chat. The transcript is still
-// written, to a text storage nothing lays out, and comes back when the mode
-// changes; the panel shows only an error notice, from its own storage. The
-// strip's status label and the ask/stop control say what is happening.
+// Pages Only (session.pagesOnly): there is no chat and the panel never opens,
+// not even for an error (the reader asked for none). The transcript is still
+// written, errors included, to a text storage nothing lays out (the text view
+// shows an empty one), and comes back when the mode changes. The strip's
+// status label and the ask/stop control say what is happening.
 
 @implementation SKFindAskController {
     SKAskSession *session;
 
     // Pages Only
     BOOL pagesOnly;
-    NSTextStorage *noticeStorage;
-    SKAskBarExchange *noticeExchange;
-    NSMutableArray *noticeLinkTargets;
-    BOOL renderingNotice;
+    // shown in place of the transcript, so nothing lays the transcript out
+    NSTextStorage *blankStorage;
+
 
     SKTopBarView *strip;
     NSSearchField *field;
@@ -309,8 +307,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(workPageWasReplaced:) name:SKAskSessionDidReplaceWorkPageNotification object:session];
         [session addObserver:self forKeyPath:@"pagesOnly" options:0 context:&SKAskPagesOnlyObservationContext];
         pagesOnly = [session pagesOnly];
-        noticeStorage = [[NSTextStorage alloc] init];
-        noticeLinkTargets = [[NSMutableArray alloc] init];
+        blankStorage = [[NSTextStorage alloc] init];
         linkCursor = NSNotFound;
         frozenExchanges = [[NSMutableArray alloc] init];
         linkTargets = [[NSMutableArray alloc] init];
@@ -483,6 +480,148 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     return image;
 }
 
+// The lens of a magnifying glass image: the largest transparent area that is
+// enclosed (not reachable from the image's edge through transparent pixels).
+// Found from the system's own image, so it is right for whatever glass this
+// macOS draws. Returns NO when the image has no enclosed area.
+static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
+    NSSize size = [image size];
+    const CGFloat scale = 4.0;
+    NSInteger width = (NSInteger)ceil(size.width * scale), height = (NSInteger)ceil(size.height * scale);
+    if (width < 4 || height < 4 || width > 1024 || height > 1024)
+        return NO;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:width pixelsHigh:height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:width * 4 bitsPerPixel:32];
+    NSGraphicsContext *context = rep ? [NSGraphicsContext graphicsContextWithBitmapImageRep:rep] : nil;
+    if (context == nil)
+        return NO;
+    [NSGraphicsContext saveGraphicsState];
+    [NSGraphicsContext setCurrentContext:context];
+    [[NSColor clearColor] setFill];
+    NSRectFillUsingOperation(NSMakeRect(0.0, 0.0, width, height), NSCompositingOperationCopy);
+    [image drawInRect:NSMakeRect(0.0, 0.0, width, height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+    [NSGraphicsContext restoreGraphicsState];
+
+    const unsigned char *data = [rep bitmapData];
+    NSInteger bytesPerRow = [rep bytesPerRow];
+    NSInteger count = width * height;
+    // 0 = ink, 1 = clear and not yet visited, 2 = reached from the edge, 3+ = enclosed areas
+    NSMutableData *labelData = [NSMutableData dataWithLength:(NSUInteger)count];
+    NSMutableData *stackData = [NSMutableData dataWithLength:(NSUInteger)count * sizeof(NSInteger)];
+    unsigned char *labels = (unsigned char *)[labelData mutableBytes];
+    NSInteger *stack = (NSInteger *)[stackData mutableBytes];
+    NSInteger x, y, i;
+    for (y = 0; y < height; y++)
+        for (x = 0; x < width; x++)
+            labels[y * width + x] = data[y * bytesPerRow + x * 4 + 3] < 96 ? 1 : 0;
+
+    // fills the clear area around `start` with `label`; returns its size and the sum of its coordinates
+    NSInteger (^fill)(NSInteger, unsigned char, double *, double *) = ^NSInteger(NSInteger start, unsigned char label, double *sumX, double *sumY){
+        NSInteger top = 0, size = 0;
+        stack[top++] = start;
+        labels[start] = label;
+        while (top > 0) {
+            NSInteger p = stack[--top], px = p % width, py = p / width;
+            size++;
+            *sumX += px;
+            *sumY += py;
+            NSInteger neighbours[4] = {px > 0 ? p - 1 : -1, px + 1 < width ? p + 1 : -1, py > 0 ? p - width : -1, py + 1 < height ? p + width : -1};
+            NSInteger n;
+            for (n = 0; n < 4; n++) {
+                if (neighbours[n] >= 0 && labels[neighbours[n]] == 1) {
+                    labels[neighbours[n]] = label;
+                    stack[top++] = neighbours[n];
+                }
+            }
+        }
+        return size;
+    };
+    double ignoredX = 0.0, ignoredY = 0.0;
+    for (x = 0; x < width; x++) {
+        if (labels[x] == 1) fill(x, 2, &ignoredX, &ignoredY);
+        if (labels[(height - 1) * width + x] == 1) fill((height - 1) * width + x, 2, &ignoredX, &ignoredY);
+    }
+    for (y = 0; y < height; y++) {
+        if (labels[y * width] == 1) fill(y * width, 2, &ignoredX, &ignoredY);
+        if (labels[y * width + width - 1] == 1) fill(y * width + width - 1, 2, &ignoredX, &ignoredY);
+    }
+    NSInteger bestSize = 0;
+    double bestX = 0.0, bestY = 0.0;
+    for (i = 0; i < count; i++) {
+        if (labels[i] == 1) {
+            double sumX = 0.0, sumY = 0.0;
+            NSInteger size = fill(i, 3, &sumX, &sumY);
+            if (size > bestSize) {
+                bestSize = size;
+                bestX = sumX / size;
+                bestY = sumY / size;
+            }
+        }
+    }
+    // a few pixels between anti-aliased strokes are not a lens
+    if (bestSize < 16)
+        return NO;
+    // bitmap rows run from the top; the image's points from the bottom
+    *center = NSMakePoint((bestX + 0.5) / scale, size.height - (bestY + 0.5) / scale);
+    *radius = sqrt((double)bestSize / M_PI) / scale;
+    return YES;
+}
+
+// The Ask field's search button: the system's own glass, as the field shows it
+// (with its menu arrow), with a question mark in the lens. A template image,
+// so it follows the appearance and the disabled state like the original.
+- (void)putQuestionMarkInSearchGlass {
+    NSButtonCell *buttonCell = [(NSSearchFieldCell *)[field cell] searchButtonCell];
+    NSImage *glass = [buttonCell image];
+    NSPoint lensCenter = NSZeroPoint;
+    CGFloat lensRadius = 0.0;
+    if (glass == nil || SKAskFindLens(glass, &lensCenter, &lensRadius) == NO)
+        return;
+    // Heavy and rounded: at 1x the lens is only 6 or 7 pixels across, where
+    // a thin stroke blurs away; rounded ends keep the hook and dot apart.
+    CGFloat targetHeight = 1.5 * lensRadius;
+    NSFont *font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightHeavy];
+    if (@available(macOS 10.15, *)) {
+        NSFontDescriptor *rounded = [[font fontDescriptor] fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
+        if (rounded)
+            font = [NSFont fontWithDescriptor:rounded size:10.0] ?: font;
+    }
+    // the glyph through AppKit's text system, which picks it as it would for drawing
+    NSTextStorage *glyphStorage = [[NSTextStorage alloc] initWithString:@"?" attributes:@{NSFontAttributeName: font}];
+    NSLayoutManager *glyphLayoutManager = [[NSLayoutManager alloc] init];
+    [glyphStorage addLayoutManager:glyphLayoutManager];
+    if ([glyphLayoutManager numberOfGlyphs] == 0)
+        return;
+    CGGlyph glyph = [glyphLayoutManager CGGlyphAtIndex:0];
+    NSFont *glyphFont = [glyphStorage attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL] ?: font;
+    NSBezierPath *mark = [NSBezierPath bezierPath];
+    [mark moveToPoint:NSZeroPoint];
+    [mark appendBezierPathWithCGGlyph:glyph inFont:glyphFont];
+    NSRect bounds = [mark bounds];
+    if (NSHeight(bounds) <= 0.0 || NSWidth(bounds) <= 0.0)
+        return;
+    // as large as the lens allows, centred on the lens, not on the image
+    CGFloat factor = MIN(targetHeight / NSHeight(bounds), 1.3 * lensRadius / NSWidth(bounds));
+    NSAffineTransform *transform = [NSAffineTransform transform];
+    [transform translateXBy:lensCenter.x yBy:lensCenter.y];
+    [transform scaleBy:factor];
+    [transform translateXBy:-NSMidX(bounds) yBy:-NSMidY(bounds)];
+    [mark transformUsingAffineTransform:transform];
+
+    NSSize size = [glass size];
+    NSImage *image = [NSImage imageWithSize:size flipped:NO drawingHandler:^BOOL(NSRect dstRect){
+        [glass drawInRect:dstRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+        [[NSColor blackColor] setFill];
+        [mark fill];
+        return YES;
+    }];
+    [image setTemplate:YES];
+    // also how it is recognised from outside (the self-test)
+    [image setAccessibilityDescription:NSLocalizedString(@"Ask options", @"Accessibility description")];
+    [buttonCell setImage:image];
+    if ([buttonCell alternateImage])
+        [buttonCell setAlternateImage:image];
+}
+
 // The strip is the Find bar itself: FindBar.xib is loaded again and its bar
 // (SKTopBarView with the "Not found" label, search field, previous/next
 // control and Done, and all its constraints) is taken over. So both bars have
@@ -523,13 +662,16 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     [field unbind:NSValueBinding];
     [field setStringValue:@""];
     [field setIdentifier:SKAskQuestionFieldIdentifier];
-    [field setPlaceholderString:NSLocalizedString(@"Ask", @"placeholder")];
+    // the same word as the Find bar's field; the magnifying glass with a
+    // question mark, and VoiceOver's label, tell the two apart
+    [field setPlaceholderString:NSLocalizedString(@"Inquire", @"placeholder")];
     [field setSearchMenuTemplate:[self optionsMenu]];
+    [self putQuestionMarkInSearchGlass];
     [field setDelegate:self];
     // sent as the text changes and when it is cleared (Return is handled in -control:textView:doCommandBySelector:)
     [field setTarget:self];
     [field setAction:@selector(questionFieldAction:)];
-    [field setAccessibilityLabel:NSLocalizedString(@"question", @"Accessibility description")];
+    [field setAccessibilityLabel:NSLocalizedString(@"Ask", @"Accessibility description")];
 
     // where Find says "Not found": the short status, shown and hidden the same way
     idleStatusText = [statusLabel stringValue];
@@ -802,8 +944,6 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledAnswerAreaUpdate) object:nil];
     answerAreaUpdateScheduled = NO;
     historyIndex = NSNotFound;
-    // closing the bar puts a Pages Only error notice away too
-    [self dismissNoticeUpdatingPanel:NO];
     if (animate) {
         [[answerArea animator] setAlphaValue:0.0];
         [[shadowView animator] setAlphaValue:0.0];
@@ -982,9 +1122,6 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         }
     }
 
-    // the next question puts a Pages Only error notice away
-    [self dismissNoticeUpdatingPanel:YES];
-
     if ([[questionHistory lastObject] isEqualToString:question] == NO)
         [questionHistory addObject:question];
     historyIndex = NSNotFound;
@@ -1025,9 +1162,6 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 - (void)cancelOrClose {
     if (awaitingAnswer)
         [self stopAnswer];
-    else if (pagesOnly && noticeExchange)
-        // the Pages Only error notice goes first; the next Esc closes the bar
-        [self dismissNoticeUpdatingPanel:YES];
     else
         [self remove:nil];
 }
@@ -1099,8 +1233,6 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     currentExchange = exchange;
     renderedExchange = nil;
     followsAnswer = YES;
-    if (pagesOnly)
-        noticeExchange = exchange;
     [self renderNow];
 }
 
@@ -1302,11 +1434,6 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 // A link to a citation (revealed when clicked) or a question (asked again).
 - (NSString *)linkForTarget:(id)target {
     NSUInteger i;
-    if (renderingNotice) {
-        // the notice's links are its own, so the transcript's numbering is untouched
-        [noticeLinkTargets addObject:target];
-        return [NSString stringWithFormat:@"%@%lu", SKAskNoticeLinkPrefix, (unsigned long)([noticeLinkTargets count] - 1)];
-    }
     if (linkCursor == NSNotFound) {
         [linkTargets addObject:target];
         i = [linkTargets count] - 1;
@@ -1625,8 +1752,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         return line;
     };
 
-    // the Pages Only notice is the error alone
-    if ([[exchange question] length] > 0 && renderingNotice == NO)
+    if ([[exchange question] length] > 0)
         appendParagraph([[NSAttributedString alloc] initWithString:[exchange question] attributes:questionAttributes]);
 
     if (exchange == currentExchange && awaitingAnswer) {
@@ -1794,59 +1920,23 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     [self updatePanelAfterTranscriptChange];
 }
 
-// After the transcript changed: in Pages Only the panel shows only the notice
-// (rendered again, it can change with the key sheet), and a streaming answer
-// costs no layout at all; otherwise the transcript is measured as always.
+// After the transcript changed: in Pages Only nothing is shown or laid out
+// (a streaming answer costs no layout at all); otherwise the transcript is
+// measured as always.
 - (void)updatePanelAfterTranscriptChange {
-    if (pagesOnly) {
-        [self renderNotice];
+    if (pagesOnly)
         [self updateControls];
-    } else {
-        [self updateAnswerArea];
-    }
-}
-
-// Renders the Pages Only error notice into its own storage, and the panel
-// shows it (or nothing). The one writer of the height does the rest.
-- (void)renderNotice {
-    NSAttributedString *notice = nil;
-    [noticeLinkTargets removeAllObjects];
-    if (noticeExchange) {
-        renderingNotice = YES;
-        notice = [self attributedStringForExchange:noticeExchange isFirst:YES];
-        renderingNotice = NO;
-    }
-    if ([notice length] > 0 || [noticeStorage length] > 0) {
-        if ([notice isEqualToAttributedString:noticeStorage] == NO) {
-            [noticeStorage beginEditing];
-            [noticeStorage setAttributedString:notice ?: [[NSAttributedString alloc] init]];
-            [noticeStorage endEditing];
-        }
-        followsAnswer = YES;
-        [self updateAnswerArea];
-    }
-}
-
-- (void)dismissNoticeUpdatingPanel:(BOOL)updatePanel {
-    if (noticeExchange == nil)
-        return;
-    noticeExchange = nil;
-    [noticeLinkTargets removeAllObjects];
-    [noticeStorage setAttributedString:[[NSAttributedString alloc] init]];
-    if (updatePanel)
+    else
         [self updateAnswerArea];
 }
 
-// Pages Only came on or went off (the reader changed the setting): show the
-// notice or the transcript, without animation, through -updateAnswerArea.
+// Pages Only came on or went off (the reader changed the setting): hide the
+// panel or show the transcript, without animation, through -updateAnswerArea.
 - (void)pagesOnlyDidChange {
     BOOL newValue = [session pagesOnly];
     if (newValue == pagesOnly)
         return;
     pagesOnly = newValue;
-    noticeExchange = nil;
-    [noticeLinkTargets removeAllObjects];
-    [noticeStorage setAttributedString:[[NSAttributedString alloc] init]];
     followsAnswer = YES;
     [self updateAnswerArea];
     [self updateControls];
@@ -2007,8 +2097,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if (isRemovingBar || [[self view] window] == nil)
         return;
 
-    // what the panel shows: the transcript, or in Pages Only the error notice
-    [answerArea showTextStorage:pagesOnly ? noticeStorage : nil];
+    // what the panel shows: the transcript, or in Pages Only nothing (the
+    // transcript keeps no layout manager then, so writing it costs nothing)
+    [answerArea showTextStorage:pagesOnly ? blankStorage : nil];
     BOOL hasText = [[answerArea displayedTextStorage] length] > 0;
     if (pagesOnly && hasText == NO && [answerArea isHidden]) {
         // nothing to show and nothing shown: no measuring, no scrolling
@@ -2027,10 +2118,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
     lastTextHeight = hasText ? [answerArea layOutTextAndReturnFittingHeight] : 0.0;
     lastMeasuredWidth = NSWidth([textView frame]);
-    // the notice opens just tall enough for itself (the reader's height is for
-    // the transcript), unless the reader is dragging the panel
-    CGFloat cap = (pagesOnly && isDraggingHeight == NO) ? [self maximumAnswerHeight] : [self answerHeightCap];
-    CGFloat height = MIN(lastTextHeight, cap);
+    CGFloat height = MIN(lastTextHeight, [self answerHeightCap]);
     [answerArea updateForHeight:height];
     if (fabs(height - [answerHeightConstraint constant]) >= 0.5) {
         [answerHeightConstraint setConstant:height];
@@ -2231,18 +2319,10 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         string = [link absoluteString];
     else if ([link isKindOfClass:[NSString class]])
         string = link;
-    NSArray *targets = nil;
-    NSString *prefix = nil;
-    if ([string hasPrefix:SKAskNoticeLinkPrefix]) {
-        targets = noticeLinkTargets;
-        prefix = SKAskNoticeLinkPrefix;
-    } else if ([string hasPrefix:SKAskLinkPrefix]) {
-        targets = linkTargets;
-        prefix = SKAskLinkPrefix;
-    } else {
+    if ([string hasPrefix:SKAskLinkPrefix] == NO)
         return NO;
-    }
-    NSInteger i = [[string substringFromIndex:[prefix length]] integerValue];
+    NSArray *targets = linkTargets;
+    NSInteger i = [[string substringFromIndex:[SKAskLinkPrefix length]] integerValue];
     if (i < 0 || (NSUInteger)i >= [targets count])
         return YES;
     id target = [targets objectAtIndex:(NSUInteger)i];
@@ -2263,9 +2343,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
 // The exchange the character at charIndex belongs to.
 - (SKAskBarExchange *)exchangeAtIndex:(NSUInteger)charIndex {
-    // the Pages Only notice is all the panel shows
-    if ([answerArea displayedTextStorage] == noticeStorage)
-        return noticeExchange;
+    // in Pages Only the panel shows nothing
+    if ([answerArea displayedTextStorage] != [answerArea textStorage])
+        return nil;
     if (currentExchange && charIndex >= frozenLength)
         return currentExchange;
     for (SKAskBarExchange *exchange in frozenExchanges) {
@@ -2366,6 +2446,42 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     NSAccessibilityPostNotificationWithUserInfo([answerArea textView], NSAccessibilityAnnouncementRequestedNotification, @{NSAccessibilityAnnouncementKey: NSLocalizedString(@"Answer ready", @"Accessibility announcement"), NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
 }
 
+// Writes a page failure under the finished exchange whose answer made the
+// page (the latest one with a Failed page, else the latest question). Returns
+// NO when there is none, and the error is handled like any other.
+- (BOOL)attachPageFailure:(NSError *)error {
+    SKAskBarExchange *target = nil;
+    for (SKAskBarExchange *exchange in [frozenExchanges reverseObjectEnumerator]) {
+        for (SKAskWorkPage *page in [[exchange answer] workPages]) {
+            if ([page state] == SKAskWorkPageStateFailed) {
+                target = exchange;
+                break;
+            }
+        }
+        if (target)
+            break;
+    }
+    if (target == nil) {
+        for (SKAskBarExchange *exchange in [frozenExchanges reverseObjectEnumerator]) {
+            if ([[exchange question] length] > 0 && [exchange errorMessage] == nil) {
+                target = exchange;
+                break;
+            }
+        }
+    }
+    if (target == nil)
+        return NO;
+    [target setErrorMessage:[[error localizedDescription] length] > 0 ? [error localizedDescription] : NSLocalizedString(@"The question could not be answered.", @"Error message")];
+    NSString *suggestion = [error localizedRecoverySuggestion];
+    [target setErrorSuggestion:[suggestion length] > 0 && [[target errorMessage] rangeOfString:suggestion].location == NSNotFound ? suggestion : nil];
+    // No Ask Again link: a finished exchange keeps its number of links when it
+    // is rendered again; the suggestion says to ask again.
+    [target setRetryable:NO];
+    [self renderFrozenExchangeAgain:target];
+    [self updateControls];
+    return YES;
+}
+
 // Whether asking the same question again may work (network trouble, a busy
 // or failing server), as opposed to a problem with the key, the document,
 // the question or the account.
@@ -2394,6 +2510,12 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
 - (void)askSession:(SKAskSession *)aSession didFailWithError:(NSError *)error {
     if (aSession != session)
+        return;
+    // A page that could not be made is reported after its answer finished,
+    // maybe while a later question streams: it belongs to the answer that
+    // made the page, so it is written under that question, never as an entry
+    // of its own, and nothing about the question in flight changes.
+    if ([[error domain] isEqualToString:SKAskErrorDomain] && [error code] == SKAskErrorPageFailed && [self attachPageFailure:error])
         return;
     BOOL wasAwaiting = awaitingAnswer;
     awaitingAnswer = NO;
@@ -2427,9 +2549,6 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     BOOL keyError = [[error domain] isEqualToString:SKAskErrorDomain] &&
                     ([error code] == SKAskErrorMissingAPIKey || [error code] == SKAskErrorInvalidAPIKey);
     followsAnswer = YES;
-    // in Pages Only the error is the one thing the panel shows
-    if (pagesOnly)
-        noticeExchange = currentExchange;
     if (keyError) {
         // keep it as the current exchange, so asking again replaces it
         [currentExchange setReplaceable:YES];

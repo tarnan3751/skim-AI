@@ -59,7 +59,8 @@ typedef NS_ERROR_ENUM(SKAskErrorDomain, SKAskErrorCode) {
     SKAskErrorRateLimited,       // 429
     SKAskErrorOverloaded,        // 529 / overloaded_error
     SKAskErrorAPI,               // any other API error; server message in localizedDescription
-    SKAskErrorCancelled          // never sent to the delegate; internal use
+    SKAskErrorCancelled,         // never sent to the delegate; internal use
+    SKAskErrorPageFailed         // a page could not be made (typeset): a Pages Only page, or a new version of a page in any mode; description "The page “<title>” could not be made.", the typesetter's error (if any) under NSUnderlyingErrorKey. May follow -askSession:didFinishAnswer: for the same question
 };
 // Every NSError the session reports has a user-presentable
 // localizedDescription and, usually, a localizedRecoverySuggestion saying

@@ -40,6 +40,7 @@
 #import "SKMainWindowController_FullScreen.h"
 #import "SKLeftSideViewController.h"
 #import "SKMainWindowController_AskPages.h"
+#import "SKMainWindowController_UI.h"
 #import "SKRightSideViewController.h"
 #import "SKMainToolbarController.h"
 #import <Quartz/Quartz.h>
@@ -840,8 +841,10 @@
     
     if ([searchString length] == 0) {
         
-        if ([self displaysFindPane])
+        if ([self displaysFindPane]) {
             [leftSideController displayTableAtIndex:mwcFlags.leftSidePaneState animate:YES];
+            [self revealCurrentPageInLeftSidePane];
+        }
         [self updateRightStatus];
         
         [self setSearchResults:nil];

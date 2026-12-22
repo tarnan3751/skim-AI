@@ -56,6 +56,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)updateTocSelectionHighlights;
 
+/// Scrolls the left pane to the current page's row; only when the reader
+/// brings the pane or a tab of it into view (see the comment in the .m).
+- (void)revealCurrentPageInLeftSidePane;
+
 @end
 
 NS_ASSUME_NONNULL_END

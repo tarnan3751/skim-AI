@@ -397,9 +397,13 @@
     return [[self selectedRowIndexes] lastIndex];
 }
 
+// The fork's choice (Find and Ask): the contents pane never follows the
+// document. Typing in the list scrolls the list; a page number typed in the
+// document (which shares this helper) only selects the row where it is.
 - (void)typeSelectHelperSelectItemAtIndex:(NSUInteger)itemIndex {
     [self selectRowIndexes:[NSIndexSet indexSetWithIndex:itemIndex] byExtendingSelection:NO];
-    [self scrollRowToVisible:itemIndex];
+    if ([[self window] firstResponder] == self)
+        [self scrollRowToVisible:itemIndex];
 }
 
 - (void)typeSelectHelperDidFailToFindMatchForSearchString:(NSString *)searchString {

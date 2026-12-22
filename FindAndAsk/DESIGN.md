@@ -384,6 +384,42 @@ confuse it with page images, which are document pages sent *to* Claude.
     a modified copy (font tables only; `Tests/pagekit/tikz/patch_run_tex.py`).
     `PageKit/vendor/VERSIONS` lists every version and source. This matters
     if the app is ever given to anyone else.
+- **Pages Only** (the fourth choice in the "Claude's Pages" menu group). The
+  answer panel never opens: Claude is told to put the whole of every reply
+  on one page, written as a concise, professional handout with figures only
+  where they are needed; a reply without a page becomes a page made from its
+  text; the page opens over the document by itself when it is typeset. An
+  error shows nothing in the bar in this mode (the reader's choice): the
+  failed exchange is in the transcript, which appears when the mode is
+  changed back. The transcript is written as always but not attached to the
+  text view, so a streaming reply costs no layout.
+- **A page written again under the same title replaces the earlier one in
+  place**, in every mode: the earlier version stays listed (`beingReplaced`)
+  until the new one is typeset, then the session swaps it at the same index
+  (`SKAskSessionDidReplaceWorkPageNotification`,
+  `-currentVersionOfWorkPage:`). The history sent to the API keeps every
+  version exactly as received.
+- **Page references.** Claude writes (p. 12), (pp. 12-14); the typesetter
+  resolves them against the document's printed page labels, draws them as
+  quiet links and returns their rectangles (`pageLinks`, in the typeset
+  page's coordinates). The overlay hit-tests those rectangles itself: no
+  link annotation and no URL ever exists, so nothing can be opened outside
+  the app. A click puts the page away and shows the document at that page.
+- **Claude's pages are treated as pages of the document**, because every
+  attempt to style them as a feature came back as "not seamless". Rows in
+  the list are built from the thumbnail table's own cell and row views (same
+  thumbnail, same rounded highlight, the reader's thumbnail size), with
+  page-shaped thumbnails (the top of the sheet cropped to the document's
+  page proportions) and the title in one line under them. The open page has
+  no title bar: it is a sheet on the document view's background, with its
+  page shadow, at the document's zoom; "Save as PDF…" is in the row's
+  context menu. Switching is immediate and one thing is selected at a time
+  across both lists. The section shows at most as many rows at once as the
+  document has pages and may fill the pane (the reader's rule).
+- **The left pane does not follow the document** (a change to Skim's own
+  behaviour, at the reader's request): a page change selects the row but
+  never scrolls the pane; `-revealCurrentPageInLeftSidePane` runs only when
+  the reader opens the pane or switches tabs.
 - Nothing is written to disk: a page is `NSData` that lives as long as the
   conversation. The overlay's "Save as PDF…" panel is the one exception.
 - Modes (`SKAskWorkPagesMode`): Automatic, Only When Asked, Off. Off with no
