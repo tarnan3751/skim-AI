@@ -4781,6 +4781,7 @@ static NSScrollView *SKSTFirstScrollView(NSView *root) {
         NSString *string = [labelView isKindOfClass:[NSTextField class]] ? [(NSTextField *)labelView stringValue] : nil;
         NSString *toolTip = [labelView toolTip];
         BOOL errorText = SKSTContains(string, @"\u26A0") || SKSTContains(string, [self errorWords]);
+        BOOL errorTip = SKSTContains(toolTip, @"\u26A0") || SKSTContains(toolTip, [self errorWords]);
         // the user's rule is about what shows: visible error text fails;
         // error text kept in a hidden label is reported only
         if (errorText && label) {
@@ -4791,11 +4792,14 @@ static NSScrollView *SKSTFirstScrollView(NSView *root) {
             [self setHiddenErrorSamples:[self hiddenErrorSamples] + 1];
             [self setLabelErrorText:string];
         }
-        if ([toolTip length] > 0) {
-            if (label)
-                [self setToolTipSamples:[self toolTipSamples] + 1];
-            else
+        // a visible status with its own tool tip (so a truncated status can be
+        // read) is fine; a tool tip on a hidden label, or one with error
+        // wording, is not
+        if ([toolTip length] > 0 && (label == nil || errorTip)) {
+            if (label == nil)
                 [self setHiddenToolTipSamples:[self hiddenToolTipSamples] + 1];
+            else
+                [self setToolTipSamples:[self toolTipSamples] + 1];
             [self setLabelToolTipText:toolTip];
         }
         if ([self overlayIsShown] || [self displayedWorkPage] != nil)
@@ -5143,8 +5147,15 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
         [NSApp postEvent:drag atStart:NO];
     [NSApp postEvent:up atStart:NO];
     NSString *how;
-    if (gated) {
-        how = @"gate bypassed: -mouseDown: called on the hit view";
+    if (gated && table && (hit == table || [hit isDescendantOf:table])) {
+        // a reader's click on a row: during a real mouse-down NSTableView's
+        // hitTest: returns the table itself for a cell's image view (it looks
+        // at the current event), so the window calls -mouseDown: on the table;
+        // a stand-alone hitTest: has no current event and returns the subview
+        how = [NSString stringWithFormat:@"gate bypassed: -mouseDown: called on the table %@ (the hit view was %@)", [table className], [hit className] ?: @"nil"];
+        [table mouseDown:down];
+    } else if (gated) {
+        how = [NSString stringWithFormat:@"gate bypassed: -mouseDown: called on the hit view %@", [hit className] ?: @"nil"];
         [hit mouseDown:down];
     } else {
         how = @"through -[NSApplication sendEvent:]";
@@ -5427,10 +5438,10 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
                 [t statusLabelText] ?: @"hidden", toolTip ?: @"", (long)[t askButtonSegmentTag], (long)[t rowsBeforeAsk], (long)[t pagesRowCount]);
         [t check:[t panelShownSamples] == 0 && [t panelSuppressed] name:@"pages-only-error-panel-stays-closed" detail:[NSString stringWithFormat:@"not suppressed on %lu of %lu samples; first: %@", (unsigned long)[t panelShownSamples], (unsigned long)[t panelSamples], [t panelFirstShown] ?: @"never"]];
         SKSTLog(@"PAGESONLY %@ label while the request failed: visible with error text on %lu sample(s), hidden but holding error text on %lu; text \"%@\"; tool tip on %lu visible / %lu hidden sample(s): \"%@\"; visible strings [%@]", [t scn], (unsigned long)[t labelErrorSamples], (unsigned long)[t hiddenErrorSamples], [t labelErrorText] ?: @"", (unsigned long)[t toolTipSamples], (unsigned long)[t hiddenToolTipSamples], [t labelToolTipText] ?: @"", [[t visibleLabels] componentsJoinedByString:@" | "]);
-        if ([t hiddenErrorSamples] > 0 || [t hiddenToolTipSamples] > 0)
-            SKSTLog(@"INFO %@ the hidden label kept error text or a tool tip (not shown, so not a failure): \"%@\" / \"%@\"", [t scn], [t labelErrorText] ?: @"", [t labelToolTipText] ?: @"");
+        if ([t hiddenErrorSamples] > 0)
+            SKSTLog(@"INFO %@ the hidden label's string kept error text (not shown, so not a failure): \"%@\"", [t scn], [t labelErrorText] ?: @"");
         [t check:[t labelErrorSamples] == 0 && [t statusLabelText] == nil name:@"pages-only-error-label-silent" detail:[NSString stringWithFormat:@"visible with error text on %lu sample(s) (\"%@\"); label now %@", (unsigned long)[t labelErrorSamples], [t labelErrorText] ?: @"", [t statusLabelText] ?: @"hidden"]];
-        [t check:[t toolTipSamples] == 0 name:@"pages-only-error-no-tooltip" detail:[NSString stringWithFormat:@"tool tip on a visible label on %lu sample(s) (\"%@\"); now \"%@\"", (unsigned long)[t toolTipSamples], [t labelToolTipText] ?: @"", toolTip ?: @""]];
+        [t check:[t toolTipSamples] == 0 && [t hiddenToolTipSamples] == 0 && ([t statusLabelText] != nil || [toolTip length] == 0) name:@"pages-only-error-no-tooltip" detail:[NSString stringWithFormat:@"tool tip with error wording on a visible label on %lu sample(s), any tool tip on the hidden label on %lu (\"%@\"); now \"%@\"", (unsigned long)[t toolTipSamples], (unsigned long)[t hiddenToolTipSamples], [t labelToolTipText] ?: @"", toolTip ?: @""]];
         [t check:[t askButtonSegmentTag] == 0 && [t isBusy] == NO name:@"pages-only-error-control-back-to-ask" detail:[t askControlDescription]];
         NSView *spinner = [t barSubview:SKSTSpinnerID];
         [t check:spinner == nil || [spinner isHiddenOrHasHiddenAncestor] name:@"pages-only-error-spinner-hidden" detail:spinner ? @"shown" : @"no SKAskSpinner"];
@@ -5905,7 +5916,8 @@ static const NSInteger SKSTTabThumbnails = 0, SKSTTabOutline = 1, SKSTTabPages =
     [self check:titleLine >= titleHeight - 0.5 && titleLine <= titleHeight + 4.5 name:[@"claude-row-height-thumbnail-plus-title-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"row %.1f = document row %.1f + %.1f for the title line (title field %.1f high)", pageRow, docRow, titleLine, titleHeight]];
     NSSize ownSize = [[image image] size], docSize = [[docImage image] size];
     [self check:[image image] && [docImage image] && fabs(ownSize.width - docSize.width) <= 1.0 && fabs(ownSize.height - docSize.height) <= 1.0 name:[@"claude-thumbnail-image-size-like-document-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"%@ / %@", NSStringFromSize(ownSize), NSStringFromSize(docSize)]];
-    [self check:title == nil || fabs(NSWidth([title frame]) - (NSWidth([pages rectOfRow:0]) - 4.0)) <= 3.0 name:[@"claude-row-title-width-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"title %.1f wide in a row %.1f wide (expected about the row less 4)", NSWidth([title frame]), NSWidth([pages rectOfRow:0])]];
+    // the title is centred under the thumbnail: the image column's width less 4
+    [self check:title && docImage && fabs(NSWidth([title frame]) - (NSWidth([docImage frame]) - 4.0)) <= 3.0 name:[@"claude-row-title-width-" stringByAppendingString:moment] detail:[NSString stringWithFormat:@"title %.1f wide; the document row's image view %.1f wide, less 4 = %.1f", NSWidth([title frame]), NSWidth([docImage frame]), NSWidth([docImage frame]) - 4.0]];
     // page-shaped: the first document page's proportions (rotation swaps them)
     PDFPage *first = [[[self pdfView] document] pageCount] > 0 ? [[[self pdfView] document] pageAtIndex:0] : nil;
     NSRect box = [first boundsForBox:[[self pdfView] displayBox]];
@@ -6096,6 +6108,7 @@ static const NSInteger SKSTTabThumbnails = 0, SKSTTabOutline = 1, SKSTTabPages =
         [t selectLeftPaneTab:SKSTTabPages];
     }]];
     [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObjectsFromArray:[SKAskSelfTest pinnedRowsDrawnSteps:@"rows-after-return" capture:YES]];
     [steps addObject:[SKAskSelfTest action:@"no sample with two or no selections" run:^(SKAskSelfTest *t) {
         [t stopPaneWatch];
         NSIndexSet *thumbs = [[t thumbnailTable] selectedRowIndexes];
@@ -6221,7 +6234,7 @@ static const NSInteger SKSTTabThumbnails = 0, SKSTTabOutline = 1, SKSTTabPages =
         [t selectLeftPaneTab:SKSTTabPages];
     }]];
     [steps addObject:[SKAskSelfTest sleep:0.8]];
-    [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [t leftPaneListArea]; } name:@"pages-tab-after-switch-revealed"]];
+    [steps addObjectsFromArray:[SKAskSelfTest pinnedRowsDrawnSteps:@"pages-tab-after-switch-revealed" capture:YES]];
     [steps addObject:[SKAskSelfTest action:@"back to page 1 for the document scroll" run:^(SKAskSelfTest *t) {
         NSString *revealed = nil;
         BOOL shown = [t currentThumbnailRevealed:&revealed];
@@ -6270,10 +6283,66 @@ static const NSInteger SKSTTabThumbnails = 0, SKSTTabOutline = 1, SKSTTabPages =
     return [tops componentsJoinedByString:@","];
 }
 
+// Round 10 (lead's item 5): after a return to the pages tab, every one of
+// Claude's rows that intersects the pinned clip view has a row view in the
+// window, not hidden, whose thumbnail has an image; one line of the list's
+// state, and row 0's thumbnail centre against the section's background
+// (sampled from the window's own drawing).
+- (void)checkPinnedRowsDrawn:(NSString *)moment {
+    NSTableView *table = [self pagesTableView];
+    NSScrollView *scroll = [table enclosingScrollView];
+    NSClipView *clip = [scroll contentView];
+    __block NSUInteger rowViews = 0;
+    [table enumerateAvailableRowViewsUsingBlock:^(NSTableRowView *rowView, NSInteger row) { rowViews++; }];
+    NSMutableArray *problems = [NSMutableArray array];
+    NSUInteger checked = 0;
+    for (NSInteger row = 0; row < [table numberOfRows]; row++) {
+        if (NSIntersectsRect([table rectOfRow:row], [clip bounds]) == NO)
+            continue;
+        checked++;
+        NSView *rowView = [table rowViewAtRow:row makeIfNecessary:NO];
+        NSImageView *image = [self imageViewInPagesCell:[self pagesCellAtRow:row]];
+        if (rowView == nil)
+            [problems addObject:[NSString stringWithFormat:@"row %ld: no row view", (long)row]];
+        else if ([rowView window] != [self window] || [rowView isHiddenOrHasHiddenAncestor])
+            [problems addObject:[NSString stringWithFormat:@"row %ld: row view %@ (in the window %d, hidden %d)", (long)row, [rowView className], [rowView window] == [self window], [rowView isHiddenOrHasHiddenAncestor]]];
+        else if ([image image] == nil)
+            [problems addObject:[NSString stringWithFormat:@"row %ld: no thumbnail image (image view %@)", (long)row, image ? @"present" : @"missing"]];
+    }
+    NSString *colours = @"no row 0";
+    BOOL differs = NO;
+    NSImageView *firstImage = [self imageViewInPagesCell:[self pagesCellAtRow:0]];
+    NSRect thumb = firstImage ? [self windowRectOfView:firstImage] : NSZeroRect;
+    NSRect section = [self windowRectOfView:[self pinnedSection]];
+    if (NSIsEmptyRect(thumb) == NO && NSIsEmptyRect(section) == NO) {
+        NSArray *samples = [self paintSamplesAt:@[[NSValue valueWithPoint:NSMakePoint(NSMidX(thumb), NSMidY(thumb))], [NSValue valueWithPoint:NSMakePoint(NSMinX(section) + 3.0, NSMinY(thumb) + 2.0)]]];
+        if ([samples count] == 2) {
+            differs = SKSTLargestColourDifference(@[[samples firstObject]], @[[samples lastObject]]) > 16;
+            colours = [NSString stringWithFormat:@"thumbnail centre %@, section background %@: %@", [samples firstObject], [samples lastObject], differs ? @"different" : @"THE SAME (blank?)"];
+        }
+    }
+    SKSTLog(@"PINNED %@ [%@] pinned table frame %@, clip bounds %@ frame %@ (%@), %ld rows, row 0 %@, %lu row view(s), table visibleRect %@, hidden %d; %lu row(s) in the clip checked; %@; %@", [self scn], moment, NSStringFromRect([table frame]), NSStringFromRect([clip bounds]), NSStringFromRect([clip frame]), [clip className] ?: @"no clip view", (long)[table numberOfRows], [table numberOfRows] > 0 ? NSStringFromRect([table rectOfRow:0]) : @"-", (unsigned long)rowViews, NSStringFromRect([table visibleRect]), [table isHiddenOrHasHiddenAncestor], (unsigned long)checked, [problems count] ? [problems componentsJoinedByString:@"; "] : @"every row drawn", colours);
+    [self check:[table numberOfRows] > 0 && checked > 0 && [problems count] == 0 && [table isHiddenOrHasHiddenAncestor] == NO name:[@"pinned-rows-drawn-after-tab-switch" stringByAppendingString:moment] detail:[problems count] ? [problems componentsJoinedByString:@"; "] : [NSString stringWithFormat:@"%lu row(s) in the clip, %@", (unsigned long)checked, colours]];
+}
+
+// Called after a return to the pages tab (the caller has waited 0.8 s):
+// checked at once and 1.5 s later, captured both times when asked.
++ (NSArray<SKSTStep> *)pinnedRowsDrawnSteps:(NSString *)name capture:(BOOL)capture {
+    NSMutableArray *steps = [NSMutableArray array];
+    [steps addObject:[self action:@"Claude's rows drawn after the tab switch" run:^(SKAskSelfTest *t) { [t checkPinnedRowsDrawn:@""]; }]];
+    if (capture)
+        [steps addObjectsFromArray:[self screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [t leftPaneListArea]; } name:[name stringByAppendingString:@"-at-once"]]];
+    [steps addObject:[self sleep:1.5]];
+    [steps addObject:[self action:@"Claude's rows drawn 1.5 s later" run:^(SKAskSelfTest *t) { [t checkPinnedRowsDrawn:@"-later"]; }]];
+    if (capture)
+        [steps addObjectsFromArray:[self screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [t leftPaneListArea]; } name:[name stringByAppendingString:@"-later"]]];
+    return steps;
+}
+
 - (BOOL)sectionCoversPane {
     NSRect pinned = [self windowRectOfView:[self pinnedSection]];
     NSRect pane = [self paneSideRect];
-    return NSHeight(pinned) >= NSHeight(pane) - 1.0;
+    return NSMaxY(pinned) >= NSMaxY(pane) - 1.0;   // reaches the pane's bottom (it starts under the pane's top bar)
 }
 
 // The reader's thumbnail size for this scenario only, in the argument domain (< 0: back to the stored value).
@@ -6951,8 +7020,12 @@ static NSBitmapImageRep *SKSTIconBitmap(NSImage *image, CGFloat scale, BOOL dark
         [t check:[t viewIsShown:pinned] == NO && [t overlayIsShown] == NO && [t displayedWorkPage] == nil name:@"first-tab-hides-pinned-and-closes-page" detail:[NSString stringWithFormat:@"pinned shown=%d, overlay shown=%d; %@", [t viewIsShown:pinned], [t overlayIsShown], [t leftPaneTabsDescription]]];
         [t check:[t askPagesSegmentShown] name:@"third-tab-stays-while-pages-exist" detail:[t leftPaneTabsDescription]];
         [t goToPageIndex:0];
+        // round 10: back to the pages tab: the section is put back into the pane
+        [t selectLeftPaneTab:2];
     }]];
-    [self addScenario:@"pages-combined-tab" timeout:50.0 steps:steps];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObjectsFromArray:[SKAskSelfTest pinnedRowsDrawnSteps:@"combined-tab-return" capture:YES]];
+    [self addScenario:@"pages-combined-tab" timeout:60.0 steps:steps];
 }
 
 #pragma mark Scenario helpers
@@ -7704,16 +7777,23 @@ static NSInteger SKSTLargestColourDifference(NSArray<NSString *> *a, NSArray<NSS
         NSTableView *table = [t pagesTableView];
         NSUInteger documentPages = [[[t pdfView] document] pageCount];
         NSInteger shownRows = MIN((NSInteger)documentPages, rows);
-        // round 10 (lead's correction): the top padding of the table's style is
-        // kept, so the height is ceil(NSMaxY of the last row shown) + 1
-        CGFloat rowsHeight = shownRows > 0 ? ceil(NSMaxY([table rectOfRow:shownRows - 1])) : 0.0;
-        CGFloat available = NSHeight(pane);
+        // round 10, final rule (-[SKAskPagesListController ...], lead's note b):
+        // all rows showing: the table's whole height (padding above the first
+        // and below the last) + 1; more rows than the document has pages: the
+        // bottom of the last row shown + 1 (padding above only), scrolling;
+        // either too tall for the room left under the pane's top bar: that room
+        CGFloat rowsHeight = 0.0;
+        if (rows > 0 && rows <= (NSInteger)documentPages)
+            rowsHeight = NSMaxY([table rectOfRow:rows - 1]) + NSMinY([table rectOfRow:0]);
+        else if (shownRows > 0)
+            rowsHeight = NSMaxY([table rectOfRow:shownRows - 1]);
+        CGFloat available = NSMaxY(pane) - NSMinY(pinned);   // from the section's top (under the pane's top bar) to the pane's bottom
         BOOL full = rowsHeight + 1.0 >= available - 0.5;
         CGFloat expected = full ? available : rowsHeight + 1.0;
         [t setSectionFull:full];
         SKSTLog(@"PINNED %@ %ld rows (document %lu pages); section %@; pane below its top bar %@; %ld rows need %.1f + 1; expected %.1f (%@); pinned document %.1f, visible %.1f; %@", [t scn], (long)rows, (unsigned long)documentPages, SKSTFrameString(pinned), SKSTFrameString(pane), (long)shownRows, rowsHeight, expected, full ? @"the whole pane, scrolling" : @"whole rows and the hairline", documentHeight, visibleHeight, [t describePinnedScroll]);
         [t check:rows == 6 name:@"six-pinned-rows" detail:[NSString stringWithFormat:@"%ld rows; %@", (long)rows, [t describeWorkPages]]];
-        [t check:fabs(NSHeight(pinned) - expected) <= 1.5 name:@"pinned-section-height-by-page-count" detail:[NSString stringWithFormat:@"section %.1f high, expected %.1f (%@)", NSHeight(pinned), expected, full ? @"the whole pane" : [NSString stringWithFormat:@"%ld rows + hairline", (long)shownRows]]];
+        [t check:fabs(NSHeight(pinned) - expected) <= 1.5 name:@"pinned-section-height-by-page-count" detail:[NSString stringWithFormat:@"section %.1f high, expected %.1f (%@)", NSHeight(pinned), expected, full ? [NSString stringWithFormat:@"the room under the pane's top bar: pane bottom %.1f - section top %.1f", NSMaxY(pane), NSMinY(pinned)] : [NSString stringWithFormat:@"%ld rows (+ padding) + hairline", (long)shownRows]]];
         if (full)
             [t check:documentHeight > visibleHeight + 1.0 name:@"pinned-list-scrolls-when-it-fills-the-pane" detail:[NSString stringWithFormat:@"rows need %.1f, %.1f visible", documentHeight, visibleHeight]];
         [t scrollThumbnailsToTop];
@@ -7823,7 +7903,10 @@ static NSInteger SKSTLargestColourDifference(NSArray<NSString *> *a, NSArray<NSS
     }]];
     [steps addObject:[SKAskSelfTest sleep:0.6]];
     [steps addObject:[SKAskSelfTest action:@"overlay closed; clean up" run:^(SKAskSelfTest *t) {
-        [t check:[t overlayIsShown] == NO name:@"document-thumbnail-closes-sixth-page" detail:[NSString stringWithFormat:@"overlay shown=%d", [t overlayIsShown]]];
+        if ((NSInteger)[t heightAfterDrag] < 0)
+            SKSTLog(@"INFO %@ no document thumbnail is clear of the section (it fills the pane, %@): document-thumbnail-closes-sixth-page is left out here; S55 and S73 click a thumbnail with the section short", [t scn], SKSTFrameString([t windowRectOfView:[t pinnedSection]]));
+        else
+            [t check:[t overlayIsShown] == NO name:@"document-thumbnail-closes-sixth-page" detail:[NSString stringWithFormat:@"overlay shown=%d", [t overlayIsShown]]];
         if ([t overlayIsShown])
             SKSTCallVoid([t windowController], @"hideAskWorkPage", nil);
         [t scrollThumbnailsToTop];
