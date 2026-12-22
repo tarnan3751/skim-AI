@@ -52,7 +52,16 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, readonly) NSScrollView *scrollView;
 @property (nonatomic, readonly) SKAskAnswerTextView *textView;
+/// The transcript. It is what the text view shows, unless another storage is
+/// shown with -showTextStorage: (Pages Only mode shows just an error notice);
+/// it keeps being written to either way, without being laid out.
 @property (nonatomic, readonly) NSTextStorage *textStorage;
+/// What the text view shows now: textStorage or the one passed to -showTextStorage:.
+@property (nonatomic, readonly) NSTextStorage *displayedTextStorage;
+/// Shows `storage` in the text view in place of what it shows now (nil: the
+/// transcript again). The layout manager moves to it, so the storage that is
+/// not shown has none and costs no layout.
+- (void)showTextStorage:(nullable NSTextStorage *)storage;
 @property (nonatomic, readonly) SKAskResizeHandle *resizeHandle;
 
 /// Sets the text column's width from the scroll view's width. Returns YES if

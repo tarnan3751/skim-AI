@@ -35,6 +35,18 @@ typedef NS_ERROR_ENUM(SKAskPageTypesetterErrorDomain, SKAskPageTypesetterErrorCo
              content:(NSString *)content
    completionHandler:(void (^)(NSData * _Nullable PDFData, NSError * _Nullable error))handler;
 
+/// What a page typeset with +typesetTitle:content:pageLabels:resultHandler:
+/// comes back with. figureReport as below. pageLinks: one dictionary per line
+/// box of each page reference in the page that resolved to a page of the
+/// document: @"page" (NSNumber, zero-based page index into pageLabels) and
+/// @"x", @"y", @"w", @"h" (NSNumber, points) in the typeset PDF page's own
+/// coordinates, origin at the bottom left of its media box. Neither array is
+/// ever nil; both are empty when there is nothing to report.
+typedef void (^SKAskPageTypesetterResultHandler)(NSData * _Nullable PDFData,
+                                                 NSArray<NSDictionary<NSString *, id> *> *figureReport,
+                                                 NSArray<NSDictionary<NSString *, NSNumber *> *> *pageLinks,
+                                                 NSError * _Nullable error);
+
 /// The same, and the figure report PageKit returned with the page: one
 /// dictionary per figure, in page order, with "kind" (NSString), "ok"
 /// (NSNumber BOOL), "ms" (NSNumber) and "note" (NSString, empty or why the
@@ -43,6 +55,15 @@ typedef NS_ERROR_ENUM(SKAskPageTypesetterErrorDomain, SKAskPageTypesetterErrorCo
 + (void)typesetTitle:(NSString *)title
              content:(NSString *)content
  figureReportHandler:(void (^)(NSData * _Nullable PDFData, NSArray<NSDictionary<NSString *, id> *> *figureReport, NSError * _Nullable error))handler;
+
+/// The same, and the document's printed page labels (index = page index), so
+/// that references such as (p. 12) in the page are resolved and returned as
+/// pageLinks. A label that matches wins, else a plain number from 1 to the
+/// page count; anything else stays text. nil or empty: no references.
++ (void)typesetTitle:(NSString *)title
+             content:(NSString *)content
+          pageLabels:(nullable NSArray<NSString *> *)pageLabels
+       resultHandler:(SKAskPageTypesetterResultHandler)handler;
 
 @end
 

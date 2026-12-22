@@ -18,6 +18,8 @@
 #import "NSWindow_SKExtensions.h"
 
 #define OVERLAY_FADE_DURATION 0.25
+// how soon a page that is ready to open by itself tries again while a mouse button is down
+#define AUTO_OPEN_RETRY_DELAY 0.2
 // Keeps the overlay's top below the title bar and the bars over the PDF:
 // below 490 (the bar's answer height) and 500 (the window holding its size),
 // so it can move the overlay but never the window.
@@ -117,16 +119,33 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
     return [askPageOverlay superview] ? [askPageOverlay page] : nil;
 }
 
+// Pages are held across time (rows, links, the overlay): always show the
+// newest version, never one a replacement has dropped.
+- (SKAskWorkPage *)currentVersionOfAskWorkPage:(SKAskWorkPage *)page {
+    if (page == nil || findAskController == nil)
+        return page;
+    return [[findAskController session] currentVersionOfWorkPage:page] ?: page;
+}
+
 - (void)showAskWorkPage:(SKAskWorkPage *)page {
+    [self showAskWorkPage:page takingFocus:YES];
+}
+
+// Opened by the reader, the page takes the focus. Opened by itself, it takes
+// it only from the document it now covers, never from the question field
+// or anything else the reader is in.
+- (void)showAskWorkPage:(SKAskWorkPage *)page takingFocus:(BOOL)takingFocus {
+    page = [self currentVersionOfAskWorkPage:page];
     if (page == nil)
         return;
     if ([self interactionMode] == SKPresentationMode) {
-        NSBeep();
+        if (takingFocus)
+            NSBeep();
         return;
     }
     if ([self hasOverview]) {
         [self hideOverviewWithCompletionHandler:^{
-            [self showAskWorkPage:page];
+            [self showAskWorkPage:page takingFocus:takingFocus];
         }];
         return;
     }
@@ -136,6 +155,7 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
         [askPageOverlay setTranslatesAutoresizingMaskIntoConstraints:NO];
         [askPageOverlay setDelegate:self];
     }
+    [askPageOverlay setDocumentPageCount:[[pdfView document] pageCount]];
     [askPageOverlay setPage:page];
 
     if ([askPageOverlay superview] == nil) {
@@ -176,7 +196,11 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
         [[self window] recalculateKeyViewLoop];
     }
 
-    [[self window] makeFirstResponder:[askPageOverlay preferredFirstResponder]];
+    NSWindow *window = [self window];
+    id firstResponder = [window firstResponder];
+    BOOL focusIsOnDocument = firstResponder == nil || firstResponder == window || ([firstResponder isKindOfClass:[NSView class]] && [(NSView *)firstResponder isDescendantOf:[pdfSplitViewController view]]);
+    if (takingFocus || focusIsOnDocument)
+        [window makeFirstResponder:[askPageOverlay preferredFirstResponder]];
 
     [leftSideController.askPagesListController selectPage:page];
     if ([self leftSidePaneIsOpen])
@@ -221,6 +245,11 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
     if (session == nil)
         return;
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleAskWorkPagesDidChangeNotification:) name:SKAskSessionWorkPagesDidChangeNotification object:session];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleAskWorkPageDidReplaceNotification:) name:SKAskSessionDidReplaceWorkPageNotification object:session];
+    __weak SKMainWindowController *weakSelf = self;
+    [leftSideController.askPagesListController setCurrentVersionOfPageHandler:^SKAskWorkPage *(SKAskWorkPage *aPage){
+        return [weakSelf currentVersionOfAskWorkPage:aPage];
+    }];
     [leftSideController.askPagesListController setPages:[session workPages]];
 }
 
@@ -296,20 +325,53 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
 #pragma mark Notifications
 
 - (void)handleAskWorkPagesDidChangeNotification:(NSNotification *)notification {
+    [self updateAskPagesWithChangedPage:[[notification userInfo] objectForKey:SKAskSessionWorkPageKey] replacedPage:nil];
+}
+
+// The new version is Ready and has taken the old one's place in workPages.
+- (void)handleAskWorkPageDidReplaceNotification:(NSNotification *)notification {
+    NSDictionary *userInfo = [notification userInfo];
+    SKAskWorkPage *oldPage = [userInfo objectForKey:SKAskSessionOldWorkPageKey];
+    SKAskWorkPage *newPage = [userInfo objectForKey:SKAskSessionNewWorkPageKey];
+    if (newPage)
+        [self updateAskPagesWithChangedPage:newPage replacedPage:oldPage];
+}
+
+// One path for every change of the pages, from either notification, so it
+// does not matter which the session posts, or whether both.
+- (void)updateAskPagesWithChangedPage:(SKAskWorkPage *)page replacedPage:(SKAskWorkPage *)oldPage {
     SKAskPagesListController *listController = leftSideController.askPagesListController;
-    SKAskWorkPage *page = [[notification userInfo] objectForKey:SKAskSessionWorkPageKey];
     NSArray<SKAskWorkPage *> *pages = [self askWorkPages];
-    BOOL isNew = page && [[listController pages] indexOfObjectIdenticalTo:page] == NSNotFound && [pages indexOfObjectIdenticalTo:page] != NSNotFound;
+    NSArray<SKAskWorkPage *> *listedPages = [listController pages];
+    BOOL isListed = NO;
+    for (SKAskWorkPage *listedPage in listedPages) {
+        if (listedPage == page || [self currentVersionOfAskWorkPage:listedPage] == page) {
+            isListed = YES;
+            break;
+        }
+    }
+    // a page new to the list, not a new version of a listed one
+    BOOL isNew = page && isListed == NO && [pages indexOfObjectIdenticalTo:page] != NSNotFound;
+    BOOL isReplacement = page && isNew == NO && oldPage != nil;
+    BOOL pagesOnly = [[findAskController session] pagesOnly];
 
     [listController setPages:pages];
-    if (page && isNew == NO)
+    if (page && isNew == NO && isReplacement == NO)
         [listController pageDidChange:page];
     [self updateAskPagesSegmentHavingPages:[pages count] > 0];
 
+    if ([pages count] == 0)
+        [askPagesToOpen removeAllObjects];
+
+    // the overlay follows: a dropped version gives way to its replacement at
+    // the reader's place, a page that is gone closes, a changed state shows
     SKAskWorkPage *displayedPage = [self displayedAskWorkPage];
     if (displayedPage) {
-        if ([pages indexOfObjectIdenticalTo:displayedPage] == NSNotFound)
+        SKAskWorkPage *currentPage = [self currentVersionOfAskWorkPage:displayedPage];
+        if ([pages indexOfObjectIdenticalTo:currentPage] == NSNotFound)
             [self hideAskWorkPageAnimating:NO];
+        else if (currentPage != displayedPage)
+            [askPageOverlay replacePage:currentPage];
         else if (displayedPage == page)
             [askPageOverlay setPage:page];
     }
@@ -321,6 +383,42 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
         [self showAskPagesTabUnlessSearching];
         [listController selectPage:page];
     }
+
+    // Pages Only: the question's page opens by itself once it is Ready
+    if (pagesOnly && isNew) {
+        if (askPagesToOpen == nil)
+            askPagesToOpen = [[NSMutableArray alloc] init];
+        if ([askPagesToOpen indexOfObjectIdenticalTo:page] == NSNotFound)
+            [askPagesToOpen addObject:page];
+    }
+    if (pagesOnly && isReplacement && [self displayedAskWorkPage] != page)
+        [self openAskWorkPageByItself:page];
+    if (page && [askPagesToOpen indexOfObjectIdenticalTo:page] != NSNotFound) {
+        if ([page state] == SKAskWorkPageStateReady) {
+            [askPagesToOpen removeObjectIdenticalTo:page];
+            [self openAskWorkPageByItself:page];
+        } else if ([page state] == SKAskWorkPageStateFailed) {
+            [askPagesToOpen removeObjectIdenticalTo:page];
+        }
+    }
+}
+
+// Unless the chat was closed meanwhile; not in the middle of a drag (the
+// answer panel's handle, a text selection, a scroller): once the mouse is up.
+- (void)openAskWorkPageByItself:(SKAskWorkPage *)page {
+    page = [self currentVersionOfAskWorkPage:page];
+    if (page == nil || [page state] != SKAskWorkPageStateReady || [self isFindAskBarVisible] == NO || [self interactionMode] == SKPresentationMode)
+        return;
+    if ([[self askWorkPages] indexOfObjectIdenticalTo:page] == NSNotFound)
+        return;
+    if ([NSEvent pressedMouseButtons] != 0) {
+        [self performSelector:@selector(openAskWorkPageByItself:) withObject:page afterDelay:AUTO_OPEN_RETRY_DELAY];
+        return;
+    }
+    if ([self displayedAskWorkPage] != page)
+        [self showAskWorkPage:page takingFocus:NO];
+    [self showAskPagesTabUnlessSearching];
+    [leftSideController.askPagesListController selectPage:page];
 }
 
 // The third tab comes with the first page and goes with the last; the pane
@@ -367,6 +465,17 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
 
 - (void)askPageOverlayViewDidClose:(SKAskPageOverlayView *)overlayView {
     [self hideAskWorkPageAnimating:YES];
+}
+
+// A reference such as (p. 12): as a click on that page's thumbnail, the page
+// is put away (its row stays to come back to) and the document goes there.
+- (void)askPageOverlayView:(SKAskPageOverlayView *)overlayView didClickDocumentPageAtIndex:(NSUInteger)pageIndex {
+    PDFDocument *document = [pdfView document];
+    if (pageIndex >= [document pageCount] || [self interactionMode] == SKPresentationMode)
+        return;
+    [self hideAskWorkPageAnimating:YES];
+    [pdfView goAndScrollToPage:[document pageAtIndex:pageIndex]];
+    [[self window] makeFirstResponder:pdfView];
 }
 
 #pragma mark SKFindAskControllerDelegate

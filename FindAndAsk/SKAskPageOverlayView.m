@@ -73,19 +73,80 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 
 @interface SKAskPageOverlayView ()
 - (void)readerDidInteractWithPage;
+- (NSUInteger)documentPageIndexOfLinkAtWindowPoint:(NSPoint)windowPoint;
+- (void)followLinkToDocumentPageAtIndex:(NSUInteger)pageIndex;
 @end
+
+// A press and release this close together, on the same reference, is a click;
+// anything more is a text selection or a scroll, which PDFView handles.
+#define LINK_CLICK_SLOP 3.0
 
 // PDFView does not promise to turn Esc into -cancelOperation: up the
 // responder chain, so this view does it, as the find bar's container does.
 // Keys and clicks also tell the overlay the reader has taken over the
 // scroll position.
-@interface SKAskPagePDFView : SKBasePDFView
+//
+// Page references are found by hit-testing the rectangles the typesetter
+// reported, not through link annotations: nothing in the document can then
+// be a URL, be opened elsewhere or be offered as a link to copy, and PDFView
+// keeps doing text selection over a reference. Like SKPDFView, the cursor
+// comes from the area of interest.
+@interface SKAskPagePDFView : SKBasePDFView {
+    NSUInteger linkPageIndexAtMouseDown;
+    NSPoint mouseDownLocation;
+}
 @property (nonatomic, weak) SKAskPageOverlayView *overlay;
 @end
 
 @implementation SKAskPagePDFView
 
 @synthesize overlay;
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        linkPageIndexAtMouseDown = NSNotFound;
+        mouseDownLocation = NSZeroPoint;
+    }
+    return self;
+}
+
+- (PDFAreaOfInterest)areaOfInterestForMouse:(NSEvent *)event {
+    // only the references are clickable: any link annotation of the page itself is not
+    PDFAreaOfInterest area = [super areaOfInterestForMouse:event] & ~kPDFLinkArea;
+    if ([overlay documentPageIndexOfLinkAtWindowPoint:[event locationInWindow]] != NSNotFound)
+        area |= kPDFLinkArea;
+    return area;
+}
+
+- (void)setCursorForAreaOfInterest:(PDFAreaOfInterest)area {
+    if ((area & kPDFLinkArea))
+        [[NSCursor pointingHandCursor] set];
+    else
+        [super setCursorForAreaOfInterest:area];
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    [super mouseMoved:event];
+    [self setCursorForAreaOfInterest:[self areaOfInterestForMouse:event]];
+}
+
+// A click on a reference: down and up on the same one, without moving. Both
+// ways PDFView may track are covered: in a loop inside -mouseDown: (the
+// mouse-up is then the current event when it returns), or with the mouse-up
+// delivered to -mouseUp:.
+- (void)finishLinkClickWithEvent:(NSEvent *)upEvent {
+    NSUInteger pageIndex = linkPageIndexAtMouseDown;
+    linkPageIndexAtMouseDown = NSNotFound;
+    if (pageIndex == NSNotFound || [upEvent type] != NSEventTypeLeftMouseUp || [upEvent window] != [self window])
+        return;
+    NSPoint upLocation = [upEvent locationInWindow];
+    if (fabs(upLocation.x - mouseDownLocation.x) > LINK_CLICK_SLOP || fabs(upLocation.y - mouseDownLocation.y) > LINK_CLICK_SLOP)
+        return;
+    if ([overlay documentPageIndexOfLinkAtWindowPoint:upLocation] != pageIndex)
+        return;
+    [overlay followLinkToDocumentPageAtIndex:pageIndex];
+}
 
 - (void)keyDown:(NSEvent *)event {
     if (SKAskIsEscapeEvent(event)) {
@@ -98,7 +159,17 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 
 - (void)mouseDown:(NSEvent *)event {
     [overlay readerDidInteractWithPage];
+    mouseDownLocation = [event locationInWindow];
+    linkPageIndexAtMouseDown = [event clickCount] == 1 ? [overlay documentPageIndexOfLinkAtWindowPoint:mouseDownLocation] : NSNotFound;
     [super mouseDown:event];
+    if (linkPageIndexAtMouseDown != NSNotFound && [[NSApp currentEvent] type] == NSEventTypeLeftMouseUp)
+        [self finishLinkClickWithEvent:[NSApp currentEvent]];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    [super mouseUp:event];
+    if (linkPageIndexAtMouseDown != NSNotFound)
+        [self finishLinkClickWithEvent:event];
 }
 
 - (void)cancelOperation:(id)sender {
@@ -127,14 +198,18 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
     SKAskWorkPage *page;
     SKAskWorkPageState shownState;
     BOOL showsPage;
-    // a newly shown page is held at its top, through the PDF view's first
-    // layouts and auto-scaling and while the overlay's height changes,
-    // until the reader scrolls
-    BOOL keepsPageTop;
-    BOOL pageTopScrollScheduled;
+    // A newly shown page is held at its top (a new version of the page shown
+    // at the reader's place), through the PDF view's first layouts and
+    // auto-scaling and while the overlay's height changes, until the reader
+    // scrolls. The place is a distance below the top of the page, so it
+    // survives a new version of a different height.
+    BOOL keepsPagePosition;
+    CGFloat pagePositionFromTop;
+    BOOL pagePositionScrollScheduled;
+    NSArray<NSDictionary *> *pageLinks;
 }
 
-@synthesize delegate;
+@synthesize delegate, documentPageCount;
 @dynamic page, preferredFirstResponder;
 
 - (NSButton *)headerButton {
@@ -319,46 +394,95 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
 
 #pragma mark Page position
 
-- (void)scrollPageToTop {
+- (void)scrollToKeptPagePosition {
     PDFDocument *document = [pdfView document];
     if ([pdfView isHidden] || [pdfView window] == nil || [document pageCount] == 0)
         return;
     PDFPage *firstPage = [document pageAtIndex:0];
     NSRect bounds = [firstPage boundsForBox:[pdfView displayBox]];
+    // within the page; past its end the clip view stops at the bottom
+    CGFloat y = fmax(NSMinY(bounds), NSMaxY(bounds) - pagePositionFromTop);
     // Skim's own positioning: the page point at the top of the clip view, insets included
-    SKDestination destination = {0, NSMakePoint(NSMinX(bounds), NSMaxY(bounds))};
+    SKDestination destination = {0, NSMakePoint(NSMinX(bounds), y)};
     [pdfView scrollToSKDestination:destination];
 }
 
+// How far below the top of the page the top of the view is now
+- (CGFloat)currentPagePositionFromTop {
+    if (keepsPagePosition)
+        return pagePositionFromTop;
+    PDFDocument *document = [pdfView document];
+    if ([pdfView window] == nil || [document pageCount] == 0)
+        return 0.0;
+    PDFPage *firstPage = [document pageAtIndex:0];
+    NSRect viewBounds = [pdfView bounds];
+    NSPoint topLeft = NSMakePoint(NSMinX(viewBounds), [pdfView isFlipped] ? NSMinY(viewBounds) : NSMaxY(viewBounds));
+    NSPoint point = [pdfView convertPoint:topLeft toPage:firstPage];
+    return fmax(0.0, NSMaxY([firstPage boundsForBox:[pdfView displayBox]]) - point.y);
+}
+
 // After the layout pass, once the PDF view has its size and its auto scale
-- (void)schedulePageTopScroll {
-    if (keepsPageTop == NO || pageTopScrollScheduled)
+- (void)schedulePagePositionScroll {
+    if (keepsPagePosition == NO || pagePositionScrollScheduled)
         return;
-    pageTopScrollScheduled = YES;
+    pagePositionScrollScheduled = YES;
     // self is meant to be kept until the block has run (explicit, for -Wimplicit-retain-self)
     dispatch_async(dispatch_get_main_queue(), ^{
-        self->pageTopScrollScheduled = NO;
-        if (self->keepsPageTop)
-            [self scrollPageToTop];
+        self->pagePositionScrollScheduled = NO;
+        if (self->keepsPagePosition)
+            [self scrollToKeptPagePosition];
     });
 }
 
 - (void)layout {
     [super layout];
-    [self schedulePageTopScroll];
+    [self schedulePagePositionScroll];
 }
 
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
-    [self schedulePageTopScroll];
+    [self schedulePagePositionScroll];
 }
 
 - (void)readerDidInteractWithPage {
-    keepsPageTop = NO;
+    keepsPagePosition = NO;
 }
 
 - (void)handleWillStartLiveScrollNotification:(NSNotification *)notification {
-    keepsPageTop = NO;
+    keepsPagePosition = NO;
+}
+
+#pragma mark Page references
+
+- (NSUInteger)documentPageIndexOfLinkAtWindowPoint:(NSPoint)windowPoint {
+    PDFDocument *document = [pdfView document];
+    if ([pageLinks count] == 0 || [document pageCount] == 0 || [pdfView isHidden])
+        return NSNotFound;
+    NSPoint viewPoint = [pdfView convertPoint:windowPoint fromView:nil];
+    PDFPage *firstPage = [document pageAtIndex:0];
+    if (NSMouseInRect(viewPoint, [pdfView bounds], [pdfView isFlipped]) == NO || [pdfView pageForPoint:viewPoint nearest:NO] != firstPage)
+        return NSNotFound;
+    NSPoint point = [pdfView convertPoint:viewPoint toPage:firstPage];
+    for (NSDictionary *link in pageLinks) {
+        if ([link isKindOfClass:[NSDictionary class]] == NO)
+            continue;
+        NSNumber *pageNumber = [link objectForKey:@"page"];
+        NSNumber *x = [link objectForKey:@"x"], *y = [link objectForKey:@"y"], *w = [link objectForKey:@"w"], *h = [link objectForKey:@"h"];
+        if ([pageNumber isKindOfClass:[NSNumber class]] == NO || [x isKindOfClass:[NSNumber class]] == NO || [y isKindOfClass:[NSNumber class]] == NO || [w isKindOfClass:[NSNumber class]] == NO || [h isKindOfClass:[NSNumber class]] == NO)
+            continue;
+        // a reference to a page the document does not have is plain text
+        NSInteger pageIndex = [pageNumber integerValue];
+        if (pageIndex < 0 || (NSUInteger)pageIndex >= documentPageCount)
+            continue;
+        if (NSPointInRect(point, NSMakeRect([x doubleValue], [y doubleValue], [w doubleValue], [h doubleValue])))
+            return (NSUInteger)pageIndex;
+    }
+    return NSNotFound;
+}
+
+- (void)followLinkToDocumentPageAtIndex:(NSUInteger)pageIndex {
+    if (pageIndex < documentPageCount)
+        [delegate askPageOverlayView:self didClickDocumentPageAtIndex:pageIndex];
 }
 
 #pragma mark Accessors
@@ -379,7 +503,17 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
     if (newPage == page && (page == nil || (showsPage && shownState == [page state])))
         return;
     page = newPage;
-    [self updateContent];
+    [self updateContentWithPagePositionFromTop:0.0];
+}
+
+- (void)replacePage:(SKAskWorkPage *)newPage {
+    if (newPage == nil || newPage == page) {
+        [self setPage:newPage];
+        return;
+    }
+    CGFloat position = showsPage && shownState == SKAskWorkPageStateReady ? [self currentPagePositionFromTop] : 0.0;
+    page = newPage;
+    [self updateContentWithPagePositionFromTop:position];
 }
 
 - (void)showContentView:(NSView *)view {
@@ -391,10 +525,11 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
         [pendingSpinner stopAnimation:nil];
 }
 
-- (void)updateContent {
+- (void)updateContentWithPagePositionFromTop:(CGFloat)position {
     NSWindow *window = [self window];
     BOOL hadFocus = window && [[window firstResponder] isKindOfClass:[NSView class]] && [(NSView *)[window firstResponder] isDescendantOf:self];
 
+    pageLinks = nil;
     if (page == nil) {
         showsPage = NO;
         [pdfView setDocument:nil];
@@ -415,17 +550,20 @@ static void SKAskSetLowPriorities(NSView *view, NSLayoutPriority horizontal) {
         document = [[PDFDocument alloc] initWithData:[page PDFData]];
 
     if ([document pageCount] > 0) {
+        pageLinks = [[page pageLinks] copy];
         [pdfView setDocument:document];
         [textView setString:@""];
         [saveButton setHidden:NO];
         [self showContentView:pdfView];
-        // a new document: its top, now and after PDFKit has done its bookkeeping (as Skim's snapshots wait)
-        keepsPageTop = YES;
+        // a new document: its top (or the reader's place in the version it
+        // replaces), now and after PDFKit has done its bookkeeping (as Skim's snapshots wait)
+        keepsPagePosition = YES;
+        pagePositionFromTop = fmax(0.0, position);
         [self setNeedsLayout:YES];
-        [self schedulePageTopScroll];
+        [self schedulePagePositionScroll];
         DISPATCH_MAIN_AFTER_SEC(0.25, ^{
-            if (self->keepsPageTop)
-                [self scrollPageToTop];
+            if (self->keepsPagePosition)
+                [self scrollToKeptPagePosition];
         });
     } else if (shownState == SKAskWorkPageStatePending) {
         [pdfView setDocument:nil];

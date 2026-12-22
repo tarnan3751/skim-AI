@@ -63,6 +63,10 @@
 // Links in the transcript: this prefix and an index into linkTargets (a
 // citation to reveal, or a question to ask again).
 static NSString * const SKAskLinkPrefix = @"skim-find-and-ask:";
+// Links in the Pages Only error notice: an index into noticeLinkTargets
+static NSString * const SKAskNoticeLinkPrefix = @"skim-find-and-ask-notice:";
+
+static char SKAskPagesOnlyObservationContext;
 
 // Where to create a key; the same domain the error messages name
 static NSString * const SKAskAPIKeysURLString = @"https://platform.claude.com/settings/keys";
@@ -190,6 +194,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 - (void)answerClipViewBoundsDidChange:(NSNotification *)notification;
 - (void)contentViewFrameDidChange:(NSNotification *)notification;
 - (void)workPagesDidChange:(NSNotification *)notification;
+- (void)workPageWasReplaced:(NSNotification *)notification;
 @end
 
 // The view tree (all Auto Layout except the text view, the scroll view's document view):
@@ -208,9 +213,21 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 // An answer keeps streaming while the bar is hidden (Done, or swapped for the
 // find bar); only Stop, Esc while answering, a new question, New
 // Conversation, another document and closing the window stop it.
+//
+// Pages Only (session.pagesOnly): there is no chat. The transcript is still
+// written, to a text storage nothing lays out, and comes back when the mode
+// changes; the panel shows only an error notice, from its own storage. The
+// strip's status label and the ask/stop control say what is happening.
 
 @implementation SKFindAskController {
     SKAskSession *session;
+
+    // Pages Only
+    BOOL pagesOnly;
+    NSTextStorage *noticeStorage;
+    SKAskBarExchange *noticeExchange;
+    NSMutableArray *noticeLinkTargets;
+    BOOL renderingNotice;
 
     SKTopBarView *strip;
     NSSearchField *field;
@@ -288,6 +305,12 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         [session setDelegate:self];
         // pages finish typesetting after their answer: their footer links follow
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(workPagesDidChange:) name:SKAskSessionWorkPagesDidChangeNotification object:session];
+        // a link to a page that was written again goes to the new version, titled as it is
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(workPageWasReplaced:) name:SKAskSessionDidReplaceWorkPageNotification object:session];
+        [session addObserver:self forKeyPath:@"pagesOnly" options:0 context:&SKAskPagesOnlyObservationContext];
+        pagesOnly = [session pagesOnly];
+        noticeStorage = [[NSTextStorage alloc] init];
+        noticeLinkTargets = [[NSMutableArray alloc] init];
         linkCursor = NSNotFound;
         frozenExchanges = [[NSMutableArray alloc] init];
         linkTargets = [[NSMutableArray alloc] init];
@@ -312,6 +335,8 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    @try { [session removeObserver:self forKeyPath:@"pagesOnly" context:&SKAskPagesOnlyObservationContext]; }
+    @catch (id e) {}
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [session setDelegate:nil];
     [session cancel];
@@ -417,7 +442,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         NSArray<NSArray *> *workPagesModes = @[
             @[@(SKAskWorkPagesModeAutomatic), NSLocalizedString(@"Automatic", @"Menu item title"), NSLocalizedString(@"Claude makes a page when you ask for one, or when a diagram or a worked derivation helps", @"Tool tip message")],
             @[@(SKAskWorkPagesModeWhenAsked), NSLocalizedString(@"Only When Asked", @"Menu item title"), NSLocalizedString(@"Claude makes a page only when you ask for one", @"Tool tip message")],
-            @[@(SKAskWorkPagesModeOff), NSLocalizedString(@"Off", @"Menu item title"), NSLocalizedString(@"Answers stay in the chat", @"Tool tip message")]];
+            @[@(SKAskWorkPagesModeOff), NSLocalizedString(@"Off", @"Menu item title"), NSLocalizedString(@"Answers stay in the chat", @"Tool tip message")],
+            // tag 203; the chat panel stays closed and every answer is a page
+            @[@(SKAskWorkPagesModePagesOnly), NSLocalizedString(@"Pages Only", @"Menu item title"), NSLocalizedString(@"Claude answers only with pages: no chat, and each question gets a page that opens by itself", @"Tool tip message")]];
         for (NSArray *modeInfo in workPagesModes) {
             NSNumber *mode = [modeInfo objectAtIndex:0];
             NSMenuItem *item = [menu addItemWithTitle:[modeInfo objectAtIndex:1] action:@selector(selectWorkPagesMode:) target:self tag:WORK_PAGES_MODE_TAG_BASE + [mode integerValue]];
@@ -775,6 +802,8 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduledAnswerAreaUpdate) object:nil];
     answerAreaUpdateScheduled = NO;
     historyIndex = NSNotFound;
+    // closing the bar puts a Pages Only error notice away too
+    [self dismissNoticeUpdatingPanel:NO];
     if (animate) {
         [[answerArea animator] setAlphaValue:0.0];
         [[shadowView animator] setAlphaValue:0.0];
@@ -953,6 +982,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         }
     }
 
+    // the next question puts a Pages Only error notice away
+    [self dismissNoticeUpdatingPanel:YES];
+
     if ([[questionHistory lastObject] isEqualToString:question] == NO)
         [questionHistory addObject:question];
     historyIndex = NSNotFound;
@@ -993,6 +1025,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 - (void)cancelOrClose {
     if (awaitingAnswer)
         [self stopAnswer];
+    else if (pagesOnly && noticeExchange)
+        // the Pages Only error notice goes first; the next Esc closes the bar
+        [self dismissNoticeUpdatingPanel:YES];
     else
         [self remove:nil];
 }
@@ -1064,6 +1099,8 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     currentExchange = exchange;
     renderedExchange = nil;
     followsAnswer = YES;
+    if (pagesOnly)
+        noticeExchange = exchange;
     [self renderNow];
 }
 
@@ -1100,7 +1137,7 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     [askControl setHelp:awaitingAnswer ? NSLocalizedString(@"Stop", @"Tool tip message") : NSLocalizedString(@"Ask", @"Tool tip message") forSegment:0];
     [askControl setEnabled:awaitingAnswer || [question length] > 0];
 
-    BOOL busy = awaitingAnswer || [session isIndexing];
+    BOOL busy = awaitingAnswer || [session isIndexing] || (pagesOnly && [self isTypesettingPageOfLastAnswer]);
     NSString *status = busy ? [self shortStatusString] : nil;
     BOOL showsStatus = [status length] > 0;
     // hidden, the label holds Find's own text, so it keeps exactly the room Find's does
@@ -1112,7 +1149,8 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         [spinner startAnimation:nil];
     else
         [spinner stopAnimation:nil];
-    NSString *longStatus = busy ? [self statusString] : nil;
+    // in Pages Only the strip says it all; the panel's longer wording is for the chat
+    NSString *longStatus = busy ? (pagesOnly ? status : [self statusString]) : nil;
     [statusLabel setToolTip:longStatus];
     [spinner setToolTip:longStatus];
     [spinner setAccessibilityLabel:longStatus];
@@ -1126,7 +1164,10 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if ([activity length] > 0)
         return activity;
     if (awaitingAnswer && [session isMakingWorkPage])
-        return NSLocalizedString(@"Making a page…", @"Short status message");
+        return pagesOnly ? NSLocalizedString(@"Writing a page…", @"Short status message") : NSLocalizedString(@"Making a page…", @"Short status message");
+    // Pages Only: after the answer, until its page is ready to open
+    if (pagesOnly && awaitingAnswer == NO && [self isTypesettingPageOfLastAnswer])
+        return NSLocalizedString(@"Typesetting…", @"Short status message");
     switch ([session state]) {
         case SKAskSessionStateIndexing:
             return NSLocalizedString(@"Reading…", @"Short status message");
@@ -1135,7 +1176,8 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         case SKAskSessionStateWaiting:
             return retryStatus ? NSLocalizedString(@"Busy, retrying…", @"Short status message") : NSLocalizedString(@"Thinking…", @"Short status message");
         case SKAskSessionStateStreaming:
-            return NSLocalizedString(@"Answering…", @"Short status message");
+            // in Pages Only no chat text is shown, so "answering" would promise something
+            return pagesOnly ? NSLocalizedString(@"Thinking…", @"Short status message") : NSLocalizedString(@"Answering…", @"Short status message");
         case SKAskSessionStateIdle:
         default:
             if (awaitingAnswer)
@@ -1260,6 +1302,11 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 // A link to a citation (revealed when clicked) or a question (asked again).
 - (NSString *)linkForTarget:(id)target {
     NSUInteger i;
+    if (renderingNotice) {
+        // the notice's links are its own, so the transcript's numbering is untouched
+        [noticeLinkTargets addObject:target];
+        return [NSString stringWithFormat:@"%@%lu", SKAskNoticeLinkPrefix, (unsigned long)([noticeLinkTargets count] - 1)];
+    }
     if (linkCursor == NSNotFound) {
         [linkTargets addObject:target];
         i = [linkTargets count] - 1;
@@ -1475,7 +1522,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         return nil;
     NSMutableAttributedString *line = [[NSMutableAttributedString alloc] initWithString:NSLocalizedString(@"Claude made:", @"Label before the list of pages Claude made") attributes:attributes];
     BOOL first = YES;
-    for (SKAskWorkPage *page in pages) {
+    for (SKAskWorkPage *originalPage in pages) {
+        // the newest version: a page written again under the same title replaced this one
+        SKAskWorkPage *page = [session currentVersionOfWorkPage:originalPage] ?: originalPage;
         [line appendAttributedString:[[NSAttributedString alloc] initWithString:first ? @" " : @", " attributes:attributes]];
         first = NO;
         NSMutableDictionary *titleAttributes = [attributes mutableCopy];
@@ -1576,7 +1625,8 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         return line;
     };
 
-    if ([[exchange question] length] > 0)
+    // the Pages Only notice is the error alone
+    if ([[exchange question] length] > 0 && renderingNotice == NO)
         appendParagraph([[NSAttributedString alloc] initWithString:[exchange question] attributes:questionAttributes]);
 
     if (exchange == currentExchange && awaitingAnswer) {
@@ -1727,19 +1777,128 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         // tail changes either way; a selection that ran into it is cut back
         // to the text that is left.
         NSTextView *textView = [answerArea textView];
+        // a selection only means something in the storage the text view shows
+        BOOL isShown = [answerArea displayedTextStorage] == textStorage;
         NSRange selection = [textView selectedRange];
         [textStorage beginEditing];
         [textStorage replaceCharactersInRange:replaceRange withAttributedString:replacement];
         [textStorage endEditing];
         NSUInteger newLength = [textStorage length];
-        if (NSMaxRange(selection) > newLength || NSMaxRange([textView selectedRange]) > newLength) {
+        if (isShown && (NSMaxRange(selection) > newLength || NSMaxRange([textView selectedRange]) > newLength)) {
             NSUInteger location = MIN(selection.location, newLength);
             [textView setSelectedRange:NSMakeRange(location, MIN(NSMaxRange(selection), newLength) - location)];
         }
     }
     renderedExchange = [attrString copy];
 
+    [self updatePanelAfterTranscriptChange];
+}
+
+// After the transcript changed: in Pages Only the panel shows only the notice
+// (rendered again, it can change with the key sheet), and a streaming answer
+// costs no layout at all; otherwise the transcript is measured as always.
+- (void)updatePanelAfterTranscriptChange {
+    if (pagesOnly) {
+        [self renderNotice];
+        [self updateControls];
+    } else {
+        [self updateAnswerArea];
+    }
+}
+
+// Renders the Pages Only error notice into its own storage, and the panel
+// shows it (or nothing). The one writer of the height does the rest.
+- (void)renderNotice {
+    NSAttributedString *notice = nil;
+    [noticeLinkTargets removeAllObjects];
+    if (noticeExchange) {
+        renderingNotice = YES;
+        notice = [self attributedStringForExchange:noticeExchange isFirst:YES];
+        renderingNotice = NO;
+    }
+    if ([notice length] > 0 || [noticeStorage length] > 0) {
+        if ([notice isEqualToAttributedString:noticeStorage] == NO) {
+            [noticeStorage beginEditing];
+            [noticeStorage setAttributedString:notice ?: [[NSAttributedString alloc] init]];
+            [noticeStorage endEditing];
+        }
+        followsAnswer = YES;
+        [self updateAnswerArea];
+    }
+}
+
+- (void)dismissNoticeUpdatingPanel:(BOOL)updatePanel {
+    if (noticeExchange == nil)
+        return;
+    noticeExchange = nil;
+    [noticeLinkTargets removeAllObjects];
+    [noticeStorage setAttributedString:[[NSAttributedString alloc] init]];
+    if (updatePanel)
+        [self updateAnswerArea];
+}
+
+// Pages Only came on or went off (the reader changed the setting): show the
+// notice or the transcript, without animation, through -updateAnswerArea.
+- (void)pagesOnlyDidChange {
+    BOOL newValue = [session pagesOnly];
+    if (newValue == pagesOnly)
+        return;
+    pagesOnly = newValue;
+    noticeExchange = nil;
+    [noticeLinkTargets removeAllObjects];
+    [noticeStorage setAttributedString:[[NSAttributedString alloc] init]];
+    followsAnswer = YES;
     [self updateAnswerArea];
+    [self updateControls];
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (context == &SKAskPagesOnlyObservationContext) {
+        if ([NSThread isMainThread])
+            [self pagesOnlyDidChange];
+        else
+            dispatch_async(dispatch_get_main_queue(), ^{ [self pagesOnlyDidChange]; });
+    } else {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+    }
+}
+
+// Pages Only: a page of the latest answer is still being typeset, or is the
+// new version of a page that is being replaced.
+- (BOOL)isTypesettingPageOfLastAnswer {
+    SKAskBarExchange *exchange = currentExchange;
+    if ([[[exchange answer] workPages] count] == 0)
+        exchange = [frozenExchanges lastObject];
+    for (SKAskWorkPage *page in [[exchange answer] workPages]) {
+        if ([page state] == SKAskWorkPageStatePending)
+            return YES;
+    }
+    return NO;
+}
+
+- (void)workPageWasReplaced:(NSNotification *)notification {
+    if ([self isViewLoaded] == NO)
+        return;
+    SKAskWorkPage *oldPage = [[notification userInfo] objectForKey:SKAskSessionOldWorkPageKey];
+    if (oldPage == nil)
+        return;
+    // every exchange that lists a version of it shows the new title and state
+    if (currentExchange && [self answer:[currentExchange answer] listsVersionOfWorkPage:oldPage])
+        [self setNeedsRender];
+    for (SKAskBarExchange *exchange in [frozenExchanges copy]) {
+        if ([self answer:[exchange answer] listsVersionOfWorkPage:oldPage])
+            [self renderFrozenExchangeAgain:exchange];
+    }
+    [self updateControls];
+}
+
+- (BOOL)answer:(SKAskAnswer *)answer listsVersionOfWorkPage:(SKAskWorkPage *)page {
+    SKAskWorkPage *current = [session currentVersionOfWorkPage:page] ?: page;
+    for (SKAskWorkPage *listed in [answer workPages]) {
+        if (listed == page || ([session currentVersionOfWorkPage:listed] ?: listed) == current)
+            return YES;
+    }
+    return NO;
 }
 
 // A finished exchange whose pages changed state (typesetting finished after
@@ -1776,12 +1935,14 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
             [later setTranscriptRange:NSMakeRange((NSUInteger)((NSInteger)laterRange.location + delta), laterRange.length)];
     }
     frozenLength = (NSUInteger)((NSInteger)frozenLength + delta);
-    [self updateAnswerArea];
+    [self updatePanelAfterTranscriptChange];
 }
 
 - (void)workPagesDidChange:(NSNotification *)notification {
     if ([self isViewLoaded] == NO)
         return;
+    // Pages Only says "Typesetting…" until the page is ready
+    [self updateControls];
     SKAskWorkPage *page = [[notification userInfo] objectForKey:SKAskSessionWorkPageKey];
     if (page == nil)
         return;
@@ -1846,7 +2007,16 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     if (isRemovingBar || [[self view] window] == nil)
         return;
 
-    BOOL hasText = [[answerArea textStorage] length] > 0;
+    // what the panel shows: the transcript, or in Pages Only the error notice
+    [answerArea showTextStorage:pagesOnly ? noticeStorage : nil];
+    BOOL hasText = [[answerArea displayedTextStorage] length] > 0;
+    if (pagesOnly && hasText == NO && [answerArea isHidden]) {
+        // nothing to show and nothing shown: no measuring, no scrolling
+        [shadowView setHidden:YES];
+        if ([answerHeightConstraint constant] >= 0.5)
+            [answerHeightConstraint setConstant:0.0];
+        return;
+    }
     [answerArea setHidden:hasText == NO];
     [shadowView setHidden:hasText == NO];
 
@@ -1857,7 +2027,10 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
     lastTextHeight = hasText ? [answerArea layOutTextAndReturnFittingHeight] : 0.0;
     lastMeasuredWidth = NSWidth([textView frame]);
-    CGFloat height = MIN(lastTextHeight, [self answerHeightCap]);
+    // the notice opens just tall enough for itself (the reader's height is for
+    // the transcript), unless the reader is dragging the panel
+    CGFloat cap = (pagesOnly && isDraggingHeight == NO) ? [self maximumAnswerHeight] : [self answerHeightCap];
+    CGFloat height = MIN(lastTextHeight, cap);
     [answerArea updateForHeight:height];
     if (fabs(height - [answerHeightConstraint constant]) >= 0.5) {
         [answerHeightConstraint setConstant:height];
@@ -2058,12 +2231,24 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
         string = [link absoluteString];
     else if ([link isKindOfClass:[NSString class]])
         string = link;
-    if ([string hasPrefix:SKAskLinkPrefix] == NO)
+    NSArray *targets = nil;
+    NSString *prefix = nil;
+    if ([string hasPrefix:SKAskNoticeLinkPrefix]) {
+        targets = noticeLinkTargets;
+        prefix = SKAskNoticeLinkPrefix;
+    } else if ([string hasPrefix:SKAskLinkPrefix]) {
+        targets = linkTargets;
+        prefix = SKAskLinkPrefix;
+    } else {
         return NO;
-    NSInteger i = [[string substringFromIndex:[SKAskLinkPrefix length]] integerValue];
-    if (i < 0 || (NSUInteger)i >= [linkTargets count])
+    }
+    NSInteger i = [[string substringFromIndex:[prefix length]] integerValue];
+    if (i < 0 || (NSUInteger)i >= [targets count])
         return YES;
-    id target = [linkTargets objectAtIndex:(NSUInteger)i];
+    id target = [targets objectAtIndex:(NSUInteger)i];
+    // never a version that was replaced
+    if ([target isKindOfClass:[SKAskWorkPage class]])
+        target = [session currentVersionOfWorkPage:target] ?: target;
     if ([target isKindOfClass:[NSString class]]) {
         [self askQuestion:target];
     } else if ([target isKindOfClass:[SKAskWorkPage class]]) {
@@ -2078,6 +2263,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
 
 // The exchange the character at charIndex belongs to.
 - (SKAskBarExchange *)exchangeAtIndex:(NSUInteger)charIndex {
+    // the Pages Only notice is all the panel shows
+    if ([answerArea displayedTextStorage] == noticeStorage)
+        return noticeExchange;
     if (currentExchange && charIndex >= frozenLength)
         return currentExchange;
     for (SKAskBarExchange *exchange in frozenExchanges) {
@@ -2239,6 +2427,9 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     BOOL keyError = [[error domain] isEqualToString:SKAskErrorDomain] &&
                     ([error code] == SKAskErrorMissingAPIKey || [error code] == SKAskErrorInvalidAPIKey);
     followsAnswer = YES;
+    // in Pages Only the error is the one thing the panel shows
+    if (pagesOnly)
+        noticeExchange = currentExchange;
     if (keyError) {
         // keep it as the current exchange, so asking again replaces it
         [currentExchange setReplaceable:YES];

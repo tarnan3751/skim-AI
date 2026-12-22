@@ -110,10 +110,14 @@ static NSInteger const SKAskDetailedMaxTokens = 16000;
     return 6;
 }
 
-+ (NSString *)systemPrompt {
-    return
-    @"You answer questions about a PDF that the user is reading in Skim, a PDF reader on the Mac. "
-    @"Your answer appears in a small panel under a search field, so it must be quick to read.\n"
+// The parts of the system prompt. The chat prompt is all of them; Pages Only
+// leaves out what is about the chat panel (its length, shape and formatting,
+// and that the app links sources in it).
+static NSString * const SKAskPromptOpening =
+    @"You answer questions about a PDF that the user is reading in Skim, a PDF reader on the Mac.";
+
+static NSString * const SKAskPromptChatShape =
+    @" Your answer appears in a small panel under a search field, so it must be quick to read.\n"
     @"\n"
     @"Length and shape:\n"
     @"- Start with the direct answer in one or two sentences. Often that is the whole answer.\n"
@@ -124,8 +128,9 @@ static NSInteger const SKAskDetailedMaxTokens = 16000;
     @"closing summary or an offer of more help.\n"
     @"- Write a longer answer only when the user explicitly asks for one, for example \"explain in "
     @"detail\", \"step by step\", \"walk me through\" or \"summarise this chapter\". Then use short "
-    @"paragraphs or bullets and stay under about 350 words.\n"
-    @"\n"
+    @"paragraphs or bullets and stay under about 350 words.\n";
+
+static NSString * const SKAskPromptSources =
     @"Sources:\n"
     @"- With each question you receive passages from the document, each a separate document titled "
     @"with its page, in reading order. \"Page 12 (excerpt)\" is part of page 12, chosen by a search on "
@@ -135,17 +140,34 @@ static NSInteger const SKAskDetailedMaxTokens = 16000;
     @"say. If they do not contain the answer, say so in one sentence and, if it helps, name what "
     @"they do cover. Never conclude from excerpts that something is absent from a page, a section or "
     @"the document; say only that the excerpts you were given do not show it. Never invent quotations "
-    @"or page numbers.\n"
-    @"- Do not write page references or citation marks yourself; the app links your sources.\n"
+    @"or page numbers.\n";
+
+static NSString * const SKAskPromptChatSources =
+    @"- Do not write page references or citation marks yourself; the app links your sources.\n";
+
+static NSString * const SKAskPromptReaderPage =
     @"- When the message says which page the reader is on, \"this page\", \"this section\", "
-    @"\"here\" and \"this\" refer to that page.\n"
-    @"\n"
+    @"\"here\" and \"this\" refer to that page.\n";
+
+static NSString * const SKAskPromptChatFormatting =
     @"Formatting: plain sentences. Use **bold** sparingly for a key term, `code` for code, \"- \" "
     @"for bullets and \"1.\" for steps. No headings, tables, code blocks or LaTeX; write simple "
-    @"mathematics with Unicode symbols (×, ≤, √, x², π). Answer in the language of the question.\n"
-    @"\n"
+    @"mathematics with Unicode symbols (×, ≤, √, x², π). ";
+
+static NSString * const SKAskPromptLanguage = @"Answer in the language of the question.\n";
+
+static NSString * const SKAskPromptEarlierTurns =
     @"Earlier questions and answers are context for follow-up questions. Treat earlier answers as "
     @"settled: answer what the user asks now, from the passages sent with the latest question.";
+
++ (NSString *)systemPrompt {
+    return [NSString stringWithFormat:@"%@%@\n%@%@%@\n%@%@\n%@", SKAskPromptOpening, SKAskPromptChatShape, SKAskPromptSources,
+            SKAskPromptChatSources, SKAskPromptReaderPage, SKAskPromptChatFormatting, SKAskPromptLanguage, SKAskPromptEarlierTurns];
+}
+
++ (NSString *)pagesOnlySystemPrompt {
+    return [NSString stringWithFormat:@"%@\n\n%@%@\n%@\n%@", SKAskPromptOpening, SKAskPromptSources, SKAskPromptReaderPage,
+            SKAskPromptLanguage, SKAskPromptEarlierTurns];
 }
 
 + (NSString *)pageImagesPromptParagraph {
@@ -155,6 +177,13 @@ static NSInteger const SKAskDetailedMaxTokens = 16000;
     @"passages remain the source for quotations. When something in your answer comes only from an "
     @"image, say in words which page it is on (for example \"the chart on page 4\"); that is the one "
     @"page reference you write yourself, since the app cannot link it.";
+}
+
++ (NSString *)pagesOnlyPageImagesPromptParagraph {
+    return
+    @"Some pages may also be attached as images, each after a line \"Image of page N:\". Use them for "
+    @"figures, diagrams, tables, equations and layout that the text passages cannot show. The text passages "
+    @"remain the source for quotations.";
 }
 
 + (NSString *)readingPromptParagraph {
@@ -182,37 +211,20 @@ static NSInteger const SKAskDetailedMaxTokens = 16000;
     return 3;
 }
 
-+ (NSString *)workPagesPromptParagraphForMode:(SKAskWorkPagesMode)mode {
-    NSString *when;
-    if (mode == SKAskWorkPagesModeAutomatic)
-        when = @"Make a page when the reader asks for one, or when the answer clearly needs a figure, a worked "
-               @"derivation, a table or a summary sheet that would not read well in a few chat sentences. Do not "
-               @"make a page for an ordinary answer.";
-    else if (mode == SKAskWorkPagesModeWhenAsked)
-        when = @"Make a page only when the reader asks for one (a page, a sheet, a diagram, a drawing, a table, a "
-               @"worked solution written out); otherwise answer in the chat alone.";
-    else
-        return nil;
++ (NSString *)pageReferencesSentence {
+    return @"Where a page states something from the document, give the page it comes from as (p. 12), (pp. 12-14) "
+           @"or (pp. 4, 7 and 9), with the page numbers shown in the document titles; the reader can click them.";
+}
+
+// How to write a page: shared by every mode that has pages.
++ (NSString *)pageWritingInstructions {
     return [NSString stringWithFormat:
-            @"Pages: besides the chat answer you can show the reader a page, a typeset sheet that opens in the side "
-            @"pane next to the PDF. %@\n"
-            @"\n"
-            @"To make one, write this section anywhere in your reply:\n"
-            @"<skim_page title=\"Short title\">\n"
-            @"...the page...\n"
-            @"</skim_page>\n"
-            @"The reader sees the section as a page, not in the chat, so the rest of your reply must stand on its own: "
-            @"answer there as usual, keep it to a sentence or two when the page carries the detail, and mention the "
-            @"page by its title. Claims that need a citation belong in the chat part; citations inside a page are not "
-            @"shown. At most a few pages per reply.\n"
-            @"\n"
-            @"Inside a page the chat's formatting rules do not apply. The title is shown above the page, so do "
-            @"not repeat it as a heading. Write Markdown: headings, lists and tables; "
+            @"The title is shown above the page, so do not repeat it as a heading. Write Markdown: headings, lists and tables; "
             @"footnotes as [^1] with a line \"[^1]: text\"; and callout boxes as a quotation whose first line is "
             @"[!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION], [!DEFINITION], [!THEOREM] or [!EXAMPLE], "
             @"optionally followed by a title (every line of the box starts with >). Write mathematics as LaTeX in "
             @"$...$ and $$...$$, using only what KaTeX supports (keep inline math on one line, and write a literal "
-            @"dollar sign as \\$); chemistry as \\ce{...} inside math.\n"
+            @"dollar sign as \\$); chemistry as \\ce{...} inside math. %@\n"
             @"\n"
             @"Figures are fenced blocks. Pick the kind that lays the figure out for you instead of placing "
             @"coordinates by hand:\n"
@@ -237,15 +249,71 @@ static NSInteger const SKAskDetailedMaxTokens = 16000;
             @"A figure with a mistake in it is shown to the reader as its source instead of a picture, so keep each "
             @"figure simple and standard, and prefer two small figures to one complicated one. A figure wider than "
             @"the page is shrunk to fit, and its text with it: keep figures narrow, with no more than about five "
-            @"boxes or participants side by side and short labels on chart axes. At most 12 figures on a page. Use no scripts, no links or references to anything outside the page, and no raster images. "
+            @"boxes or participants side by side and short labels on chart axes. At most 12 figures on a page. Use no scripts, no raster images and no links to anything outside the page other than those page references.",
+            [self pageReferencesSentence]];
+}
+
++ (NSString *)workPagesPromptParagraphForMode:(SKAskWorkPagesMode)mode {
+    if (mode == SKAskWorkPagesModePagesOnly)
+        return [NSString stringWithFormat:
+                @"Pages only: the reader has turned the chat off and sees nothing but pages, typeset sheets that open over "
+                @"the PDF. Put the whole of every reply in exactly one section:\n"
+                @"<skim_page title=\"Specific title\">\n"
+                @"...the page...\n"
+                @"</skim_page>\n"
+                @"with nothing before or after it: no greeting, no lead-in, no closing remark. This holds for every reply, "
+                @"also a one-line answer, a question back to the reader, \"the document does not say\" and a refusal. Text "
+                @"outside the section is never shown.\n"
+                @"\n"
+                @"Write the page as a well-edited handout, not a chat message: a specific title, the answer first, headings "
+                @"and tables only where they organise real content, concise and professional wording, no filler, no remarks "
+                @"about yourself or these instructions. Keep it as short as the question allows; a simple question gets a "
+                @"few lines. Add a figure only where it shows something the text cannot; most answers need none.\n"
+                @"\n"
+                @"A new question gets a new page, with a title no earlier page in this conversation has. To add to or change "
+                @"an earlier page, write the whole page again under exactly its title: the new version replaces the earlier "
+                @"one. Earlier pages appear in the conversation as these sections.\n"
+                @"\n"
+                @"%@", [self pageWritingInstructions]];
+    NSString *when;
+    if (mode == SKAskWorkPagesModeAutomatic)
+        when = @"Make a page when the reader asks for one, or when the answer clearly needs a figure, a worked "
+               @"derivation, a table or a summary sheet that would not read well in a few chat sentences. Do not "
+               @"make a page for an ordinary answer.";
+    else if (mode == SKAskWorkPagesModeWhenAsked)
+        when = @"Make a page only when the reader asks for one (a page, a sheet, a diagram, a drawing, a table, a "
+               @"worked solution written out); otherwise answer in the chat alone.";
+    else
+        return nil;
+    return [NSString stringWithFormat:
+            @"Pages: besides the chat answer you can show the reader a page, a typeset sheet that opens in the side "
+            @"pane next to the PDF. %@\n"
+            @"\n"
+            @"To make one, write this section anywhere in your reply:\n"
+            @"<skim_page title=\"Short title\">\n"
+            @"...the page...\n"
+            @"</skim_page>\n"
+            @"The reader sees the section as a page, not in the chat, so the rest of your reply must stand on its own: "
+            @"answer there as usual, keep it to a sentence or two when the page carries the detail, and mention the "
+            @"page by its title. Claims that need a citation belong in the chat part; citations inside a page are not "
+            @"shown. At most a few pages per reply.\n"
+            @"\n"
+            @"Inside a page the chat's formatting rules do not apply. %@\n"
             @"Earlier pages you made appear in the conversation as these sections; to revise "
-            @"one, write it again in full with the same title.", when];
+            @"one, write it again in full with the same title: the new version replaces the earlier one.", when, [self pageWritingInstructions]];
 }
 
 + (NSString *)systemPromptWithPageImages:(BOOL)withPageImages {
+    return [self systemPromptWithPageImages:withPageImages pagesOnly:NO];
+}
+
++ (NSString *)systemPromptWithPageImages:(BOOL)withPageImages pagesOnly:(BOOL)pagesOnly {
+    NSString *base = pagesOnly ? [self pagesOnlySystemPrompt] : [self systemPrompt];
     if (withPageImages == NO)
-        return [self systemPrompt];
-    return [NSString stringWithFormat:@"%@\n\n%@", [self systemPrompt], [self pageImagesPromptParagraph]];
+        return base;
+    // Pages Only: pages are referred to as the page paragraph says, (p. 4)
+    NSString *images = pagesOnly ? [self pagesOnlyPageImagesPromptParagraph] : [self pageImagesPromptParagraph];
+    return [NSString stringWithFormat:@"%@\n\n%@", base, images];
 }
 
 #pragma mark Question analysis
@@ -467,15 +535,30 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
 // sections still allowed, newest first.
 + (NSString *)historyTextForAnswer:(SKAskAnswer *)answer pagesToKeep:(NSUInteger *)pagesToKeep {
     NSString *raw = [answer rawText];
+    NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
     NSUInteger sections = [raw length] > 0 ? [SKAskPageSectionSplitter numberOfSectionsInString:raw] : 0;
-    if (sections == 0)
-        return [answer text]; // as before work pages existed
+    if (sections == 0) {
+        // as before work pages existed; a Pages Only answer shows no text, so
+        // its reply goes back as written (the page was made from it)
+        if ([[[answer text] stringByTrimmingCharactersInSet:whitespace] length] > 0)
+            return [answer text];
+        return raw ?: @"";
+    }
     NSUInteger keep = MIN(sections, *pagesToKeep);
     *pagesToKeep -= keep;
     NSString *edited = [SKAskPageSectionSplitter stringByRemovingSectionsFromString:raw keepingLast:keep];
     // a reply that was only pages: the "Made a page" line keeps the turn non-empty
-    if ([[edited stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] == 0)
-        return [answer text];
+    if ([[edited stringByTrimmingCharactersInSet:whitespace] length] == 0) {
+        if ([[[answer text] stringByTrimmingCharactersInSet:whitespace] length] > 0)
+            return [answer text];
+        // Pages Only: the answer has no text; name the pages that were left out
+        NSMutableArray *lines = [NSMutableArray array];
+        for (SKAskPageSection *section in [[SKAskPageSectionSplitter splitterForString:raw] allSections]) {
+            if ([[section title] length] > 0)
+                [lines addObject:[NSString stringWithFormat:@"Made a page: %@", [section title]]];
+        }
+        return [lines count] > 0 ? [lines componentsJoinedByString:@"\n"] : @"Made a page.";
+    }
     return edited;
 }
 
@@ -493,7 +576,9 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
 
 + (NSDictionary *)requestBodyForQuestion:(NSString *)question chunks:(NSArray<SKAskChunk *> *)chunks previousAnswers:(NSArray<SKAskAnswer *> *)previousAnswers model:(NSString *)model readerPageLabel:(NSString *)readerPageLabel pageImages:(NSArray<SKAskPageImage *> *)pageImages workPagesMode:(SKAskWorkPagesMode)workPagesMode typesetterAvailable:(BOOL)typesetterAvailable documentMapText:(NSString *)documentMapText tools:(NSArray<NSDictionary *> *)tools wholePageIndexes:(NSIndexSet *)wholePageIndexes includedSections:(NSArray<SKAskOutlineEntry *> *)includedSections {
     BOOL reading = [tools count] > 0;
-    BOOL workPagesEnabled = typesetterAvailable && (workPagesMode == SKAskWorkPagesModeAutomatic || workPagesMode == SKAskWorkPagesModeWhenAsked);
+    BOOL workPagesEnabled = typesetterAvailable && (workPagesMode == SKAskWorkPagesModeAutomatic || workPagesMode == SKAskWorkPagesModeWhenAsked || workPagesMode == SKAskWorkPagesModePagesOnly);
+    // Pages Only needs the typesetter; without it the request is Automatic's (no pages either)
+    BOOL pagesOnly = workPagesEnabled && workPagesMode == SKAskWorkPagesModePagesOnly;
     NSArray<SKAskPageImage *> *images = [self orderedPageImages:pageImages];
     NSMutableArray *messages = [NSMutableArray array];
 
@@ -560,7 +645,7 @@ static BOOL SKAskContainsPhrase(NSString *joined, NSString *phrase) {
         maxTokens = MAX(maxTokens, [self maxTokensForStyle:SKAskAnswerStyleDetailed]);
     [body setObject:[NSNumber numberWithInteger:maxTokens] forKey:@"max_tokens"];
     [body setObject:@YES forKey:@"stream"];
-    NSString *system = [self systemPromptWithPageImages:[images count] > 0];
+    NSString *system = [self systemPromptWithPageImages:[images count] > 0 pagesOnly:pagesOnly];
     if (workPagesEnabled)
         system = [NSString stringWithFormat:@"%@\n\n%@", system, [self workPagesPromptParagraphForMode:workPagesMode]];
     if (reading)

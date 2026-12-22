@@ -223,6 +223,12 @@ small { font-size: 0.85em; }
 
 .skp-image-alt { color: var(--skp-muted); font-style: italic; }
 
+/* A page reference that resolved to a page of the document: the app makes it
+   clickable. Quietly a link: the accent colour, nothing else; never broken
+   between "p." and its number (a reference is a few characters, it moves to
+   the next line whole). */
+.skp-pageref { color: var(--skp-accent); white-space: nowrap; }
+
 /* Figures drawn by libraries (Mermaid, Graphviz, Vega-Lite, TikZ): a little
    more air than a paragraph, centred, scaled down to the column, never up. */
 

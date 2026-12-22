@@ -1510,6 +1510,198 @@ def test_hostile_figures(browser, results, beacon):
 
 
 # ---------------------------------------------------------------------------
+# Page references (round 9): (p. 12) and friends become links to a page index.
+
+REF_LABELS = ["i", "ii", "iii", "iv", "v"] + [str(n) for n in range(1, 41)] + ["A-1", "A-2"]   # 47 pages
+
+REF_CONTENT = r"""Forms: (p. 12), (pp. 12-14), (pp. 12–14), (pp. 4, 7 and 9), page 3, pages 5 and 6, p.7, Page iv, (p. ii), (p. A-2), pp. 1 & 2, pp. 3, 4, and 5.
+
+Not: map. 12, (p. 99), p. xyz, page one, `p. 12`, $p. 12$, p 12, (pp. 0), [see](https://example.com/p.%2012).
+
+- In a list (p. 20)
+
+| t | u |
+|---|---|
+| cell (p. 21) | x |
+
+> [!NOTE]
+> Callout (p. 22)
+
+## Heading (p. 23)
+
+```python
+print("p. 12")
+```
+
+```algorithm
+\STATE see p. 12 and $p. 13$
+```
+
+Footnote.[^1]
+
+[^1]: Note (p. 24).
+"""
+
+# What each linked span reads and the page index it goes to, in order.
+REF_EXPECTED = [("p. 12", 16), ("pp. 12-14", 16), ("pp. 12–14", 16), ("pp. 4", 8), ("7", 11), ("9", 13), ("page 3", 7),
+                ("pages 5", 9), ("6", 10), ("p.7", 11), ("Page iv", 3), ("p. ii", 1), ("p. A-2", 46), ("pp. 1", 5), ("2", 6),
+                ("pp. 3", 7), ("4", 8), ("5", 9), ("p. 20", 24), ("p. 21", 25), ("p. 22", 26), ("p. 23", 27), ("p. 24", 28)]
+
+REF_SPANS_JS = r"""() => Array.from(document.querySelectorAll('.skp-pageref')).map(e => {
+    const r = document.createRange(); r.selectNodeContents(e);
+    return {text: e.textContent, attrs: Array.from(e.attributes).map(a => a.name + '=' + a.value), children: e.children.length,
+            rects: Array.from(r.getClientRects()).filter(b => b.width > 0.5 && b.height > 0.5).map(b => [b.left, b.top, b.width, b.height])};
+})"""
+
+
+def render_with(run, title, content, options):
+    return run.page.evaluate("([t, c, o]) => o === undefined ? window.SKPageKit.render(t, c) : window.SKPageKit.render(t, c, o)", [title, content, options])
+
+
+def test_page_references(browser, results):
+    print("page references")
+    run = PageRun(browser, external="abort")
+    run.load()
+    out = render_with(run, "References", REF_CONTENT, {"pageLabels": REF_LABELS})
+    spans = run.page.evaluate(REF_SPANS_JS)
+    links = out.get("links")
+    results.check("refs: every written form is a link, with the right text", [s["text"] for s in spans] == [t for t, _ in REF_EXPECTED],
+                  repr([s["text"] for s in spans]))
+    # one link entry per line box: a span that wraps has two
+    want_pages = [p for (_, p), sp in zip(REF_EXPECTED, spans) for _ in sp["rects"]]
+    results.check("refs: each goes to the right page index (a printed label wins over a plain number; roman labels; A-2)",
+                  isinstance(links, list) and len(spans) == len(REF_EXPECTED) and [l["page"] for l in links] == want_pages, repr([l["page"] for l in (links or [])]))
+    not_para = run.page.evaluate("() => document.querySelectorAll('#skp-content p')[1].querySelectorAll('.skp-pageref').length")
+    results.check("refs: not references: other words ending in p., out of range, unknown labels, code, math, no dot, page 0, a link's URL", not_para == 0, repr(not_para))
+    results.check("refs: nothing inside code, algorithms or figures", run.page.evaluate(
+        "() => document.querySelectorAll('pre .skp-pageref, code .skp-pageref, .skp-figure .skp-pageref, .katex .skp-pageref').length") == 0)
+    results.check("refs: a link is a bare span with a fixed class: no href, no data, no content attribute",
+                  all(s["attrs"] == ["class=skp-pageref"] and s["children"] == 0 for s in spans), repr([s["attrs"] for s in spans][:3]))
+    flat = [r for sp in spans for r in sp["rects"]]
+    results.check("refs: one rectangle per line box, each exactly its text's box (Range client rects)",
+                  len(links) == len(flat) and all(abs(a - b) < 0.02 for r, l in zip(flat, links) for a, b in zip(r, [l["x"], l["y"], l["w"], l["h"]])),
+                  repr((flat[:2], links[:2])))
+    colours = run.page.evaluate("() => Array.from(new Set(Array.from(document.querySelectorAll('.skp-pageref')).map(e => { const s = getComputedStyle(e); return s.color + '|' + s.textDecorationLine + '|' + s.fontWeight; })))")
+    results.check("refs: quietly a link: the accent colour, no underline, weight unchanged except in the heading",
+                  colours and all(c.startswith("rgb(31, 78, 140)|none|") for c in colours) and len(set(c.split("|")[2] for c in colours)) <= 2, repr(colours))
+    run.close()
+
+    # References are kept whole on a line: moved along a line across every position, none splits.
+    paras = "\n\n".join(" ".join(["word"] * n) + " " + "i" * j + " as shown in (pp. 12–14) of the text." for n in range(12, 18) for j in range(0, 8))
+    run = PageRun(browser, external="abort")
+    run.load()
+    out = render_with(run, "Whole", paras, {"pageLabels": REF_LABELS})
+    spans = run.page.evaluate(REF_SPANS_JS)
+    results.check("refs: a reference is never split between p. and its number (48 positions, one rectangle each)",
+                  len(spans) == 48 and all(len(sp["rects"]) == 1 for sp in spans) and len(out["links"]) == 48, repr([len(sp["rects"]) for sp in spans]))
+    run.close()
+    # The code still gives one rectangle per line box: with the no-break rule switched off, a reference that wraps gives two.
+    run = PageRun(browser, external="abort")
+    run.load()
+    run.page.evaluate("() => { for (const s of document.styleSheets) if (s.href && s.href.endsWith('page.css')) s.insertRule('.skp-pageref { white-space: normal !important }', s.cssRules.length); }")
+    out = render_with(run, "Wrap", paras, {"pageLabels": REF_LABELS})
+    spans = run.page.evaluate(REF_SPANS_JS)
+    wrapped = [i for i, s in enumerate(spans) if len(s["rects"]) == 2]
+    flat = [r for s in spans for r in s["rects"]]
+    results.check("refs: a reference that wraps gives two rectangles, both to its page", wrapped and len(out["links"]) == len(flat)
+                  and all(l["page"] == 16 for l in out["links"]), "%d wrapped of %d" % (len(wrapped), len(spans)))
+    results.check("refs: every rectangle is its own text's line box (Range client rects)",
+                  all(abs(a - b) < 0.02 for r, l in zip(flat, out["links"]) for a, b in zip(r, [l["x"], l["y"], l["w"], l["h"]])), repr((flat[:2], out["links"][:2])))
+    run.close()
+
+    # Labels: numbers that are not indices, out of range, and no labels at all.
+    run = PageRun(browser, external="abort")
+    run.load()
+    out = render_with(run, "Labels", "(p. 1), (p. 3), (p. 4), (p. 5), (p. xiv).", {"pageLabels": ["xiv", "1", "2", "3"]})
+    results.check("refs: labels decide: 1 -> index 1, 3 -> index 3, xiv -> index 0; 4 is a plain page number (index 3); 5 is out of range",
+                  [l["page"] for l in out["links"]] == [1, 3, 3, 0] and [s["text"] for s in run.page.evaluate(REF_SPANS_JS)] == ["p. 1", "p. 3", "p. 4", "p. xiv"],
+                  repr(out["links"]))
+    run.close()
+
+    # Hostile: content and labels can only ever produce a span and an index.
+    B = "http://127.0.0.1:9"
+    hostile = ('[p. 12](javascript:window.__pwned=1) <a href="%s/beacon?a" onclick="window.__pwned=1">p. 13</a> '
+               '<span class="skp-pageref" data-page="5" onclick="window.__pwned=1">p. 14 fake</span> (p. <img src=x onerror=window.__pwned=1>) '
+               '(p. "><script>window.__pwned=1</script>) (p. 15)' % B)
+    labels = ['<img src=x onerror=window.__pwned=1>', 'javascript:window.__pwned=1', '"><script>window.__pwned=1</script>'] + [str(n) for n in range(4, 20)]
+    for mode, kwargs in (("full", {}), ("sanitizer-only", {"bypass_csp": True})):
+        run = PageRun(browser, external="abort", **kwargs)
+        run.load()
+        out = render_with(run, "Hostile refs", hostile, {"pageLabels": labels})
+        info = run.page.evaluate("""() => ({
+            pwned: window.__pwned, spans: Array.from(document.querySelectorAll('.skp-pageref')).map(e => [e.textContent, e.attributes.length]),
+            hrefs: document.querySelectorAll('#skp-content [href], #skp-content [onclick], #skp-content [data-page]').length,
+            html: document.getElementById('skp-page').innerHTML})""")
+        results.check("refs/%s: nothing ran, no element has a target, links are spans with only a class" % mode,
+                      info["pwned"] is None and info["hrefs"] == 0 and all(n == 1 for _, n in info["spans"]), repr(info["spans"]))
+        results.check("refs/%s: page links are integer indices into the labels, nothing else" % mode,
+                      all(sorted(l) == ["h", "page", "w", "x", "y"] and isinstance(l["page"], int) and 0 <= l["page"] < len(labels) for l in out["links"]), repr(out["links"]))
+        results.check("refs/%s: a label from the PDF never reaches the page" % mode,
+                      "onerror=window" not in info["html"].replace("&lt;img src=x onerror=window.__pwned=1&gt;", "") and "javascript:window" not in info["html"],
+                      info["html"][:300])
+        results.check("refs/%s: the spoofed span is plain text, the real ones resolve" % mode,
+                      [t for t, _ in info["spans"]] == ["p. 12", "p. 13", "p. 14", "p. 15"], repr(info["spans"]))
+        run.close()
+    # Junk options are ignored, not trusted.
+    for junk in ("labels", {"pageLabels": "1,2,3"}, {"pageLabels": None}):
+        run = PageRun(browser, external="abort")
+        run.load()
+        out = render_with(run, "Junk", "See (p. 1).", junk)
+        results.check("refs: junk options %s: renders, links nothing" % json.dumps(junk)[:40],
+                      out["height"] > 0 and not out.get("links") and run.page.evaluate("() => document.querySelectorAll('.skp-pageref').length") == 0, repr(out))
+        run.close()
+    # Entries that are not strings still count as pages (with no label): numbers resolve, nothing else does.
+    run = PageRun(browser, external="abort")
+    run.load()
+    out = render_with(run, "Junk", "See (p. 1) and (p. 5) and (p. [object Object]).", {"pageLabels": [1, None, {"toString": "x"}, ["1"]]})
+    results.check("refs: non-string labels count as unlabelled pages: p. 1 -> 0, p. 5 out of range", [l["page"] for l in out["links"]] == [0], repr(out["links"]))
+    run.close()
+
+
+def test_page_references_sample(browser, results):
+    """A study page with references, as the app would typeset it, for the eye."""
+    print("page references sample")
+    labels = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii"] + [str(n) for n in range(1, 81)] + ["A-%d" % n for n in range(1, 9)]
+    run = PageRun(browser, external="abort")
+    run.load()
+    out = render_with(run, "Mass balance and the equilibrium line", sample("references.md"), {"pageLabels": labels})
+    texts = [s["text"] for s in run.page.evaluate(REF_SPANS_JS)]
+    results.check("refs sample: every reference in the page links", texts == ["p. 41", "pp. 44\u201346", "pp. 47", "52", "58", "p. 39", "p. 47", "p. 52", "p. 58",
+                                                                         "p. xii", "pp. A-3\u2013A-5", "p. 60"], repr(texts))
+    results.check("refs sample: printed labels resolve: p. 41 -> index 52, p. xii -> 11, pp. A-3-A-5 -> index of A-3",
+                  [l["page"] for l in out["links"]][:1] == [52] and 11 in [l["page"] for l in out["links"]] and labels.index("A-3") in [l["page"] for l in out["links"]],
+                  repr([l["page"] for l in out["links"]]))
+    run.page.screenshot(path=os.path.join(OUT, "references.png"), clip={"x": 0, "y": 0, "width": PAGE_WIDTH, "height": out["height"]})
+    run.close()
+
+
+def test_page_references_off(browser, results):
+    """Without labels the page is exactly what the last committed page.js made: the DOM byte for byte."""
+    print("page references off")
+    import subprocess
+    try:
+        old = subprocess.run(["git", "-C", FIND_AND_ASK, "show", "HEAD:FindAndAsk/PageKit/page.js"], capture_output=True, check=True).stdout
+    except Exception as e:
+        results.check("refs-off: the committed page.js is readable from git", False, repr(e))
+        return
+    override = {"/page.js": (200, "text/javascript; charset=utf-8", old)}
+    content = sample("math.md") + "\n\n" + sample("structure.md") + "\n\n" + sample("notes.md") + "\n\nSee (p. 12) and pp. 4–6.\n\n" + sample("everything.md")
+    doms = {}
+    for name, kwargs, options in (("committed page.js", {"overrides": override}, None), ("no options", {}, None),
+                                  ("empty options", {}, {}), ("empty labels", {}, {"pageLabels": []})):
+        run = PageRun(browser, external="abort", scale=1, **kwargs)
+        run.load()
+        out = render_with(run, "Same page", content, options)
+        doms[name] = (run.page.evaluate("() => document.getElementById('skp-page').outerHTML"), sorted(out))
+        run.close()
+    base = doms["committed page.js"]
+    for name in ("no options", "empty options", "empty labels"):
+        results.check("refs-off: %s: the page's DOM is byte for byte the committed page.js's (%d bytes), and no links key" % (name, len(base[0])),
+                      doms[name][0] == base[0] and doms[name][1] == ["figures", "height"], "differs at %d" % next((i for i, (a, b) in enumerate(zip(doms[name][0], base[0])) if a != b), -1))
+
+
+
+# ---------------------------------------------------------------------------
 # Bundle
 
 EXPECTED_CSP = ("default-src 'none'; script-src 'self' skim-pagekit: 'wasm-unsafe-eval'; style-src 'self' skim-pagekit: 'unsafe-inline'; "
@@ -1611,7 +1803,7 @@ def main():
                                           "--disable-domain-reliability", "--disable-sync", "--metrics-recording-only"])
         tests = [test_math, test_figures, test_structure, test_wide, test_title_is_data, test_light_only,
                  test_short_and_long, test_render_once, test_kind_samples, test_kind_details, test_everything,
-                 test_lazy_loading, test_fallbacks, test_budgets, test_old_webkit, test_registry, test_punctuation_with_math, test_legibility, test_band_sizes]
+                 test_lazy_loading, test_fallbacks, test_budgets, test_old_webkit, test_registry, test_punctuation_with_math, test_legibility, test_band_sizes, test_page_references, test_page_references_sample, test_page_references_off]
         for test in tests:
             if args.only and args.only not in test.__name__:
                 continue

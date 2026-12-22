@@ -18,6 +18,20 @@ extern NSNotificationName const SKAskSessionWorkPagesDidChangeNotification;
 /// userInfo key: the SKAskWorkPage added or changed (absent when cleared).
 extern NSString * const SKAskSessionWorkPageKey;
 
+/// Posted on the main thread when a new version of a page (same title, see
+/// +[SKAskWorkPage comparisonKeyForTitle:]) takes the earlier version's
+/// place in `workPages`. object: the session. Normally when the new version
+/// is Ready. One exception: when the earlier version came from the same
+/// reply and was never Ready, the later one takes its place at once (the
+/// earlier one never shows) and this is posted then, with the new version
+/// still Pending; a WorkPagesDidChange for it follows when it is typeset.
+/// SKAskSessionWorkPagesDidChangeNotification for the new version follows
+/// this notification.
+extern NSNotificationName const SKAskSessionDidReplaceWorkPageNotification;
+/// userInfo keys of SKAskSessionDidReplaceWorkPageNotification.
+extern NSString * const SKAskSessionOldWorkPageKey;
+extern NSString * const SKAskSessionNewWorkPageKey;
+
 /// The life of one question: Idle -> [Indexing] -> Retrieving -> Waiting ->
 /// [Streaming] -> Idle. Indexing only when the question has to wait for the
 /// document index; Streaming from the first answer text on. Each change is
@@ -137,6 +151,26 @@ typedef NS_ERROR_ENUM(SKAskErrorDomain, SKAskErrorCode) {
 /// YES while a <skim_page> section is open in the stream (the bar says
 /// "Making a page…"). -askSessionDidChangeState: is sent when it flips.
 @property (nonatomic, readonly, getter=isMakingWorkPage) BOOL makingWorkPage;
+
+/// The newest version of `page`: `page` itself unless a page with the same
+/// title has replaced it (or is about to: a version superseded before it was
+/// ever shown maps to its successor). Use it for anything that holds a page
+/// object ("Claude made:" links, rows). Any page object ever handed out may
+/// be passed, also after the conversation was reset (then `page` itself).
+- (SKAskWorkPage *)currentVersionOfWorkPage:(SKAskWorkPage *)page;
+
+/// Pages Only mode is in effect: the setting is Pages Only and pages can be
+/// typeset (+[SKAskPageTypesetter isAvailable]). KVO-observable, changed on
+/// the main thread when the setting changes. The question in flight keeps
+/// the mode it was asked in. In this mode every answer's `text` is empty and
+/// its citations too: what Claude says is on its pages (`workPages`), and a
+/// reply without a page becomes a page made from its text
+/// (SKAskWorkPage.madeFromReplyText). A page of such an answer that fails to
+/// typeset, and in any mode a new version of a page that fails to typeset,
+/// is reported through -askSession:didFailWithError: when no question is in
+/// flight, even though -askSession:didFinishAnswer: was already sent for
+/// that question (typesetting ends after the answer).
+@property (nonatomic, readonly) BOOL pagesOnly;
 
 /// What the session is fetching for Claude right now, short and localized
 /// ("Reading pp. 12–30…", "Searching for “entropy”…", "Looking at p. 7…");

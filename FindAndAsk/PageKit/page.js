@@ -367,11 +367,13 @@
         'col', 'span', 'div', 'figure', 'figcaption', 'a'];
     var HTML_ATTRS = ['align', 'colspan', 'rowspan', 'span', 'start', 'reversed', 'class', 'data-tex', 'data-display', 'data-skp'];
     var CLASS_TOKEN = /^(?:skp-[a-z-]+|language-[\w+#.-]{1,40})$/;
+    // Classes only page.js itself may give: a page reference must not be imitated.
+    var RESERVED_CLASS = /^skp-(?:pageref|nobr)$/;
 
     var htmlPurifier = DOMPurify(window);
     htmlPurifier.addHook('uponSanitizeAttribute', function (node, data) {
         if (data.attrName === 'class') {
-            data.attrValue = data.attrValue.split(/\s+/).filter(function (t) { return CLASS_TOKEN.test(t); }).join(' ');
+            data.attrValue = data.attrValue.split(/\s+/).filter(function (t) { return CLASS_TOKEN.test(t) && !RESERVED_CLASS.test(t); }).join(' ');
             if (!data.attrValue)
                 data.keepAttr = false;
         } else if ((data.attrName === 'colspan' || data.attrName === 'rowspan' || data.attrName === 'span' || data.attrName === 'start') &&
@@ -1449,13 +1451,163 @@
         contentEl.appendChild(pre);
     }
 
-    function render(title, content) {
+    // ---------------------------------------------------------------------
+    // Page references: (p. 12), (pp. 12-14), (pp. 4, 7 and 9), page xii ...
+    //
+    // With options.pageLabels (the document's printed page labels, index =
+    // page index), references in running text are resolved to a page index:
+    // a printed label that matches (ignoring case; the first page with it)
+    // wins, else a plain number from 1 to the page count; anything else stays
+    // text. A range links to its first page; each item of a list is its own
+    // link, the first one including the "p."/"pp."/"page"/"pages". A resolved
+    // reference becomes <span class="skp-pageref">, nothing more: its page
+    // index stays in this script, and its rectangles (one per line box) are
+    // returned with the page. Never inside code, math, figures, algorithms or
+    // footnote markers. Without labels the page is not touched at all.
+
+    var MAX_PAGE_LABELS = 100000;
+    var MAX_PAGE_REFS = 2000;
+    var REF_MARK = /(^|[^0-9A-Za-z\u00C0-\u024F])(pp?\.|pages?)(?=[ \t\u00A0]{0,2}[0-9A-Za-z])/gi;
+    var REF_SPACE = /[ \t\u00A0]{0,2}/y;
+    var REF_RUN = /[0-9A-Za-z]{1,12}(?:[-.][0-9A-Za-z]{1,12}){0,3}(?![0-9A-Za-z])/y;
+    var REF_TOKEN = /(?:[A-Za-z]{0,4}[0-9][0-9A-Za-z]{0,7}|[ivxlcdm]{1,8})(?![0-9A-Za-z])/iy;
+    var REF_RANGE = /[ \t\u00A0]{0,2}[-\u2013][ \t\u00A0]{0,2}/y;
+    var REF_LIST = /(?:[ \t\u00A0]{0,2},[ \t\u00A0]{0,2}(?:and[ \t\u00A0]{1,2})?|[ \t\u00A0]{1,2}(?:and|&)[ \t\u00A0]{1,2})/iy;
+    var REF_SKIP = 'pre, code, kbd, samp, .katex, .skp-math, .skp-figure, .skp-figure-fallback, .skp-figure-error, .skp-fnref, svg, .skp-pageref';
+
+    function makePageResolver(labels) {
+        var byLabel = Object.create(null);
+        labels.forEach(function (label, index) {
+            var key = label.trim().toLowerCase();
+            if (key && !(key in byLabel))
+                byLabel[key] = index;
+        });
+        return function (token) {
+            var key = String(token).toLowerCase();
+            if (key in byLabel)
+                return byLabel[key];
+            if (/^[0-9]{1,6}$/.test(key)) {
+                var n = parseInt(key, 10);
+                if (n >= 1 && n <= labels.length)
+                    return n - 1;
+            }
+            return -1;
+        };
+    }
+
+    function sticky(re, text, at) {
+        re.lastIndex = at;
+        var m = re.exec(text);
+        return m && m.index === at ? m : null;
+    }
+
+    // One item at `at`: a printed label as a whole ("A-3", "2.4"), else a
+    // token or a range of two. {end, page} or null when there is no item.
+    function readRefEnd(text, at, resolve) {
+        var run = sticky(REF_RUN, text, at);
+        if (run && /[-.]/.test(run[0]) && resolve(run[0]) >= 0)
+            return run[0];
+        var token = sticky(REF_TOKEN, text, at);
+        return token ? token[0] : null;
+    }
+
+    function readRefItem(text, at, resolve) {
+        var first = readRefEnd(text, at, resolve);
+        if (!first)
+            return null;
+        var end = at + first.length;
+        var dash = sticky(REF_RANGE, text, end);
+        if (dash) {
+            var second = readRefEnd(text, end + dash[0].length, resolve);
+            if (second)
+                end = end + dash[0].length + second.length;
+        }
+        return { end: end, page: resolve(first) };
+    }
+
+    // [{start, end, page}] for the references in one string; page may be -1.
+    function findRefs(text, resolve) {
+        var found = [];
+        REF_MARK.lastIndex = 0;
+        var m;
+        while ((m = REF_MARK.exec(text)) && found.length < MAX_PAGE_REFS) {
+            var start = m.index + m[1].length;
+            var at = start + m[2].length;
+            at += sticky(REF_SPACE, text, at)[0].length;
+            var item = readRefItem(text, at, resolve);
+            if (!item)
+                continue;
+            found.push({ start: start, end: item.end, page: item.page });
+            at = item.end;
+            for (;;) {
+                var sep = sticky(REF_LIST, text, at);
+                var next = sep ? readRefItem(text, at + sep[0].length, resolve) : null;
+                if (!next)
+                    break;
+                found.push({ start: at + sep[0].length, end: next.end, page: next.page });
+                at = next.end;
+            }
+            REF_MARK.lastIndex = Math.max(REF_MARK.lastIndex, at);
+        }
+        return found;
+    }
+
+    function linkPageRefs(root, labels) {
+        var resolve = makePageResolver(labels);
+        var refs = [];
+        var walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        var nodes = [];
+        for (var node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (/p|P/.test(node.data) && !(node.parentNode && node.parentNode.closest && node.parentNode.closest(REF_SKIP)))
+                nodes.push(node);
+        }
+        nodes.forEach(function (textNode) {
+            var found = findRefs(textNode.data, resolve).filter(function (r) { return r.page >= 0; });
+            var inNode = [];
+            // from the end, so earlier offsets stay valid
+            for (var i = found.length - 1; i >= 0 && refs.length + inNode.length < MAX_PAGE_REFS; i--) {
+                var ref = found[i];
+                var tail = textNode.splitText(ref.start);
+                tail.splitText(ref.end - ref.start);
+                var span = doc.createElement('span');
+                span.className = 'skp-pageref';
+                tail.parentNode.insertBefore(span, tail);
+                span.appendChild(tail);
+                inNode.unshift({ element: span, page: ref.page });
+            }
+            refs = refs.concat(inNode);
+        });
+        return refs;
+    }
+
+    // One rectangle per line box, in CSS px from the top left of the page.
+    function pageRefRects(refs) {
+        var links = [];
+        var sx = window.scrollX || 0, sy = window.scrollY || 0;
+        refs.forEach(function (ref) {
+            Array.prototype.forEach.call(ref.element.getClientRects(), function (r) {
+                if (r.width > 0.5 && r.height > 0.5 && links.length < MAX_PAGE_REFS)
+                    links.push({ page: ref.page, x: Math.round((r.left + sx) * 100) / 100, y: Math.round((r.top + sy) * 100) / 100,
+                                 w: Math.round(r.width * 100) / 100, h: Math.round(r.height * 100) / 100 });
+            });
+        });
+        return links;
+    }
+
+    function pageLabelsOf(options) {
+        var labels = options && typeof options === 'object' && Array.isArray(options.pageLabels) ? options.pageLabels : [];
+        return labels.slice(0, MAX_PAGE_LABELS).map(function (label) { return typeof label === 'string' ? label.slice(0, 40) : ''; });
+    }
+
+    function render(title, content, options) {
         if (rendered)
             return Promise.reject(new Error('PageKit renders one page per load'));
         rendered = true;
         title = typeof title === 'string' ? title : '';
         content = typeof content === 'string' ? content : '';
 
+        var labels = pageLabelsOf(options);
+        var refs = [];
         var deadline = now() + PAGE_BUDGET_MS;
         var titleEl = doc.getElementById('skp-title');
         var contentEl = doc.getElementById('skp-content');
@@ -1475,6 +1627,8 @@
         return loadChemistry(contentEl, report).then(function () {
             renderMath(contentEl);
             keepPunctuationWithMath(contentEl);
+            if (labels.length)
+                refs = linkPageRefs(contentEl, labels);
             return highlightCode(contentEl, report);
         }).then(function () {
             return runFigures(pending, env, deadline);
@@ -1489,7 +1643,10 @@
         }).then(function () {
             fitToColumn(contentEl);
             noteSmallText(pending);
-            return { height: measure(), figures: report.map(function (r) { return { kind: r.kind, ok: r.ok, ms: r.ms, note: r.note }; }) };
+            var result = { height: measure(), figures: report.map(function (r) { return { kind: r.kind, ok: r.ok, ms: r.ms, note: r.note }; }) };
+            if (labels.length)
+                result.links = pageRefRects(refs);
+            return result;
         });
     }
 

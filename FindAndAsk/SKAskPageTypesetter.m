@@ -78,6 +78,9 @@ static const NSTimeInterval SKAskPageTimeout = 60.0;
 // At most this many entries of the figure report are kept, notes cut to this.
 static const NSUInteger SKAskPageMaximumFigureReports = 64;
 static const NSUInteger SKAskPageMaximumFigureNoteLength = 300;
+// At most this many page-reference rectangles are kept, and this many labels sent.
+static const NSUInteger SKAskPageMaximumPageLinks = 2000;
+static const NSUInteger SKAskPageMaximumPageLabels = 100000;
 
 #pragma mark - Scheme handler
 
@@ -187,7 +190,7 @@ static const NSUInteger SKAskPageMaximumFigureNoteLength = 300;
 
 #pragma mark - One page
 
-typedef void (^SKAskPageTypesetterHandler)(NSData *PDFData, NSArray<NSDictionary<NSString *, id> *> *figureReport, NSError *error);
+typedef void (^SKAskPageTypesetterHandler)(NSData *PDFData, NSArray<NSDictionary<NSString *, id> *> *figureReport, NSArray<NSDictionary<NSString *, NSNumber *> *> *pageLinks, NSError *error);
 
 typedef NS_ENUM(NSInteger, SKAskPageJobPhase) {
     SKAskPageJobPhaseIdle,
@@ -199,7 +202,7 @@ typedef NS_ENUM(NSInteger, SKAskPageJobPhase) {
 
 API_AVAILABLE(macos(11.0))
 @interface SKAskPageTypesetterJob : NSObject <WKNavigationDelegate>
-- (instancetype)initWithTitle:(NSString *)title content:(NSString *)content handler:(SKAskPageTypesetterHandler)handler NS_DESIGNATED_INITIALIZER;
+- (instancetype)initWithTitle:(NSString *)title content:(NSString *)content pageLabels:(NSArray<NSString *> *)pageLabels handler:(SKAskPageTypesetterHandler)handler NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 // Calls `finished` once, on the main thread, after the handler has been given its result.
 - (void)startWithRootURL:(NSURL *)rootURL finished:(void (^)(void))finished;
@@ -215,16 +218,31 @@ API_AVAILABLE(macos(11.0))
     BOOL _allowedEntryNavigation;
     NSTimeInterval _startTime;
     NSArray<NSDictionary<NSString *, id> *> *_figureReport;
+    NSArray<NSString *> *_pageLabels;
+    // page links as PageKit gave them (CSS px from the page's top left), then in PDF points
+    NSArray<NSDictionary<NSString *, NSNumber *> *> *_pageLinksCSS;
+    NSArray<NSDictionary<NSString *, NSNumber *> *> *_pageLinks;
+    double _captureHeight;
 }
 
-- (instancetype)initWithTitle:(NSString *)title content:(NSString *)content handler:(SKAskPageTypesetterHandler)handler {
+- (instancetype)initWithTitle:(NSString *)title content:(NSString *)content pageLabels:(NSArray<NSString *> *)pageLabels handler:(SKAskPageTypesetterHandler)handler {
     self = [super init];
     if (self) {
+        NSMutableArray<NSString *> *labels = [NSMutableArray array];
         _title = [title copy] ?: @"";
         _content = [content copy] ?: @"";
         _handler = [handler copy];
         _phase = SKAskPageJobPhaseIdle;
         _figureReport = @[];
+        _pageLinks = @[];
+        _pageLinksCSS = @[];
+        // strings only, so the page gets nothing but strings
+        for (id label in pageLabels) {
+            if ([labels count] >= SKAskPageMaximumPageLabels)
+                break;
+            [labels addObject:[label isKindOfClass:[NSString class]] ? label : @""];
+        }
+        _pageLabels = [labels copy];
     }
     return self;
 }
@@ -288,6 +306,7 @@ API_AVAILABLE(macos(11.0))
 - (void)finishWithPDFData:(NSData *)PDFData error:(NSError *)error {
     SKAskPageTypesetterHandler handler = _handler;
     NSArray<NSDictionary<NSString *, id> *> *figureReport = _figureReport ?: @[];
+    NSArray<NSDictionary<NSString *, NSNumber *> *> *pageLinks = PDFData ? (_pageLinks ?: @[]) : @[];
     void (^finished)(void) = _finished;
     WKWebView *webView = _webView;
     if (_phase == SKAskPageJobPhaseDone)
@@ -309,7 +328,7 @@ API_AVAILABLE(macos(11.0))
     // unwind first.
     dispatch_async(dispatch_get_main_queue(), ^{
         if (handler)
-            handler(PDFData, figureReport, PDFData ? nil : error);
+            handler(PDFData, figureReport, pageLinks, PDFData ? nil : error);
         if (finished)
             finished();
     });
@@ -324,13 +343,55 @@ API_AVAILABLE(macos(11.0))
     __weak SKAskPageTypesetterJob *weakSelf = self;
     __weak WKWebView *weakWebView = _webView;
     _phase = SKAskPageJobPhaseRendering;
-    [_webView callAsyncJavaScript:@"return await window.SKPageKit.render(title, content);"
-                        arguments:@{@"title": _title, @"content": _content}
+    [_webView callAsyncJavaScript:@"return await window.SKPageKit.render(title, content, options);"
+                        arguments:@{@"title": _title, @"content": _content, @"options": @{@"pageLabels": _pageLabels ?: @[]}}
                           inFrame:nil
                    inContentWorld:[WKContentWorld pageWorld]
                 completionHandler:^(id result, NSError *renderError) {
         [weakSelf didRenderWithResult:result error:renderError webView:weakWebView];
     }];
+}
+
+// PageKit's {links: [{page, x, y, w, h}]}: rectangles in CSS px from the
+// top left of the page, one per line box of a page reference. Checked and
+// bounded like the figure report: an integral page index into the labels,
+// finite numbers, a rectangle of a sane size inside the 612 pt wide page.
++ (NSArray<NSDictionary<NSString *, NSNumber *> *> *)pageLinksFromResult:(id)result pageCount:(NSUInteger)pageCount {
+    id links = [result isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)result objectForKey:@"links"] : nil;
+    NSMutableArray<NSDictionary<NSString *, NSNumber *> *> *checked = [NSMutableArray array];
+    if ([links isKindOfClass:[NSArray class]] == NO || pageCount == 0)
+        return checked;
+    for (id entry in (NSArray *)links) {
+        NSNumber *values[5];
+        NSArray<NSString *> *keys = @[@"page", @"x", @"y", @"w", @"h"];
+        double page, x, y, w, h;
+        BOOL valid = YES;
+        if ([checked count] >= SKAskPageMaximumPageLinks)
+            break;
+        if ([entry isKindOfClass:[NSDictionary class]] == NO)
+            continue;
+        for (NSUInteger i = 0; i < 5; i++) {
+            id value = [(NSDictionary *)entry objectForKey:[keys objectAtIndex:i]];
+            if ([value isKindOfClass:[NSNumber class]] == NO || isfinite([(NSNumber *)value doubleValue]) == 0) {
+                valid = NO;
+                break;
+            }
+            values[i] = value;
+        }
+        if (valid == NO)
+            continue;
+        page = [values[0] doubleValue];
+        x = [values[1] doubleValue];
+        y = [values[2] doubleValue];
+        w = [values[3] doubleValue];
+        h = [values[4] doubleValue];
+        if (page < 0.0 || page >= (double)pageCount || fabs(page - floor(page)) > 1e-9)
+            continue;
+        if (w < 0.5 || h < 0.5 || w > SKAskPageWidth || h > 200.0 || x < -1.0 || x + w > SKAskPageWidth + 1.0 || y < 0.0 || y > SKAskPageMaximumHeight)
+            continue;
+        [checked addObject:@{@"page": @((NSInteger)floor(page)), @"x": @(x), @"y": @(y), @"w": @(w), @"h": @(h)}];
+    }
+    return checked;
 }
 
 // PageKit's {figures: [{kind, ok, ms, note}]}, checked and bounded: it comes
@@ -378,6 +439,7 @@ API_AVAILABLE(macos(11.0))
     if (_phase != SKAskPageJobPhaseRendering || webView == nil || webView != _webView)
         return;
     _figureReport = [[self class] figureReportFromResult:result];
+    _pageLinksCSS = [[self class] pageLinksFromResult:result pageCount:[_pageLabels count]];
     if (renderError || [heightValue isKindOfClass:[NSNumber class]] == NO) {
         [self finishWithPDFData:nil error:[[self class] errorWithCode:SKAskPageTypesetterErrorFailed reason:@"PageKit did not render the page." underlyingError:renderError]];
         return;
@@ -386,6 +448,7 @@ API_AVAILABLE(macos(11.0))
     if (isfinite(height) == 0)
         height = SKAskPageMinimumHeight;
     height = MIN((double)SKAskPageMaximumHeight, MAX((double)SKAskPageMinimumHeight, ceil(height)));
+    _captureHeight = height;
 
     _phase = SKAskPageJobPhaseCapturing;
     configuration = [[WKPDFConfiguration alloc] init];
@@ -393,6 +456,36 @@ API_AVAILABLE(macos(11.0))
     [webView createPDFWithConfiguration:configuration completionHandler:^(NSData *pdfDocumentData, NSError *captureError) {
         [weakSelf didCapturePDFData:pdfDocumentData error:captureError webView:weakWebView];
     }];
+}
+
+// CSS px (origin at the page's top left, y down) to the PDF page's points
+// (origin at the media box's bottom left, y up). The capture rect is
+// (0, 0, 612, captureHeight) in CSS px and WebKit makes it one page of
+// 612 x captureHeight points, 1 px = 1 pt, its top edge the top of the
+// rect; the scale is taken from the media box anyway, so a PDF of another
+// size still maps correctly. Rectangles below the captured height (a page
+// clamped to 14,400 pt) are dropped, others clipped to the page.
++ (NSArray<NSDictionary<NSString *, NSNumber *> *> *)pageLinks:(NSArray<NSDictionary<NSString *, NSNumber *> *> *)cssLinks inMediaBox:(NSRect)bounds captureHeight:(double)captureHeight {
+    NSMutableArray<NSDictionary<NSString *, NSNumber *> *> *links = [NSMutableArray array];
+    double sx, sy;
+    if (captureHeight < 1.0 || NSWidth(bounds) < 1.0 || NSHeight(bounds) < 1.0)
+        return links;
+    sx = NSWidth(bounds) / SKAskPageWidth;
+    sy = NSHeight(bounds) / captureHeight;
+    for (NSDictionary<NSString *, NSNumber *> *link in cssLinks) {
+        double x = [[link objectForKey:@"x"] doubleValue], y = [[link objectForKey:@"y"] doubleValue];
+        double w = [[link objectForKey:@"w"] doubleValue], h = [[link objectForKey:@"h"] doubleValue];
+        double top = MAX(0.0, y), bottom = MIN(captureHeight, y + h);
+        double left = MAX(0.0, x), right = MIN((double)SKAskPageWidth, x + w);
+        if (bottom - top < 0.5 || right - left < 0.5)
+            continue;
+        [links addObject:@{@"page": [link objectForKey:@"page"],
+                           @"x": @(NSMinX(bounds) + left * sx),
+                           @"y": @(NSMaxY(bounds) - bottom * sy),
+                           @"w": @((right - left) * sx),
+                           @"h": @((bottom - top) * sy)}];
+    }
+    return links;
 }
 
 - (void)didCapturePDFData:(NSData *)PDFData error:(NSError *)captureError webView:(WKWebView *)webView {
@@ -421,6 +514,7 @@ API_AVAILABLE(macos(11.0))
     bounds = [page boundsForBox:kPDFDisplayBoxMediaBox];
     if (fabs(NSWidth(bounds) - SKAskPageWidth) > 1.0 || [document pageCount] != 1)
         NSLog(@"SKAskPageTypesetter: unexpected PDF shape: %lu page(s), first %.1f x %.1f pt", (unsigned long)[document pageCount], NSWidth(bounds), NSHeight(bounds));
+    _pageLinks = [[self class] pageLinks:_pageLinksCSS inMediaBox:bounds captureHeight:_captureHeight];
     [self finishWithPDFData:PDFData error:nil];
 }
 
@@ -526,9 +620,17 @@ static id SKAskPageTypesetterCurrentJob = nil;
 }
 
 + (void)typesetTitle:(NSString *)title content:(NSString *)content figureReportHandler:(void (^)(NSData *PDFData, NSArray<NSDictionary<NSString *, id> *> *figureReport, NSError *error))handler {
+    if (handler == nil)
+        return;
+    [self typesetTitle:title content:content pageLabels:nil resultHandler:^(NSData *PDFData, NSArray<NSDictionary<NSString *, id> *> *figureReport, NSArray<NSDictionary<NSString *, NSNumber *> *> *pageLinks, NSError *error) {
+        handler(PDFData, figureReport, error);
+    }];
+}
+
++ (void)typesetTitle:(NSString *)title content:(NSString *)content pageLabels:(NSArray<NSString *> *)pageLabels resultHandler:(SKAskPageTypesetterResultHandler)handler {
     if ([NSThread isMainThread] == NO) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [SKAskPageTypesetter typesetTitle:title content:content figureReportHandler:handler];
+            [SKAskPageTypesetter typesetTitle:title content:content pageLabels:pageLabels resultHandler:handler];
         });
         return;
     }
@@ -537,14 +639,14 @@ static id SKAskPageTypesetterCurrentJob = nil;
     if ([self isAvailable] == NO) {
         NSError *unavailableError = [NSError errorWithDomain:SKAskPageTypesetterErrorDomain code:SKAskPageTypesetterErrorUnavailable userInfo:@{NSLocalizedDescriptionKey: NSLocalizedString(@"Pages cannot be typeset on this Mac.", @"Find and Ask error description")}];
         dispatch_async(dispatch_get_main_queue(), ^{
-            handler(nil, @[], unavailableError);
+            handler(nil, @[], @[], unavailableError);
         });
         return;
     }
     if (@available(macOS 11.0, *)) {
         if (SKAskPageTypesetterQueue == nil)
             SKAskPageTypesetterQueue = [[NSMutableArray alloc] init];
-        [SKAskPageTypesetterQueue addObject:[[SKAskPageTypesetterJob alloc] initWithTitle:title content:content handler:handler]];
+        [SKAskPageTypesetterQueue addObject:[[SKAskPageTypesetterJob alloc] initWithTitle:title content:content pageLabels:pageLabels ?: @[] handler:handler]];
         [self startNextJob];
     }
 }

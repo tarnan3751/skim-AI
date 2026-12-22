@@ -27,7 +27,8 @@ extern NSString * const SKAskPageImagesModeKey;   // NSNumber in user defaults, 
 typedef NS_ENUM(NSInteger, SKAskWorkPagesMode) {
     SKAskWorkPagesModeAutomatic = 0,   // when asked, or when the answer clearly needs a figure or a worked derivation
     SKAskWorkPagesModeWhenAsked,       // only when the reader asks for one
-    SKAskWorkPagesModeOff              // Claude is not told about pages and earlier pages are taken out of the history: the request is exactly the round-3 request
+    SKAskWorkPagesModeOff,             // Claude is not told about pages and earlier pages are taken out of the history: the request is exactly the round-3 request
+    SKAskWorkPagesModePagesOnly        // (3) no chat: every reply is one page (ROUND9.md); without a typesetter it behaves as Automatic
 };
 extern NSString * const SKAskWorkPagesModeKey;          // @"SKAskWorkPagesMode"
 

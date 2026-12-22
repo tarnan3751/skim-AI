@@ -76,7 +76,7 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
 @class SKSecondaryPDFView, SKPresentationView, SKStatusBar, SKFindController, SKFieldEditor, SKOverviewView, SKSideWindow;
 @class SKLeftSideViewController, SKRightSideViewController, SKMainToolbarController, SKMainTouchBarController, SKNoteToolbarController, SKProgressController, SKNoteTypeSheetController, SKSnapshotWindowController, SKTransitionController;
 @class SKPresentationNotesAuxiliary;
-@class SKAskPageOverlayView;
+@class SKAskPageOverlayView, SKAskWorkPage;
 
 @interface SKMainWindowController : NSWindowController <SKSnapshotWindowControllerDelegate, SKThumbnailDelegate, SKFindControllerDelegate, SKFindAskControllerDelegate, SKPDFViewDelegate, SKPDFDocumentDelegate, NSTouchBarDelegate, NSCollectionViewDataSource> {
     NSSplitViewController               *splitViewController;
@@ -111,6 +111,7 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
     NSLayoutConstraint                  *findBarTopConstraint;
     
     SKAskPageOverlayView                *askPageOverlay;
+    NSMutableArray<SKAskWorkPage *>     *askPagesToOpen;
     NSArray<NSLayoutConstraint *>       *askPageOverlayBarConstraints;
     
     SKFieldEditor                       *fieldEditor;

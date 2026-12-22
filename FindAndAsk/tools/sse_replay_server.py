@@ -60,7 +60,8 @@ QUESTION_IMAGES = {}       # question key -> page labels of the images in its la
 QUESTION_IMAGE_PROBLEMS = {}  # question key -> problems with those images (SKEXPECT-PIX... and validity)
 QUESTION_IMAGE_SIZES = {}  # question key -> ["<label>:<width>x<height>", ...] of its latest request
 QUESTION_PAGE_PROMPT = {}  # question key -> the system prompt explained <skim_page> in its latest request
-QUESTION_HISTORY_PAGES = {}  # question key -> <skim_page sections in earlier assistant turns of its latest request
+QUESTION_HISTORY_PAGES = {}
+QUESTION_PAGES_ONLY = {}   # question key -> the system prompt had the Pages Only wording (False while not pinned)  # question key -> <skim_page sections in earlier assistant turns of its latest request
 BEACONS = []               # every request for /beacon: a work page reached the network
 SAVE_IMAGES_DIR = None     # --save-images: every received page image is written here
 COUNT_LOCK = threading.Lock()
@@ -271,6 +272,44 @@ PAGE_OPEN_RE = re.compile(r"<\s*skim_page\b", re.I)
 # What marks the system prompt's paragraph about pages (round 4; the round-8
 # prompt text will be pinned here too): every marker must occur in it.
 PAGE_PROMPT_MARKERS = ("skim_page", "```mermaid", "```dot", "```vega-lite", "```tikz", "```pseudocode", "[!THEOREM]", "At most 12 figures")
+
+# Round 9: Pages Only mode. Its wording in the system prompt (every marker
+# must occur), present only when the question carries SKEXPECT-PAGESONLY and
+# absent otherwise; and the sentence about page references that the page
+# instructions of the other modes gain. EMPTY = not pinned yet (the final
+# text comes from the lead): the checks are then skipped and say so.
+PAGES_ONLY_MARKERS = ()
+PAGE_REFERENCE_MARKERS = ()
+
+
+def system_text(body):
+    system = body.get("system") if isinstance(body, dict) else None
+    if isinstance(system, list):
+        system = " ".join(b.get("text", "") for b in system if isinstance(b, dict))
+    return system if isinstance(system, str) else ""
+
+
+# The Pages Only replies (SKTEST-PAGESONLY, PAGESCHAT, PAGESNONE, PAGEV1,
+# PAGEV2, PAGEREFS): marker words that appear in exactly one place, so the
+# self-test can tell where a piece of the reply ended up.
+CHAT_MARKER = "chatterbloom"          # only in the text outside the page (PAGESCHAT)
+FALLBACK_MARKER = "moonwrackle"       # only in a reply without a page (PAGESNONE)
+VERSION_TWO_MARKER = "anchorvane"     # only in the second version of a page (PAGEV2)
+LIGHT_PAGE = ("# When the light was lit\n\nThe lighthouse at Corran Point was built in **1861** (p. 1). "
+              "Its lamp burned whale oil for twenty years and paraffin after that (p. 1).\n")
+PENDULUM_V1 = ("# Pendulum\n\nA pendulum clock keeps time because the period depends mainly on the length (p. 4). "
+               "A seconds pendulum is about one metre long and beats once per second; its motion is isochronous for small swings.\n")
+PENDULUM_V2 = PENDULUM_V1 + ("\n## Escapement\n\nThe escapement releases the gear train one tooth at a time and pushes the pendulum on every "
+                             "swing (p. 4); the %s note marks this second version.\n" % VERSION_TWO_MARKER)
+REFERENCES_PAGE = ("# Where things are\n\nThe workshop trades are described on the third page (p. 3). "
+                   "The field notes follow (pp. 4-5). "
+                   "This sentence runs on for a while on purpose, past the lighthouse keepers and the bakery and the "
+                   "glacier, so that the reference at its end sits at the very end of a long line (p. 1).\n\n"
+                   "A reference to a page the document does not have stays plain text (p. 99).\n")
+# What the app should link on selftest.pdf (7 pages, no printed labels): one
+# link per reference, to the first page of a range, parentheses excluded.
+REFERENCES_EXPECTED = (("p. 3", 2), ("pp. 4-5", 3), ("p. 1", 0))
+
 
 # Round 8: SKTEST-PAGEFIGURES answers with two pages, each read from its file
 # on every request: the coverage page (--figures-page, one figure of every
@@ -627,6 +666,13 @@ def section_pieces(title, content, style, chunk=23):
     return pieces
 
 
+def page_alone(title, content):
+    """A section and nothing else around it (no blank lines before it)."""
+    pieces = section_pieces(title, content, 2, chunk=30)
+    pieces[0] = pieces[0].lstrip("\n")
+    return pieces
+
+
 def kestrel_answer(images):
     """The answer for the figure page; like a real reply, it says which page
     image it read (the app cannot link an image-only claim)."""
@@ -697,6 +743,13 @@ SCENARIOS = {
     "PAGEMID": "a <skim_page> section in the middle of the chat text (text before and after it)",
     "PAGECUT": "chat answer, then a section cut off by stop_reason max_tokens (no page; the chat text stands)",
     "PAGEFIGURES": "chat answer, then two <skim_page> sections: the --figures-page file (a figure of every kind), then the --showcase-page file",
+    "PAGESONLY": "a page and nothing else (Pages Only mode)",
+    "PAGESCHAT": "chat text, a page, chat text (the text outside the page carries the word %s)" % CHAT_MARKER,
+    "PAGESNONE": "a reply with no page at all (carries the word %s; the app makes a page from it)" % FALLBACK_MARKER,
+    "PAGEV1": "the page \"Pendulum study notes\", first version",
+    "PAGEV2": "the page \"Pendulum study notes\" written again with more (carries the word %s)" % VERSION_TWO_MARKER,
+    "PAGEREFS": "a page with references (p. 1), (pp. 2-3), one meant to wrap (pp. 4-5) and one to a page that does not exist (p. 99)",
+    "PAGESERROR": "HTTP 400 invalid_request_error (exactly one request: an error in Pages Only mode)",
     "PAGEHOSTILE": "chat answer, then a section full of script, event handlers, images and CSS url() aimed at this server's /beacon",
 }
 
@@ -1573,6 +1626,7 @@ class Handler(BaseHTTPRequestHandler):
                 prompt_key = next((k for k in QUESTION_PAGE_PROMPT if needle and needle in k), None)
                 page_prompt = QUESTION_PAGE_PROMPT.get(prompt_key) if prompt_key is not None else None
                 history_pages = QUESTION_HISTORY_PAGES.get(prompt_key) if prompt_key is not None else None
+                pages_only_prompt = QUESTION_PAGES_ONLY.get(prompt_key) if prompt_key is not None else None
                 beacons = len(BEACONS)
                 figure_list = [{"title": title, "file": name, "kinds": kinds} for title, name, _, kinds in figure_pages()]
                 loop_key = next((k for k in TOOL_LOOPS if needle and needle in k), None)
@@ -1583,7 +1637,8 @@ class Handler(BaseHTTPRequestHandler):
             data = json.dumps({"contains": needle, "count": count, "images": images or [],
                                "image_problems": image_problems or [], "image_sizes": image_sizes or [],
                                "page_prompt": page_prompt, "history_pages": history_pages, "beacons": beacons,
-                               "tool_loop": tool_loop, "figure_pages": figure_list}).encode("utf-8")
+                               "tool_loop": tool_loop, "figure_pages": figure_list,
+                               "pages_only_prompt": pages_only_prompt, "pages_only_pinned": bool(PAGES_ONLY_MARKERS)}).encode("utf-8")
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(data)))
@@ -1650,6 +1705,24 @@ class Handler(BaseHTTPRequestHandler):
             QUESTION_PAGE_PROMPT[key] = prompt
             QUESTION_HISTORY_PAGES[key] = history
         log("PAGES #%d page_prompt=%s history_sections=%d" % (n, "yes" if prompt else "no", history))
+        system = system_text(body)
+        pages_only = bool(re.search(r"SKEXPECT-PAGESONLY\b", question or ""))
+        if PAGES_ONLY_MARKERS:
+            found = [m for m in PAGES_ONLY_MARKERS if m in system]
+            if pages_only and len(found) != len(PAGES_ONLY_MARKERS):
+                log("REQ-EXPECT FAIL #%d Pages Only mode: the system prompt lacks %s" % (n, ", ".join(repr(m) for m in PAGES_ONLY_MARKERS if m not in system)))
+            elif pages_only:
+                log("REQ-EXPECT PASS #%d Pages Only mode: the system prompt has the mode's wording" % n)
+            elif found:
+                log("REQ-EXPECT FAIL #%d not Pages Only (no SKEXPECT-PAGESONLY), but the system prompt has the mode's wording (%s)" % (n, ", ".join(repr(m) for m in found)))
+        elif pages_only:
+            log("REQ-INFO #%d Pages Only mode: the mode's wording is not pinned yet (PAGES_ONLY_MARKERS is empty); not checked" % n)
+        if PAGE_REFERENCE_MARKERS and prompt and not pages_only:
+            missing = [m for m in PAGE_REFERENCE_MARKERS if m not in system]
+            if missing:
+                log("REQ-EXPECT FAIL #%d the page instructions lack the sentence about page references (%s)" % (n, ", ".join(repr(m) for m in missing)))
+        with COUNT_LOCK:
+            QUESTION_PAGES_ONLY[key] = bool(PAGES_ONLY_MARKERS) and all(m in system for m in PAGES_ONLY_MARKERS)
         for marker, want, what, got in (("SKEXPECT-PAGEPROMPT", True, "page instructions (skim_page) in the system prompt", prompt),
                                         ("SKEXPECT-NOPAGEPROMPT", False, "page instructions (skim_page) in the system prompt", prompt),
                                         ("SKEXPECT-HISTORYPAGE", True, "an earlier <skim_page> section in the history", history > 0),
@@ -1847,6 +1920,24 @@ class Handler(BaseHTTPRequestHandler):
                 blocks.append((section_pieces(title, content, 2, chunk=60), []))
                 titles.append(title)
                 log("FIGURES-SENT #%d page \"%s\" file=%s chars=%d expected kinds=[%s]" % (n, title, name, len(content), ", ".join(kinds)))
+        elif scenario == "PAGESONLY":
+            blocks = [(page_alone("When the light was lit", LIGHT_PAGE), [])]
+            titles = ["When the light was lit"]
+        elif scenario == "PAGESCHAT":
+            blocks = [(words("Sure, here is a page for you; %s before the page." % CHAT_MARKER), []),
+                      (section_pieces("When the light was lit", LIGHT_PAGE, 1), []),
+                      (words("\n\nI hope that helps, %s after the page." % CHAT_MARKER), [])]
+            titles = ["When the light was lit"]
+        elif scenario == "PAGESNONE":
+            blocks = [(words("The lighthouse at Corran Point was built in 1861 and burned whale oil, then paraffin; %s, and no page." % FALLBACK_MARKER), ["whale oil"])]
+            titles = []
+        elif scenario in ("PAGEV1", "PAGEV2"):
+            content = PENDULUM_V1 if scenario == "PAGEV1" else PENDULUM_V2
+            blocks = [(page_alone("Pendulum study notes", content), [])]
+            titles = ["Pendulum study notes"]
+        elif scenario == "PAGEREFS":
+            blocks = [(page_alone("Where things are", REFERENCES_PAGE), [])]
+            titles = ["Where things are"]
         elif scenario == "PAGEHOSTILE":
             port = self.server.server_address[1]
             blocks = [(words("Here is the page you asked for, titled Harmless looking page."), []),
@@ -1972,6 +2063,10 @@ class Handler(BaseHTTPRequestHandler):
         if scenario == "RETRY429" and self.attempt == 1:
             pause(0.2)
             self.api_error(429, "rate_limit_error", "Number of request tokens has exceeded your per-minute rate limit", {"retry-after": "1"})
+            return
+        if scenario == "PAGESERROR":
+            pause(0.2)
+            self.api_error(400, "invalid_request_error", "The self-test refused this request on purpose.")
             return
         if scenario == "SPENDLIMIT":
             pause(0.2)

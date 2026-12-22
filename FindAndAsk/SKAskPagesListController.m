@@ -43,6 +43,9 @@ static NSString * const SKAskPagesTableIdentifier = @"SKAskPagesTable";
 static NSString * const SKAskPagesPinnedSectionIdentifier = @"SKAskPagesPinnedSection";
 
 static char SKAskPagesListDefaultsObservationContext;
+static char SKAskPagesListPageObservationContext;
+
+static NSString * const SKAskWorkPageBeingReplacedKey = @"beingReplaced";
 
 const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 
@@ -193,18 +196,21 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
     NSArray<SKAskWorkPage *> *pages;
     // thumbnails by page (identity), dropped when the page changes or goes
     NSMapTable<SKAskWorkPage *, NSImage *> *thumbnails;
+    // the pages whose beingReplaced is observed (the rows' spinners)
+    NSMutableArray<SKAskWorkPage *> *observedPages;
     CGFloat titleHeight;
     // set while the list changes the selection itself, which is not the reader picking a page
     BOOL updatingSelection;
 }
 
-@synthesize sectionView, scrollView, delegate, contentHeightDidChangeHandler;
+@synthesize sectionView, scrollView, delegate, contentHeightDidChangeHandler, currentVersionOfPageHandler;
 @dynamic tableView, pages, selectedPage, contentHeight;
 
 - (instancetype)initWithTemplateTableView:(NSTableView *)templateTableView {
     self = [super init];
     if (self) {
         pages = @[];
+        observedPages = [[NSMutableArray alloc] init];
         thumbnails = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsStrongMemory valueOptions:NSPointerFunctionsStrongMemory];
         updatingSelection = NO;
 
@@ -305,6 +311,10 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 }
 
 - (void)dealloc {
+    for (SKAskWorkPage *page in observedPages) {
+        @try { [page removeObserver:self forKeyPath:SKAskWorkPageBeingReplacedKey context:&SKAskPagesListPageObservationContext]; }
+        @catch (id e) {}
+    }
     @try { [[NSUserDefaults standardUserDefaults] removeObserver:self forKeyPath:SKThumbnailSizeKey context:&SKAskPagesListDefaultsObservationContext]; }
     @catch (id e) {}
     [tableView setDelegate:nil];
@@ -315,7 +325,15 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (context == &SKAskPagesListDefaultsObservationContext) {
         [thumbnails removeAllObjects];
-        [self reloadKeepingSelection];
+        [self reloadKeepingSelection:[self selectedPage]];
+    } else if (context == &SKAskPagesListPageObservationContext) {
+        // the row's spinner over its thumbnail, which stays: only that row, selection untouched
+        NSUInteger row = [pages indexOfObjectIdenticalTo:object];
+        if (row != NSNotFound) {
+            updatingSelection = YES;
+            [tableView reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:row] columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+            updatingSelection = NO;
+        }
     } else {
         [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
     }
@@ -331,17 +349,38 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
     return pages;
 }
 
+- (SKAskWorkPage *)currentVersionOfPage:(SKAskWorkPage *)page {
+    SKAskWorkPage *current = page && currentVersionOfPageHandler ? currentVersionOfPageHandler(page) : nil;
+    return current ?: page;
+}
+
+// A page replaced by a new version keeps its row: same index, the new
+// thumbnail (rendered before the row is drawn, so no blank in between), the
+// selection carried over to the new version. Nothing keeps the old version.
 - (void)setPages:(NSArray<SKAskWorkPage *> *)newPages {
+    SKAskWorkPage *selected = [self selectedPage];
     pages = [newPages copy] ?: @[];
     for (SKAskWorkPage *page in [[thumbnails keyEnumerator] allObjects]) {
         if ([pages indexOfObjectIdenticalTo:page] == NSNotFound)
             [thumbnails removeObjectForKey:page];
     }
-    [self reloadKeepingSelection];
+    for (SKAskWorkPage *page in [observedPages copy]) {
+        if ([pages indexOfObjectIdenticalTo:page] == NSNotFound) {
+            @try { [page removeObserver:self forKeyPath:SKAskWorkPageBeingReplacedKey context:&SKAskPagesListPageObservationContext]; }
+            @catch (id e) {}
+            [observedPages removeObjectIdenticalTo:page];
+        }
+    }
+    for (SKAskWorkPage *page in pages) {
+        if ([observedPages indexOfObjectIdenticalTo:page] == NSNotFound) {
+            [page addObserver:self forKeyPath:SKAskWorkPageBeingReplacedKey options:0 context:&SKAskPagesListPageObservationContext];
+            [observedPages addObject:page];
+        }
+    }
+    [self reloadKeepingSelection:[self currentVersionOfPage:selected]];
 }
 
-- (void)reloadKeepingSelection {
-    SKAskWorkPage *selected = [self selectedPage];
+- (void)reloadKeepingSelection:(SKAskWorkPage *)selected {
     updatingSelection = YES;
     [tableView reloadData];
     NSUInteger row = selected ? [pages indexOfObjectIdenticalTo:selected] : NSNotFound;
@@ -482,8 +521,10 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
     [[view textField] setStringValue:[page title]];
     [view setToolTip:[page title]];
     [[view warningView] setHidden:state != SKAskWorkPageStateFailed];
-    [[view spinner] setHidden:state != SKAskWorkPageStatePending];
-    if (state == SKAskWorkPageStatePending)
+    // also while a new version is written: the row keeps its thumbnail and stays openable
+    BOOL busy = state == SKAskWorkPageStatePending || [page isBeingReplaced];
+    [[view spinner] setHidden:busy == NO];
+    if (busy)
         [[view spinner] startAnimation:nil];
     else
         [[view spinner] stopAnimation:nil];

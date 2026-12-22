@@ -30,15 +30,27 @@ NS_ASSUME_NONNULL_BEGIN
 @protocol SKAskPageOverlayViewDelegate <NSObject>
 /// The close button, or Esc with the focus in the overlay.
 - (void)askPageOverlayViewDidClose:(SKAskPageOverlayView *)overlayView;
+/// A click on a page reference such as (p. 12): the zero-based index of a
+/// page of the document, always below documentPageCount.
+- (void)askPageOverlayView:(SKAskPageOverlayView *)overlayView didClickDocumentPageAtIndex:(NSUInteger)pageIndex;
 @end
 
 @interface SKAskPageOverlayView : NSView
 
 @property (nonatomic, nullable, weak) id <SKAskPageOverlayViewDelegate> delegate;
 
-/// The page shown. Setting the page already shown only refreshes it (for a
-/// change of state); nil releases the typeset document.
+/// The page shown, from its top. Setting the page already shown only
+/// refreshes it (for a change of state); nil releases the typeset document.
 @property (nonatomic, nullable, strong) SKAskWorkPage *page;
+
+/// Shows a new version of the page shown, at the reader's place in the old
+/// one (the same distance below the top of the page, as far as the new
+/// version reaches); held there until the reader scrolls.
+- (void)replacePage:(SKAskWorkPage *)newPage;
+
+/// Pages of the document the page's references (workPage.pageLinks) may go
+/// to; a reference to any other page is plain text: no cursor, no click.
+@property (nonatomic) NSUInteger documentPageCount;
 
 /// What should have the focus while the overlay shows.
 @property (nonatomic, readonly) NSView *preferredFirstResponder;

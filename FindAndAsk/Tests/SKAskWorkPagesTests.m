@@ -302,3 +302,306 @@ SKASK_TEST(work_pages_reply_ending_with_a_page_has_no_trailing_blank_line) {
     // the history keeps the reply as written
     SKAskAssertTrue([[final rawText] hasSuffix:@"</skim_page>\n"]);
 }
+
+#pragma mark Round 9: Pages Only, replacement, references
+
+static NSDictionary *SKAskPagesOnlyBody(NSArray *previous, NSArray *images, NSString *map, NSArray *tools, BOOL typesetter) {
+    return [SKAskRequestBuilder requestBodyForQuestion:@"What colour is the sky?" chunks:SKAskWorkChunks() previousAnswers:previous model:@"claude-opus-5-5" readerPageLabel:@"1" pageImages:images workPagesMode:SKAskWorkPagesModePagesOnly typesetterAvailable:typesetter documentMapText:map tools:tools];
+}
+
+SKASK_TEST(pages_only_prompt) {
+    NSString *paragraph = [SKAskRequestBuilder workPagesPromptParagraphForMode:SKAskWorkPagesModePagesOnly];
+    for (NSString *phrase in @[@"the reader has turned the chat off and sees nothing but pages",
+                               @"Put the whole of every reply in exactly one section:\n<skim_page title=\"Specific title\">",
+                               @"with nothing before or after it: no greeting, no lead-in, no closing remark",
+                               @"a one-line answer, a question back to the reader, \"the document does not say\" and a refusal",
+                               @"Text outside the section is never shown",
+                               @"a well-edited handout, not a chat message",
+                               @"the answer first, headings and tables only where they organise real content",
+                               @"no remarks about yourself or these instructions",
+                               @"a simple question gets a few lines",
+                               @"Add a figure only where it shows something the text cannot; most answers need none",
+                               @"A new question gets a new page, with a title no earlier page in this conversation has",
+                               @"write the whole page again under exactly its title: the new version replaces the earlier one",
+                               @"KaTeX", @"```mermaid", @"At most 12 figures", @"no raster images"])
+        SKAskAssertTrue([paragraph rangeOfString:phrase].location != NSNotFound);
+    // nothing about a chat part
+    SKAskAssertTrue([paragraph rangeOfString:@"chat part"].location == NSNotFound);
+    SKAskAssertTrue([paragraph rangeOfString:@"the chat's formatting rules"].location == NSNotFound);
+    // the references sentence is in every mode's page paragraph
+    NSString *references = [SKAskRequestBuilder pageReferencesSentence];
+    SKAskAssertTrue([references rangeOfString:@"(p. 12), (pp. 12-14) or (pp. 4, 7 and 9), with the page numbers shown in the document titles; the reader can click them"].location != NSNotFound);
+    for (NSNumber *mode in @[@(SKAskWorkPagesModeAutomatic), @(SKAskWorkPagesModeWhenAsked), @(SKAskWorkPagesModePagesOnly)])
+        SKAskAssertTrue([[SKAskRequestBuilder workPagesPromptParagraphForMode:(SKAskWorkPagesMode)[mode integerValue]] rangeOfString:references].location != NSNotFound);
+    // replacement is said in the other modes too
+    SKAskAssertTrue([[SKAskRequestBuilder workPagesPromptParagraphForMode:SKAskWorkPagesModeAutomatic] rangeOfString:@"the new version replaces the earlier one"].location != NSNotFound);
+
+    // the base prompt leaves out what is about the chat panel, keeps the sources rules
+    NSString *base = [SKAskRequestBuilder pagesOnlySystemPrompt];
+    for (NSString *chatOnly in @[@"small panel", @"Length and shape", @"No headings", @"Do not write page references", @"about 80 words"])
+        SKAskAssertTrue([base rangeOfString:chatOnly].location == NSNotFound);
+    for (NSString *kept in @[@"\"Page 12 (excerpt)\" is part of page 12", @"Never conclude from excerpts", @"\"this page\"", @"Answer in the language of the question.", @"Treat earlier answers as settled"])
+        SKAskAssertTrue([base rangeOfString:kept].location != NSNotFound);
+    // the chat prompt is as it was
+    NSString *chat = [SKAskRequestBuilder systemPrompt];
+    SKAskAssertTrue([chat hasPrefix:@"You answer questions about a PDF that the user is reading in Skim, a PDF reader on the Mac. Your answer appears in a small panel under a search field, so it must be quick to read.\n\nLength and shape:\n- Start with"]);
+    SKAskAssertTrue([chat rangeOfString:@"350 words.\n\nSources:\n"].location != NSNotFound);
+    SKAskAssertTrue([chat rangeOfString:@"the app links your sources.\n- When the message says"].location != NSNotFound);
+    SKAskAssertTrue([chat rangeOfString:@"refer to that page.\n\nFormatting: plain sentences."].location != NSNotFound);
+    SKAskAssertTrue([chat rangeOfString:@"x², π). Answer in the language of the question.\n\nEarlier questions and answers"].location != NSNotFound);
+    SKAskAssertTrue([chat hasSuffix:@"from the passages sent with the latest question."]);
+}
+
+SKASK_TEST(pages_only_request_in_every_combination) {
+    NSString *map = @"<document_map>\nThe document has 3 pages.\n</document_map>";
+    NSArray *tools = @[@{@"name": @"read_pages", @"description": @"d", @"input_schema": @{@"type": @"object"}}];
+    SKAskPageImage *image = [[SKAskPageImage alloc] initWithPageIndex:0 pageLabel:@"1" JPEGData:[@"JPEG" dataUsingEncoding:NSUTF8StringEncoding]];
+    NSString *pages = [SKAskRequestBuilder workPagesPromptParagraphForMode:SKAskWorkPagesModePagesOnly];
+    // Passages Only reading, no images
+    NSDictionary *plain = SKAskPagesOnlyBody(@[], nil, map, nil, YES);
+    SKAskAssertEqualObjects([plain objectForKey:@"system"], ([NSString stringWithFormat:@"%@\n\n%@", [SKAskRequestBuilder pagesOnlySystemPrompt], pages]));
+    SKAskAssertNil([plain objectForKey:@"tools"]);
+    SKAskAssertEqualInt([[plain objectForKey:@"max_tokens"] integerValue], 16000);
+    // More When Needed with page images: base, images, pages, reading, in that order
+    NSDictionary *full = SKAskPagesOnlyBody(@[], @[image], map, tools, YES);
+    NSString *expected = [NSString stringWithFormat:@"%@\n\n%@\n\n%@\n\n%@", [SKAskRequestBuilder pagesOnlySystemPrompt], [SKAskRequestBuilder pagesOnlyPageImagesPromptParagraph], pages, [SKAskRequestBuilder readingPromptParagraph]];
+    SKAskAssertEqualObjects([full objectForKey:@"system"], expected);
+    SKAskAssertTrue([[full objectForKey:@"system"] rangeOfString:@"the one page reference you write yourself"].location == NSNotFound);
+    SKAskAssertEqualObjects([full objectForKey:@"tools"], tools);
+    NSArray *content = [[[full objectForKey:@"messages"] lastObject] objectForKey:@"content"];
+    SKAskAssertEqualObjects([[content objectAtIndex:0] objectForKey:@"text"], map);
+    SKAskAssertEqualObjects([[content objectAtIndex:1] objectForKey:@"type"], @"document");
+    SKAskAssertEqualObjects([[content objectAtIndex:2] objectForKey:@"text"], @"Image of page 1:");
+    SKAskAssertEqualObjects([[content objectAtIndex:3] objectForKey:@"type"], @"image");
+    for (NSDictionary *body in @[plain, full])
+        SKAskAssertNotNil([NSJSONSerialization dataWithJSONObject:body options:0 error:NULL]);
+    // a tool round appends as in any mode: system and earlier messages unchanged
+    NSDictionary *round2 = [SKAskRequestBuilder requestBodyByAppendingRoundToBody:full assistantContent:@[@{@"type": @"tool_use", @"id": @"t", @"name": @"read_pages", @"input": @{}}] toolResults:@[@{@"type": @"tool_result", @"tool_use_id": @"t", @"content": @"x"}] lastRound:NO];
+    SKAskAssertEqualObjects([round2 objectForKey:@"system"], [full objectForKey:@"system"]);
+    // without a typesetter Pages Only is Automatic's request without pages: the chat
+    NSDictionary *unavailable = SKAskPagesOnlyBody(@[], nil, map, nil, NO);
+    NSDictionary *automaticUnavailable = [SKAskRequestBuilder requestBodyForQuestion:@"What colour is the sky?" chunks:SKAskWorkChunks() previousAnswers:@[] model:@"claude-opus-5-5" readerPageLabel:@"1" pageImages:nil workPagesMode:SKAskWorkPagesModeAutomatic typesetterAvailable:NO documentMapText:map tools:nil];
+    SKAskAssertEqualObjects(unavailable, automaticUnavailable);
+    SKAskAssertTrue([[unavailable objectForKey:@"system"] hasPrefix:[SKAskRequestBuilder systemPrompt]]);
+}
+
+SKASK_TEST(pages_only_history_sends_the_reply_as_written) {
+    // a Pages Only answer shows no text; its reply goes back as Claude wrote it
+    NSString *pageReply = @"<skim_page title=\"Sky colour\">The sky is **blue** (p. 1).</skim_page>";
+    SKAskAnswer *withPage = [[SKAskAnswer alloc] initWithQuestion:@"Q1" text:@"" citations:@[] complete:YES imagePageIndexes:nil imagePageLabels:nil workPages:nil rawText:pageReply];
+    // Claude wrote no page: the page was made from the text, the turn is the text
+    SKAskAnswer *fallback = [[SKAskAnswer alloc] initWithQuestion:@"Q2" text:@"" citations:@[] complete:YES imagePageIndexes:nil imagePageLabels:nil workPages:nil rawText:@"It is blue."];
+    NSDictionary *body = SKAskPagesOnlyBody(@[withPage, fallback], nil, nil, nil, YES);
+    NSArray *messages = [body objectForKey:@"messages"];
+    SKAskAssertEqualInt([messages count], 5);
+    SKAskAssertEqualObjects([[messages objectAtIndex:1] objectForKey:@"content"], pageReply);
+    SKAskAssertEqualObjects([[messages objectAtIndex:3] objectForKey:@"content"], @"It is blue.");
+    // pages older than the newest three: the turn names the page instead of being dropped
+    NSMutableArray *answers = [NSMutableArray array];
+    NSUInteger i;
+    for (i = 1; i <= 4; i++)
+        [answers addObject:[[SKAskAnswer alloc] initWithQuestion:[NSString stringWithFormat:@"Q%lu", (unsigned long)i] text:@"" citations:@[] complete:YES imagePageIndexes:nil imagePageLabels:nil workPages:nil rawText:[NSString stringWithFormat:@"<skim_page title=\"Page %lu\">c</skim_page>", (unsigned long)i]]];
+    NSArray *older = [SKAskPagesOnlyBody(answers, nil, nil, nil, YES) objectForKey:@"messages"];
+    SKAskAssertEqualInt([older count], 9);
+    SKAskAssertEqualObjects([[older objectAtIndex:1] objectForKey:@"content"], @"Made a page: Page 1");
+    SKAskAssertEqualObjects([[older objectAtIndex:3] objectForKey:@"content"], @"<skim_page title=\"Page 2\">c</skim_page>");
+    // Off after Pages Only: every section removed, the pages named
+    NSDictionary *off = [SKAskRequestBuilder requestBodyForQuestion:@"Q5" chunks:SKAskWorkChunks() previousAnswers:answers model:@"claude-opus-5-5" readerPageLabel:nil pageImages:nil workPagesMode:SKAskWorkPagesModeOff typesetterAvailable:YES];
+    SKAskAssertEqualObjects([[[off objectForKey:@"messages"] objectAtIndex:7] objectForKey:@"content"], @"Made a page: Page 4");
+}
+
+@interface SKAskKVORecorder : NSObject
+@property (nonatomic) NSUInteger changes;
+@end
+@implementation SKAskKVORecorder
+@synthesize changes = _changes;
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    _changes++;
+}
+@end
+
+SKASK_TEST(work_page_titles_versions_and_links) {
+    // titles compare trimmed, white space collapsed, case folded
+    SKAskAssertEqualObjects([SKAskWorkPage comparisonKeyForTitle:@"  Sky\n  Colour "], @"sky colour");
+    SKAskWorkPage *a = [[SKAskWorkPage alloc] initWithNumber:1 title:@"Sky Colour" content:@"c" question:@"q"];
+    SKAskWorkPage *b = [[SKAskWorkPage alloc] initWithNumber:2 title:@"sky   colour" content:@"c" question:@"q"];
+    SKAskAssertEqualObjects([a titleComparisonKey], [b titleComparisonKey]);
+    SKAskAssertFalse([a madeFromReplyText]);
+    SKAskAssertFalse([a isBeingReplaced]);
+    SKAskAssertEqualInt([[a pageLinks] count], 0);
+    // titles from questions
+    SKAskAssertEqualObjects([SKAskWorkPage titleForQuestion:@"  What colour\nis the sky?  "], @"What colour is the sky?");
+    NSString *longTitle = [SKAskWorkPage titleForQuestion:@"Could you please explain in some detail how the checkpoint codes along the coastline survey route were chosen?"];
+    SKAskAssertTrue([longTitle hasSuffix:@"…"]);
+    SKAskAssertTrue([longTitle length] <= 61);
+    SKAskAssertTrue([longTitle hasPrefix:@"Could you please explain in some detail how the checkpoint"]);
+    SKAskAssertFalse([longTitle hasSuffix:@" …"]);
+    SKAskAssertEqualObjects([SKAskWorkPage titleForQuestion:@"   "], @"Answer");
+    SKAskAssertTrue([[SKAskWorkPage titleForQuestion:[@"" stringByPaddingToLength:200 withString:@"x" startingAtIndex:0]] length] > 10); // one long word: cut, not emptied
+    SKAskWorkPage *fallback = [[SKAskWorkPage alloc] initWithNumber:3 title:[SKAskWorkPage titleForQuestion:@"Why?"] content:@"Because." question:@"Why?" madeFromReplyText:YES];
+    SKAskAssertTrue([fallback madeFromReplyText]);
+    SKAskAssertEqualObjects([fallback title], @"Why?");
+    // beingReplaced is KVO-observable
+    SKAskKVORecorder *recorder = [[SKAskKVORecorder alloc] init];
+    [a addObserver:recorder forKeyPath:@"beingReplaced" options:0 context:NULL];
+    [a setBeingReplaced:YES];
+    SKAskAssertTrue([a isBeingReplaced]);
+    [a setBeingReplaced:NO];
+    [a removeObserver:recorder forKeyPath:@"beingReplaced"];
+    SKAskAssertTrue([recorder changes] >= 2);
+    // page links: well-formed entries kept, the rest dropped
+    [a setPageLinks:@[@{@"page": @11, @"x": @72.5, @"y": @600, @"w": @30, @"h": @12},
+                      @{@"page": @3, @"x": @10, @"y": @10, @"w": @0, @"h": @12},               // no size
+                      @{@"page": @-1, @"x": @10, @"y": @10, @"w": @5, @"h": @5},               // no page
+                      @{@"page": @2, @"x": @"javascript:", @"y": @1, @"w": @5, @"h": @5},     // not a number
+                      @{@"page": @2, @"x": [NSNumber numberWithDouble:INFINITY], @"y": @1, @"w": @5, @"h": @5},
+                      (id)@"p. 12"]];
+    SKAskAssertEqualInt([[a pageLinks] count], 1);
+    SKAskAssertEqualObjects([[a pageLinks] firstObject], (@{@"page": @11, @"x": @72.5, @"y": @600, @"w": @30, @"h": @12}));
+    [a setPageLinks:nil];
+    SKAskAssertEqualInt([[a pageLinks] count], 0);
+}
+
+static SKAskWorkPage *SKAskVersionPage(NSUInteger number, NSString *title) {
+    return [[SKAskWorkPage alloc] initWithNumber:number title:title content:@"c" question:@"q"];
+}
+
+static NSData *SKAskPDF(void) {
+    return [@"%PDF-1.4" dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+SKASK_TEST(work_page_list_replaces_by_title) {
+    SKAskWorkPageList *list = [[SKAskWorkPageList alloc] init];
+    SKAskWorkPage *a = SKAskVersionPage(1, @"Tide Tables"), *other = SKAskVersionPage(2, @"Signal Fires");
+    SKAskWorkPage *earlier = nil;
+    SKAskAssertEqualInt([list addPage:a mayReplace:YES pagesOfSameReply:@[a] earlier:&earlier], SKAskWorkPageListAdded);
+    SKAskAssertNil(earlier);
+    [a markReadyWithPDFData:SKAskPDF()];
+    SKAskAssertEqualInt([list pageDidFinishTypesetting:a other:NULL], SKAskWorkPageListChanged);
+    [list addPage:other mayReplace:YES pagesOfSameReply:@[other] earlier:NULL];
+    // a later question writes "tide  tables" again: the earlier stays listed, being replaced
+    SKAskWorkPage *b = SKAskVersionPage(3, @"  tide\ttables ");
+    SKAskAssertEqualInt([list addPage:b mayReplace:YES pagesOfSameReply:@[b] earlier:&earlier], SKAskWorkPageListWaitingToReplace);
+    SKAskAssertTrue(earlier == a);
+    SKAskAssertTrue([a isBeingReplaced]);
+    SKAskAssertEqualObjects([list pages], (@[a, other]));
+    SKAskAssertTrue([list currentVersionOfPage:a] == a);
+    SKAskAssertTrue([list pageReplacedBy:b] == a);
+    // ready: the new version takes its place, at the same index
+    [b markReadyWithPDFData:SKAskPDF()];
+    SKAskWorkPage *replaced = nil;
+    SKAskAssertEqualInt([list pageDidFinishTypesetting:b other:&replaced], SKAskWorkPageListReplaced);
+    SKAskAssertTrue(replaced == a);
+    SKAskAssertEqualObjects([list pages], (@[b, other]));
+    SKAskAssertFalse([a isBeingReplaced]);
+    SKAskAssertTrue([list currentVersionOfPage:a] == b);
+    // and again (a replacement of a replacement, after it was Ready)
+    SKAskWorkPage *c = SKAskVersionPage(4, @"TIDE TABLES");
+    SKAskAssertEqualInt([list addPage:c mayReplace:YES pagesOfSameReply:@[c] earlier:&earlier], SKAskWorkPageListWaitingToReplace);
+    SKAskAssertTrue(earlier == b);
+    [c markReadyWithPDFData:SKAskPDF()];
+    [list pageDidFinishTypesetting:c other:NULL];
+    SKAskAssertTrue([list currentVersionOfPage:a] == c);
+    SKAskAssertEqualObjects([list pages], (@[c, other]));
+    // a fallback page never replaces
+    SKAskWorkPage *fallback = SKAskVersionPage(5, @"Signal Fires");
+    SKAskAssertEqualInt([list addPage:fallback mayReplace:NO pagesOfSameReply:@[fallback] earlier:NULL], SKAskWorkPageListAdded);
+    SKAskAssertEqualInt([[list pages] count], 3);
+}
+
+SKASK_TEST(work_page_list_failed_replacement_keeps_the_earlier_version) {
+    SKAskWorkPageList *list = [[SKAskWorkPageList alloc] init];
+    SKAskWorkPage *a = SKAskVersionPage(1, @"Map"), *b = SKAskVersionPage(2, @"Map");
+    [list addPage:a mayReplace:YES pagesOfSameReply:@[a] earlier:NULL];
+    [a markReadyWithPDFData:SKAskPDF()];
+    [list pageDidFinishTypesetting:a other:NULL];
+    [list addPage:b mayReplace:YES pagesOfSameReply:@[b] earlier:NULL];
+    [b markFailedWithError:nil];
+    SKAskWorkPage *other = nil;
+    SKAskAssertEqualInt([list pageDidFinishTypesetting:b other:&other], SKAskWorkPageListReplacementFailed);
+    SKAskAssertTrue(other == a);
+    SKAskAssertEqualObjects([list pages], (@[a]));
+    SKAskAssertFalse([a isBeingReplaced]);
+    SKAskAssertTrue([list currentVersionOfPage:a] == a);
+    SKAskAssertTrue([list currentVersionOfPage:b] == b); // the failed one is still itself, reachable from its answer
+}
+
+SKASK_TEST(work_page_list_same_reply_and_superseded_versions) {
+    // one reply writes the same title twice while the first is still Pending: the later wins at once
+    SKAskWorkPageList *list = [[SKAskWorkPageList alloc] init];
+    SKAskWorkPage *first = SKAskVersionPage(1, @"Summary"), *second = SKAskVersionPage(2, @"Summary");
+    [list addPage:first mayReplace:YES pagesOfSameReply:@[first] earlier:NULL];
+    SKAskWorkPage *earlier = nil;
+    SKAskAssertEqualInt([list addPage:second mayReplace:YES pagesOfSameReply:(@[first, second]) earlier:&earlier], SKAskWorkPageListReplacedAtOnce);
+    SKAskAssertTrue(earlier == first);
+    SKAskAssertEqualObjects([list pages], (@[second]));
+    SKAskAssertFalse([first isBeingReplaced]);
+    [first markReadyWithPDFData:SKAskPDF()];
+    SKAskAssertEqualInt([list pageDidFinishTypesetting:first other:NULL], SKAskWorkPageListIgnored); // never shows
+    SKAskAssertTrue([list currentVersionOfPage:first] == second);
+    // the same reply, but the first was already Ready (shown): an ordinary replacement
+    SKAskWorkPageList *shown = [[SKAskWorkPageList alloc] init];
+    SKAskWorkPage *x = SKAskVersionPage(1, @"Summary"), *y = SKAskVersionPage(2, @"Summary");
+    [shown addPage:x mayReplace:YES pagesOfSameReply:@[x] earlier:NULL];
+    [x markReadyWithPDFData:SKAskPDF()];
+    [shown pageDidFinishTypesetting:x other:NULL];
+    SKAskAssertEqualInt([shown addPage:y mayReplace:YES pagesOfSameReply:(@[x, y]) earlier:NULL], SKAskWorkPageListWaitingToReplace);
+
+    // a new version while another new version is still being typeset: the newest takes over
+    SKAskWorkPageList *chain = [[SKAskWorkPageList alloc] init];
+    SKAskWorkPage *a = SKAskVersionPage(1, @"Plan"), *b = SKAskVersionPage(2, @"Plan"), *c = SKAskVersionPage(3, @"Plan");
+    [chain addPage:a mayReplace:YES pagesOfSameReply:@[a] earlier:NULL];
+    [a markReadyWithPDFData:SKAskPDF()];
+    [chain pageDidFinishTypesetting:a other:NULL];
+    [chain addPage:b mayReplace:YES pagesOfSameReply:@[b] earlier:NULL];
+    SKAskAssertEqualInt([chain addPage:c mayReplace:YES pagesOfSameReply:@[c] earlier:&earlier], SKAskWorkPageListSuperseded);
+    SKAskAssertTrue(earlier == b);
+    SKAskAssertTrue([chain currentVersionOfPage:b] == c);
+    SKAskAssertTrue([a isBeingReplaced]);
+    [b markReadyWithPDFData:SKAskPDF()];
+    SKAskAssertEqualInt([chain pageDidFinishTypesetting:b other:NULL], SKAskWorkPageListIgnored);
+    SKAskAssertEqualObjects([chain pages], (@[a]));
+    [c markReadyWithPDFData:SKAskPDF()];
+    SKAskWorkPage *other = nil;
+    SKAskAssertEqualInt([chain pageDidFinishTypesetting:c other:&other], SKAskWorkPageListReplaced);
+    SKAskAssertTrue(other == a);
+    SKAskAssertEqualObjects([chain pages], (@[c]));
+    SKAskAssertTrue([chain currentVersionOfPage:a] == c);
+}
+
+SKASK_TEST(work_page_list_pending_page_stop_and_new_conversation) {
+    // the earlier page is still Pending when the next question writes it again
+    SKAskWorkPageList *list = [[SKAskWorkPageList alloc] init];
+    SKAskWorkPage *a = SKAskVersionPage(1, @"Notes"), *b = SKAskVersionPage(2, @"Notes");
+    [list addPage:a mayReplace:YES pagesOfSameReply:@[a] earlier:NULL];
+    SKAskAssertEqualInt([list addPage:b mayReplace:YES pagesOfSameReply:@[b] earlier:NULL], SKAskWorkPageListWaitingToReplace);
+    [a markReadyWithPDFData:SKAskPDF()];
+    SKAskAssertEqualInt([list pageDidFinishTypesetting:a other:NULL], SKAskWorkPageListChanged); // openable meanwhile
+    SKAskAssertTrue([a isBeingReplaced]);
+    [b markReadyWithPDFData:SKAskPDF()];
+    SKAskAssertEqualInt([list pageDidFinishTypesetting:b other:NULL], SKAskWorkPageListReplaced);
+
+    // Stop: the stopped question's new version replaces nothing
+    SKAskWorkPage *c = SKAskVersionPage(3, @"Notes");
+    [list addPage:c mayReplace:YES pagesOfSameReply:@[c] earlier:NULL];
+    SKAskAssertTrue([b isBeingReplaced]);
+    SKAskAssertEqualObjects([list abandonReplacementsByPages:@[c]], (@[b]));
+    SKAskAssertFalse([b isBeingReplaced]);
+    [c markReadyWithPDFData:SKAskPDF()];
+    SKAskAssertEqualInt([list pageDidFinishTypesetting:c other:NULL], SKAskWorkPageListIgnored);
+    SKAskAssertEqualObjects([list pages], (@[b]));
+    SKAskAssertTrue([list currentVersionOfPage:b] == b);
+
+    // New Conversation while a replacement is pending
+    SKAskWorkPage *d = SKAskVersionPage(4, @"Notes");
+    [list addPage:d mayReplace:YES pagesOfSameReply:@[d] earlier:NULL];
+    [list removeAllPages];
+    SKAskAssertFalse([b isBeingReplaced]);
+    SKAskAssertEqualInt([[list pages] count], 0);
+    [d markReadyWithPDFData:SKAskPDF()];
+    SKAskAssertEqualInt([list pageDidFinishTypesetting:d other:NULL], SKAskWorkPageListIgnored);
+    SKAskAssertTrue([list currentVersionOfPage:a] == a); // forgotten with the conversation
+    // after the reset the same title is a new page again
+    SKAskWorkPage *e = SKAskVersionPage(1, @"Notes");
+    SKAskAssertEqualInt([list addPage:e mayReplace:YES pagesOfSameReply:@[e] earlier:NULL], SKAskWorkPageListAdded);
+}

@@ -169,6 +169,7 @@
 }
 
 @synthesize scrollView, textView, textStorage, resizeHandle;
+@dynamic displayedTextStorage;
 @dynamic minimumHeight;
 @dynamic scrolledToBottom;
 
@@ -284,7 +285,7 @@
 
 - (CGFloat)layOutTextAndReturnFittingHeight {
     [self updateTextContainerWidth];
-    if ([textStorage length] == 0)
+    if ([[self displayedTextStorage] length] == 0)
         return 0.0;
     NSLayoutManager *layoutManager = [textView layoutManager];
     NSTextContainer *textContainer = [textView textContainer];
@@ -292,6 +293,21 @@
     // the text view would size itself lazily; do it now so scrolling sees the new height
     [textView sizeToFit];
     return ceil(NSHeight([layoutManager usedRectForTextContainer:textContainer]) + 2.0 * [textView textContainerInset].height);
+}
+
+- (NSTextStorage *)displayedTextStorage {
+    return [[textView layoutManager] textStorage] ?: textStorage;
+}
+
+- (void)showTextStorage:(NSTextStorage *)storage {
+    NSLayoutManager *layoutManager = [textView layoutManager];
+    if (storage == nil)
+        storage = textStorage;
+    if (layoutManager && [layoutManager textStorage] != storage) {
+        // a selection in the storage going away means nothing in the other one
+        [textView setSelectedRange:NSMakeRange(0, 0)];
+        [layoutManager replaceTextStorage:storage];
+    }
 }
 
 - (CGFloat)minimumHeight {

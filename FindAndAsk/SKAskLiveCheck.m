@@ -289,6 +289,7 @@ static NSString *SKLCWorkPagesModeName(SKAskWorkPagesMode mode) {
         case SKAskWorkPagesModeAutomatic: return @"Automatic";
         case SKAskWorkPagesModeWhenAsked: return @"Only When Asked";
         case SKAskWorkPagesModeOff: return @"Off";
+        case SKAskWorkPagesModePagesOnly: return @"Pages Only";
     }
     return [NSString stringWithFormat:@"%ld", (long)mode];
 }
@@ -473,6 +474,10 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
 @property (nonatomic, strong) NSMutableSet<NSString *> *turnTitles;
 @property (nonatomic, weak) SKAskWorkPage *previousNewestPage;
 @property (nonatomic) BOOL titleChanged;
+// round 9: Pages Only mode for this step (set for it, Automatic again after it)
+@property (nonatomic) BOOL pagesOnlyMode;
+@property (nonatomic, strong) SKAskAnswer *turnAnswer;
+@property (nonatomic, strong) NSMutableArray<NSString *> *pagesOnlyNotes;   // per turn, for the summary
 @property (nonatomic, copy) NSString *longKind;                       // section, search, compare
 @property (nonatomic, copy) NSArray<NSArray<NSNumber *> *> *longSectionPages;   // [first, last], 1-based
 @property (nonatomic, copy) NSArray<NSArray<NSString *> *> *longCodes;
@@ -527,6 +532,9 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
 @property (nonatomic, strong) SKAskSession *shortSession;
 @property (nonatomic, strong) SKAskSession *longSession;
 @property (nonatomic, strong) NSMutableArray<NSString *> *rawActivities;   // long steps: the activities as shown
+// round 9: new versions that replaced a page during the question (same row, so not beyond pagesBefore)
+@property (nonatomic, strong) NSMutableArray<SKAskWorkPage *> *replacedThisTurn;
+@property (nonatomic) NSUInteger replacementsThisTurn;
 @end
 
 @implementation SKAskLiveCheck
@@ -743,6 +751,16 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
             SKLCReadingModeName(userReading), SKLCPageImagesModeName(userImages), SKLCWorkPagesModeName(userWork), (unsigned long)userBudget, [self stepTimeout]);
     if ([notApplied count] > 0)
         SKLCLog(@"WARN could not apply: %@ (the app did not report the value set for the run); results may differ from other runs", [notApplied componentsJoinedByString:@", "]);
+}
+
+// Pages Only for one step, in the argument domain; Automatic (the run's
+// setting) again after it. restoreSettings puts the launch values back at the end.
+- (BOOL)setPagesOnlyForStep:(BOOL)on {
+    SKAskWorkPagesMode mode = on ? SKAskWorkPagesModePagesOnly : SKAskWorkPagesModeAutomatic;
+    [self setArgument:[NSNumber numberWithInteger:mode] forKey:SKAskWorkPagesModeKey];
+    BOOL applied = [SKAskSettings workPagesMode] == mode && [[self session] pagesOnly] == on;
+    SKLCLog(@"settings: Claude's pages %@ for %@ (session pagesOnly %d)", SKLCWorkPagesModeName([SKAskSettings workPagesMode]), on ? @"this step" : @"the rest of the run", [[self session] pagesOnly]);
+    return applied;
 }
 
 - (BOOL)setReadingModeForRun:(SKAskReadingMode)mode {
@@ -1065,6 +1083,19 @@ static NSUInteger SKLCCountFacts(NSString *text, NSArray<NSArray<NSString *> *> 
         [step setQuestion:[[step turns] firstObject]];
         [step setMakesPages:YES];
         [step setBandsOnLastTurnOnly:YES];
+        [steps addObject:step];
+
+        // round 9: Pages Only, three turns; the third should replace the second turn's page
+        step = [[SKLCStep alloc] init];
+        [step setName:@"pages-only"];
+        [step setFreshConversation:YES];
+        [step setPagesOnlyMode:YES];
+        [step setPurpose:@"Pages Only mode: every reply a page; the third turn adds to the second's page"];
+        [step setTurns:@[@"When was the lighthouse first lit, and what did its lamp burn?",
+                         @"How far has the glacier retreated, and when?",
+                         @"Add the 2019 survey's findings to that page."]];
+        [step setQuestion:[[step turns] firstObject]];
+        [step setMakesPages:YES];
         [steps addObject:step];
     }
     return steps;
@@ -1582,6 +1613,7 @@ static NSArray *SKLCPrefetchedPages(id answer) {
     SKAskSession *session = [[SKAskSession alloc] initWithPDFDocument:document];
     [session setDelegate:self];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(workPagesDidChange:) name:SKAskSessionWorkPagesDidChangeNotification object:session];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(workPageWasReplaced:) name:SKAskSessionDidReplaceWorkPageNotification object:session];
     return session;
 }
 
@@ -1670,7 +1702,17 @@ static NSArray *SKLCPrefetchedPages(id answer) {
         [[self session] resetConversation];
         SKLCLog(@"%@ (a new conversation)", [self stepLabel:step]);
     }
+    if ([step pagesOnlyMode] && [self setPagesOnlyForStep:YES] == NO) {
+        [step setResult:@"FAIL"];
+        [step setFailureSummary:@"could not switch Claude's pages to Pages Only"];
+        SKLCLog(@"%@ FAIL not asked: Pages Only could not be set (+[SKAskSettings workPagesMode] reports %@, session pagesOnly %d)", [self stepLabel:step], SKLCWorkPagesModeName([SKAskSettings workPagesMode]), [[self session] pagesOnly]);
+        [self setPagesOnlyForStep:NO];
+        [self setStepIndex:[self stepIndex] + 1];
+        [self scheduleNextStep];
+        return;
+    }
     if ([[step turns] count] > 0) {
+        [step setPagesOnlyNotes:[NSMutableArray array]];
         [step setTurnIndex:0];
         [step setTurnFailures:[NSMutableArray array]];
         [step setTurnWarnings:[NSMutableArray array]];
@@ -1701,6 +1743,8 @@ static NSArray *SKLCPrefetchedPages(id answer) {
     [self setStepActive:YES];
 
     [self setPagesBefore:[[[self session] workPages] count]];
+    [self setReplacedThisTurn:[NSMutableArray array]];
+    [self setReplacementsThisTurn:0];
     [[self rawActivities] removeAllObjects];
     NSUInteger token = [self token];
     __weak SKAskLiveCheck *weakSelf = self;
@@ -1714,6 +1758,9 @@ static NSArray *SKLCPrefetchedPages(id answer) {
 }
 
 - (void)endStep {
+    SKLCStep *ending = [self stepIndex] < [[self steps] count] ? [[self steps] objectAtIndex:[self stepIndex]] : nil;
+    if ([ending pagesOnlyMode])
+        [self setPagesOnlyForStep:NO];
     [self setStepActive:NO];
     [self setToken:[self token] + 1];
     [self setStepIndex:[self stepIndex] + 1];
@@ -1904,6 +1951,7 @@ static NSArray<NSString *> *SKLCNonEmptyLines(NSString *text) {
 }
 
 - (void)turnFinishedWithAnswer:(SKAskAnswer *)answer ofStep:(SKLCStep *)step {
+    [step setTurnAnswer:answer];
     NSUInteger rounds = MAX([self maxToolRounds], [[self session] toolRoundCount]);
     [self setTotalToolRounds:[self totalToolRounds] + rounds];
     [self setAnyStepSucceeded:YES];
@@ -1958,6 +2006,8 @@ static NSArray<NSString *> *SKLCNonEmptyLines(NSString *text) {
     }
     [line appendFormat:@"; chat=%luch; %.1fs", (unsigned long)[text length], elapsed];
     SKLCWrite(line);
+    if ([step pagesOnlyMode])
+        [self reportPagesOnlyTurn:turn ofStep:step pages:made text:text];
     [[step turnSummaries] addObject:[NSString stringWithFormat:@"t%lu pages=%lu markdown=%@ carry=%@", (unsigned long)turn, (unsigned long)[all count], newest ? [NSString stringWithFormat:@"%lu", (unsigned long)[[newest content] length]] : @"-", carry]];
     [[step turnFailures] addObjectsFromArray:failures];
     for (NSString *warning in warnings)
@@ -1976,6 +2026,8 @@ static NSArray<NSString *> *SKLCNonEmptyLines(NSString *text) {
     }
     BOOL sameTitles = [[step turnTitles] count] <= 1 && [step titleChanged] == NO;
     SKLCLog(@"GROW %@ summary: titles the same on every turn: %@ [%@]; %@", [step name], sameTitles ? @"yes" : @"no", [[[step turnTitles] allObjects] componentsJoinedByString:@" | "], [[step turnSummaries] componentsJoinedByString:@"; "]);
+    if ([step pagesOnlyMode])
+        SKLCLog(@"PAGESONLY %@ summary: %@", [step name], [[step pagesOnlyNotes] componentsJoinedByString:@"; "]);
     NSString *result = [[step turnFailures] count] > 0 ? @"FAIL" : ([[step turnWarnings] count] > 0 ? @"WARN" : @"PASS");
     [step setResult:result];
     if ([[step turnFailures] count] > 0)
@@ -1987,6 +2039,68 @@ static NSArray<NSString *> *SKLCNonEmptyLines(NSString *text) {
         [stepLine appendFormat:@" warn=[%@]", [[step turnWarnings] componentsJoinedByString:@"; "]];
     SKLCWrite(stepLine);
     [self endStep];
+}
+
+#pragma mark Pages Only (round 9)
+
+// The reply with its <skim_page> sections taken out (an unclosed one runs to the end).
+static NSString *SKLCTextOutsidePages(NSString *raw) {
+    static NSRegularExpression *section = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        section = [NSRegularExpression regularExpressionWithPattern:@"<skim_page\\b[^>]*>.*?(</skim_page>|\\z)" options:NSRegularExpressionDotMatchesLineSeparators | NSRegularExpressionCaseInsensitive error:NULL];
+    });
+    NSString *outside = [section stringByReplacingMatchesInString:raw ?: @"" options:0 range:NSMakeRange(0, [raw length]) withTemplate:@" "];
+    return [outside stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+// One PAGESONLY line per turn: the pages, who made them (Claude or the app
+// from the reply text), what Claude wrote outside them, whether a page was
+// replaced in place, the references and the figures. WARN for a fallback
+// page, for text outside the page, and for a third turn that made a new row.
+- (void)reportPagesOnlyTurn:(NSUInteger)turn ofStep:(SKLCStep *)step pages:(NSArray<SKAskWorkPage *> *)made text:(NSString *)text {
+    SKAskAnswer *answer = [step turnAnswer];
+    NSString *raw = [answer rawText] ?: text;
+    NSString *outside = SKLCTextOutsidePages(raw);
+    NSUInteger rows = [[[self session] workPages] count];
+    NSUInteger newRows = rows > [self pagesBefore] ? rows - [self pagesBefore] : 0;
+    NSUInteger replaced = [self replacementsThisTurn];
+    NSMutableArray *described = [NSMutableArray array];
+    BOOL anyReady = NO, anyFallback = NO;
+    for (SKAskWorkPage *page in made) {
+        NSArray *links = [page pageLinks] ?: @[];
+        NSMutableArray *linked = [NSMutableArray array];
+        for (NSDictionary *link in links) {
+            id target = [link isKindOfClass:[NSDictionary class]] ? [link objectForKey:@"page"] : nil;
+            if ([target isKindOfClass:[NSNumber class]])
+                [linked addObject:target];
+        }
+        BOOL ready = [page state] == SKAskWorkPageStateReady;
+        anyReady = anyReady || ready;
+        anyFallback = anyFallback || [page madeFromReplyText];
+        NSUInteger rendered = 0;
+        for (NSDictionary *figure in [page figureReport] ?: @[])
+            rendered += [[figure objectForKey:@"ok"] boolValue] ? 1 : 0;
+        [described addObject:[NSString stringWithFormat:@"'%@' %@ by %@%@ markdown=%luch references=%lu to pages %@ figures=%lu (%lu ok)",
+                              SKLCOneLine([page title], 60), ready ? @"Ready" : ([page state] == SKAskWorkPageStateFailed ? @"Failed" : @"Pending"),
+                              [page madeFromReplyText] ? @"the app (fallback from the reply text)" : @"Claude",
+                              [[self replacedThisTurn] indexOfObjectIdenticalTo:page] != NSNotFound ? @", replacing the earlier version" : @"",
+                              (unsigned long)[[page content] length], (unsigned long)[links count], [linked count] ? SKLCPageList(linked) : @"-",
+                              (unsigned long)[[page figureReport] count], (unsigned long)rendered]];
+    }
+    SKLCLog(@"PAGESONLY %@ t%lu/%lu: rows=%lu (new this turn %lu, replaced in place %lu); session pagesOnly=%d; pages this turn: %@; text outside the pages=%luch%@; answer.text=%luch",
+            [step name], (unsigned long)turn, (unsigned long)[[step turns] count], (unsigned long)rows, (unsigned long)newRows, (unsigned long)replaced, [[self session] pagesOnly],
+            [described count] ? [described componentsJoinedByString:@" | "] : @"none",
+            (unsigned long)[outside length], [outside length] ? [NSString stringWithFormat:@" \"%@\"", SKLCOneLine(outside, 200)] : @"", (unsigned long)[[answer text] length]);
+    if (anyReady == NO)
+        [[step turnFailures] addObject:[NSString stringWithFormat:@"t%lu: no Ready page", (unsigned long)turn]];
+    if (anyFallback)
+        [[step turnWarnings] addObject:[NSString stringWithFormat:@"t%lu: page made by the app from the reply text", (unsigned long)turn]];
+    if ([outside length] > 0)
+        [[step turnWarnings] addObject:[NSString stringWithFormat:@"t%lu: %lu characters outside the page", (unsigned long)turn, (unsigned long)[outside length]]];
+    if (turn == 3 && (replaced == 0 || newRows > 0))
+        [[step turnWarnings] addObject:[NSString stringWithFormat:@"t3: %@", replaced == 0 ? @"made a new page instead of replacing the second turn's" : @"replaced a page but also added a row"]];
+    [[step pagesOnlyNotes] addObject:[NSString stringWithFormat:@"t%lu %@ new=%lu replaced=%lu outside=%lu", (unsigned long)turn, anyFallback ? @"fallback" : (anyReady ? @"Claude" : @"no-page"), (unsigned long)newRows, (unsigned long)replaced, (unsigned long)[outside length]]];
 }
 
 #pragma mark Claude's pages (round 8)
@@ -2002,16 +2116,47 @@ static NSArray<NSString *> *SKLCNonEmptyLines(NSString *text) {
         [[self pageSettled] setObject:now forKey:page];
 }
 
+- (void)workPageWasReplaced:(NSNotification *)notification {
+    SKAskWorkPage *newPage = [[notification userInfo] objectForKey:SKAskSessionNewWorkPageKey];
+    SKAskWorkPage *oldPage = [[notification userInfo] objectForKey:SKAskSessionOldWorkPageKey];
+    [self setReplacementsThisTurn:[self replacementsThisTurn] + 1];
+    if ([newPage isKindOfClass:[SKAskWorkPage class]] && [[self replacedThisTurn] indexOfObjectIdenticalTo:newPage] == NSNotFound)
+        [[self replacedThisTurn] addObject:newPage];
+    NSNumber *now = [NSNumber numberWithDouble:CFAbsoluteTimeGetCurrent()];
+    if (newPage && [[self pageSeen] objectForKey:newPage] == nil)
+        [[self pageSeen] setObject:([oldPage isKindOfClass:[SKAskWorkPage class]] ? [[self pageSeen] objectForKey:oldPage] : nil) ?: now forKey:newPage];
+    if (newPage && [newPage state] != SKAskWorkPageStatePending && [[self pageSettled] objectForKey:newPage] == nil)
+        [[self pageSettled] setObject:now forKey:newPage];
+    SKLCLog(@"PAGES '%@' replaced in place by a new version (%lu characters, was %lu)", SKLCOneLine([newPage title], 60), (unsigned long)[[newPage content] length], (unsigned long)[[oldPage content] length]);
+}
+
+// The pages this question made: rows beyond the ones it started with, and
+// new versions that replaced an earlier page in its row.
 - (NSArray<SKAskWorkPage *> *)pagesOfStep {
     NSArray *pages = [[self session] workPages] ?: @[];
-    return [pages count] > [self pagesBefore] ? [pages subarrayWithRange:NSMakeRange([self pagesBefore], [pages count] - [self pagesBefore])] : @[];
+    NSMutableArray *made = [NSMutableArray array];
+    for (SKAskWorkPage *page in [self replacedThisTurn] ?: @[]) {
+        if ([pages indexOfObjectIdenticalTo:page] != NSNotFound && [pages indexOfObjectIdenticalTo:page] < [self pagesBefore])
+            [made addObject:page];
+    }
+    if ([pages count] > [self pagesBefore])
+        [made addObjectsFromArray:[pages subarrayWithRange:NSMakeRange([self pagesBefore], [pages count] - [self pagesBefore])]];
+    return made;
+}
+
+- (BOOL)anyPageBeingReplaced {
+    for (SKAskWorkPage *page in [[self session] workPages] ?: @[]) {
+        if ([page isBeingReplaced])
+            return YES;
+    }
+    return NO;
 }
 
 // Waits until every page of the step is Ready or Failed (90 s per page,
 // within what is left of the run), then reports them.
 - (void)waitForPagesOfStep:(SKLCStep *)step failures:(NSMutableArray *)failures warnings:(NSMutableArray *)warnings start:(CFAbsoluteTime)start completion:(void (^)(void))completion {
     NSArray *pages = [self pagesOfStep];
-    BOOL settled = [[self session] isMakingWorkPage] == NO;
+    BOOL settled = [[self session] isMakingWorkPage] == NO && [self anyPageBeingReplaced] == NO;
     for (SKAskWorkPage *page in pages) {
         if ([page state] == SKAskWorkPageStatePending)
             settled = NO;

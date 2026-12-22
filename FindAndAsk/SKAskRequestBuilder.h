@@ -74,10 +74,23 @@ extern NSString * const SKAskAnthropicVersion;          // 2026-10-21
 /// The system prompt plus a paragraph about attached page images, used only
 /// when a request carries images (`withPageImages` NO gives +systemPrompt).
 + (NSString *)systemPromptWithPageImages:(BOOL)withPageImages;
+/// Pages Only mode (round 9): +systemPrompt without what concerns the chat
+/// panel (its length, shape and formatting rules, and "do not write page
+/// references"); the mode's paragraph says how to write instead.
++ (NSString *)pagesOnlySystemPrompt;
++ (NSString *)systemPromptWithPageImages:(BOOL)withPageImages pagesOnly:(BOOL)pagesOnly;
 /// The paragraph added for page images.
 + (NSString *)pageImagesPromptParagraph;
+/// Its Pages Only form, without "the one page reference you write yourself".
++ (NSString *)pagesOnlyPageImagesPromptParagraph;
+/// The sentence on page references "(p. 12)", part of every mode's page
+/// paragraph.
++ (NSString *)pageReferencesSentence;
 /// The paragraph that lets Claude make pages (<skim_page> sections), for
-/// Automatic or WhenAsked; nil for Off.
+/// Automatic, WhenAsked or PagesOnly; nil for Off. With PagesOnly (and the
+/// typesetter available) the request's system prompt starts with
+/// +pagesOnlySystemPrompt instead of +systemPrompt. Without the typesetter
+/// a PagesOnly request is Automatic's: no pages at all.
 + (nullable NSString *)workPagesPromptParagraphForMode:(SKAskWorkPagesMode)mode;
 /// Earlier work pages kept in the history: the newest this many sections.
 + (NSUInteger)maximumHistoryWorkPages; // 3

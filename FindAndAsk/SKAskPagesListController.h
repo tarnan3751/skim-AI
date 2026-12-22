@@ -52,6 +52,11 @@ extern const CGFloat SKAskPagesSectionHairlineHeight;
 @property (nonatomic, readonly) CGFloat contentHeight;
 @property (nonatomic, nullable, copy) void (^contentHeightDidChangeHandler)(void);
 
+/// Gives the newest version of a page (the session's
+/// -currentVersionOfWorkPage:), so the selection follows a page to the
+/// version that replaces it. Without it, a page is its own newest version.
+@property (nonatomic, nullable, copy) SKAskWorkPage * (^currentVersionOfPageHandler)(SKAskWorkPage *page);
+
 @property (nonatomic, nullable, weak) id <SKAskPagesListControllerDelegate> delegate;
 
 /// Reloads the list; the selected page stays selected if it is still there.

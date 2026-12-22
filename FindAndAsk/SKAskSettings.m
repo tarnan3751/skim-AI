@@ -310,13 +310,13 @@ static NSMutableDictionary *SKAskKeychainQuery(void) {
 + (SKAskWorkPagesMode)workPagesMode {
     id value = [[NSUserDefaults standardUserDefaults] objectForKey:SKAskWorkPagesModeKey];
     NSInteger mode = [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : SKAskWorkPagesModeAutomatic;
-    if (mode == SKAskWorkPagesModeWhenAsked || mode == SKAskWorkPagesModeOff)
+    if (mode == SKAskWorkPagesModeWhenAsked || mode == SKAskWorkPagesModeOff || mode == SKAskWorkPagesModePagesOnly)
         return (SKAskWorkPagesMode)mode;
     return SKAskWorkPagesModeAutomatic;
 }
 
 + (void)setWorkPagesMode:(SKAskWorkPagesMode)mode {
-    if (mode == SKAskWorkPagesModeWhenAsked || mode == SKAskWorkPagesModeOff)
+    if (mode == SKAskWorkPagesModeWhenAsked || mode == SKAskWorkPagesModeOff || mode == SKAskWorkPagesModePagesOnly)
         [[NSUserDefaults standardUserDefaults] setObject:[NSNumber numberWithInteger:mode] forKey:SKAskWorkPagesModeKey];
     else
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:SKAskWorkPagesModeKey];

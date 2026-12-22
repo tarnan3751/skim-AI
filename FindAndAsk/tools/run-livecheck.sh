@@ -26,7 +26,8 @@
 #  that names it): plain, read-pages, read-section, view-page, follow-up,
 #  passages-only, F1, F2, F3, F4, F5 (the 7-page document), long-section,
 #  long-section-loose, long-search, long-compare (a 40-page document),
-#  page-grow, page-notebook (several turns in one conversation; GROW lines).
+#  page-grow, page-notebook (several turns in one conversation; GROW lines),
+#  pages-only (three turns in Pages Only mode; GROW and PAGESONLY lines).
 #  Per step it also prints the session's own TOOLS lines (passages
 #  retrieved, every tool call with its arguments in short, each round).
 #
@@ -54,7 +55,7 @@ BIN="$APP/Contents/MacOS/Skim"
 for LIST_VALUE in "$STEPS" "$SECOND_STEPS"; do
     if [ -n "$LIST_VALUE" ] && ! printf '%s' "$LIST_VALUE" | grep -Eq '^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$'; then
         echo "LIVECHECK: the step list '$LIST_VALUE' is not a comma list of step names; nothing was run"
-        echo "LIVECHECK VERDICT: NOT RUN (bad step list '$LIST_VALUE'; names: plain, read-pages, read-section, view-page, follow-up, passages-only, F1, F2, F3, F4, F5, long-section, long-section-loose, long-search, long-compare, page-grow, page-notebook)"
+        echo "LIVECHECK VERDICT: NOT RUN (bad step list '$LIST_VALUE'; names: plain, read-pages, read-section, view-page, follow-up, passages-only, F1, F2, F3, F4, F5, long-section, long-section-loose, long-search, long-compare, page-grow, page-notebook, pages-only)"
         exit 0
     fi
 done
