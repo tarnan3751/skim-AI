@@ -260,6 +260,7 @@
         [self updateAskPagesSectionHeight];
         // its real height, before the thumbnails' inset is taken from it
         [containerView layoutSubtreeIfNeeded];
+        [askPagesListController settleScrollPosition];
     } else if (show == NO && [sectionView superview]) {
         [NSLayoutConstraint deactivateConstraints:askPagesSectionConstraints];
         askPagesSectionConstraints = nil;
@@ -301,6 +302,12 @@
 - (void)scheduledAskPagesSectionUpdate {
     askPagesSectionUpdateScheduled = NO;
     [self updateAskPagesSectionHeight];
+    // the rows' scroll position once the height is real, not before
+    NSView *sectionView = [askPagesListController sectionView];
+    if ([sectionView superview]) {
+        [[sectionView superview] layoutSubtreeIfNeeded];
+        [askPagesListController settleScrollPosition];
+    }
 }
 
 - (void)askPagesSectionFrameDidChange:(NSNotification *)notification {
@@ -323,15 +330,17 @@
     if (fabs(insets.top - newTop) < 0.5)
         return;
     NSClipView *clipView = [scrollView contentView];
-    // was it scrolled to the top? then it stays there, with the first row in view
-    BOOL wasAtTop = NSMinY([clipView bounds]) <= -insets.top + 1.0;
+    CGFloat oldTop = insets.top;
     insets.top = newTop;
     [scrollView setAutomaticallyAdjustsContentInsets:NO];
     [scrollView setContentInsets:insets];
-    if (wasAtTop && [clipView isFlipped]) {
-        NSPoint origin = [clipView bounds].origin;
-        origin.y = -newTop;
-        [clipView scrollToPoint:origin];
+    // what showed just below the old inset shows just below the new one: at
+    // the top the first row stays whole, elsewhere a revealed row stays clear
+    // of the section (the pane does not move by itself, it only makes room)
+    if ([clipView isFlipped]) {
+        NSRect bounds = [clipView bounds];
+        bounds.origin.y -= newTop - oldTop;
+        [clipView scrollToPoint:[clipView constrainBoundsRect:bounds].origin];
         [scrollView reflectScrolledClipView:clipView];
     }
 }

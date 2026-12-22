@@ -18,8 +18,8 @@
 // holds its size: nothing in the overlay can ask the window for room.
 #define CONTENT_PRIORITY    480.0
 
-// A press and release this close together, on the same reference, is a click;
-// anything more is a text selection or a scroll, which PDFView handles.
+// A press and a release on the same reference, no further apart than this,
+// is a click; a longer drag starts a text selection, which is PDFView's.
 #define LINK_CLICK_SLOP     3.0
 
 // Identifiers the self-test finds the views by
@@ -82,29 +82,17 @@ static void SKAskSetLowPriorities(NSView *view) {
 // reported, in page space (so at any scale and with any margins), not
 // through link annotations: nothing in the page can then be a URL, be
 // opened elsewhere or be offered as a link to copy, and PDFView keeps doing
-// text selection over a reference. Like SKPDFView, the cursor comes from the
-// area of interest.
-@interface SKAskPagePDFView : SKBasePDFView {
-    NSUInteger linkPageIndexAtMouseDown;
-    NSPoint mouseDownLocation;
-    NSTimeInterval mouseDownTimestamp;
-}
+// text selection over a reference. The click is tracked in -mouseDown:, as
+// SKPDFView tracks its own clicks. Like SKPDFView, the cursor comes from the
+// area of interest, and also from a tracking area of the overlay's own, in
+// case PDFKit's page view keeps the mouse moves.
+@interface SKAskPagePDFView : SKBasePDFView
 @property (nonatomic, weak) SKAskPageOverlayView *overlay;
 @end
 
 @implementation SKAskPagePDFView
 
 @synthesize overlay;
-
-- (instancetype)initWithFrame:(NSRect)frameRect {
-    self = [super initWithFrame:frameRect];
-    if (self) {
-        linkPageIndexAtMouseDown = NSNotFound;
-        mouseDownLocation = NSZeroPoint;
-        mouseDownTimestamp = 0.0;
-    }
-    return self;
-}
 
 - (PDFAreaOfInterest)areaOfInterestForMouse:(NSEvent *)event {
     // only the references are clickable: any link annotation of the page itself is not
@@ -126,23 +114,6 @@ static void SKAskSetLowPriorities(NSView *view) {
     [self setCursorForAreaOfInterest:[self areaOfInterestForMouse:event]];
 }
 
-// A click on a reference: down and up on the same one, without moving. Both
-// ways PDFView may track are covered: in a loop inside -mouseDown: (the
-// mouse-up is then the current event when it returns), or with the mouse-up
-// delivered to -mouseUp:. A mouse-up older than the press is not its release.
-- (void)finishLinkClickWithEvent:(NSEvent *)upEvent {
-    NSUInteger pageIndex = linkPageIndexAtMouseDown;
-    linkPageIndexAtMouseDown = NSNotFound;
-    if (pageIndex == NSNotFound || [upEvent type] != NSEventTypeLeftMouseUp || [upEvent window] != [self window] || [upEvent timestamp] < mouseDownTimestamp)
-        return;
-    NSPoint upLocation = [upEvent locationInWindow];
-    if (fabs(upLocation.x - mouseDownLocation.x) > LINK_CLICK_SLOP || fabs(upLocation.y - mouseDownLocation.y) > LINK_CLICK_SLOP)
-        return;
-    if ([overlay documentPageIndexOfLinkAtWindowPoint:upLocation] != pageIndex)
-        return;
-    [overlay followLinkToDocumentPageAtIndex:pageIndex];
-}
-
 - (void)keyDown:(NSEvent *)event {
     if (SKAskIsEscapeEvent(event)) {
         [self cancelOperation:self];
@@ -152,20 +123,34 @@ static void SKAskSetLowPriorities(NSView *view) {
     }
 }
 
+// A click on a reference. Every press on a page comes here (PDFKit's page
+// views pass it up the responder chain, which is how SKPDFView gets its
+// own), and the release is taken from the event queue, so this does not
+// depend on how PDFView would have tracked the mouse. A press that turns
+// into a drag, a double click and a click with a modifier key are PDFView's:
+// it selects text, from the original press.
 - (void)mouseDown:(NSEvent *)event {
-    [overlay readerDidInteractWithPage];
-    mouseDownLocation = [event locationInWindow];
-    mouseDownTimestamp = [event timestamp];
-    linkPageIndexAtMouseDown = [event clickCount] == 1 ? [overlay documentPageIndexOfLinkAtWindowPoint:mouseDownLocation] : NSNotFound;
+    SKAskPageOverlayView *theOverlay = overlay;
+    [theOverlay readerDidInteractWithPage];
+    NSPoint downLocation = [event locationInWindow];
+    NSEventModifierFlags modifiers = [event modifierFlags] & (NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand);
+    NSUInteger pageIndex = ([event clickCount] == 1 && modifiers == 0) ? [theOverlay documentPageIndexOfLinkAtWindowPoint:downLocation] : NSNotFound;
+    if (pageIndex != NSNotFound) {
+        NSEvent *nextEvent = nil;
+        while ((nextEvent = [[self window] nextEventMatchingMask:NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged])) {
+            NSPoint location = [nextEvent locationInWindow];
+            BOOL moved = fabs(location.x - downLocation.x) > LINK_CLICK_SLOP || fabs(location.y - downLocation.y) > LINK_CLICK_SLOP;
+            if ([nextEvent type] == NSEventTypeLeftMouseUp) {
+                // this may put the page, and this view, away: nothing after it
+                if (moved == NO && [theOverlay documentPageIndexOfLinkAtWindowPoint:location] == pageIndex)
+                    [theOverlay followLinkToDocumentPageAtIndex:pageIndex];
+                return;
+            }
+            if (moved)
+                break;
+        }
+    }
     [super mouseDown:event];
-    if (linkPageIndexAtMouseDown != NSNotFound && [[NSApp currentEvent] type] == NSEventTypeLeftMouseUp)
-        [self finishLinkClickWithEvent:[NSApp currentEvent]];
-}
-
-- (void)mouseUp:(NSEvent *)event {
-    [super mouseUp:event];
-    if (linkPageIndexAtMouseDown != NSNotFound)
-        [self finishLinkClickWithEvent:event];
 }
 
 - (void)cancelOperation:(id)sender {
@@ -252,6 +237,8 @@ static void SKAskSetLowPriorities(NSView *view) {
         [pdfView setDelegate:self];
         [pdfView setOverlay:self];
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleWillStartLiveScrollNotification:) name:NSScrollViewWillStartLiveScrollNotification object:[pdfView embeddedScrollView]];
+        // the pointing hand over a reference (see SKAskPagePDFView)
+        [pdfView addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved | NSTrackingActiveInActiveApp | NSTrackingInVisibleRect owner:self userInfo:nil]];
         SKAskSetLowPriorities(pdfView);
         [self addContentView:pdfView];
 
@@ -459,6 +446,12 @@ static void SKAskSetLowPriorities(NSView *view) {
 - (void)followLinkToDocumentPageAtIndex:(NSUInteger)pageIndex {
     if (pageIndex < documentPageCount)
         [delegate askPageOverlayView:self didClickDocumentPageAtIndex:pageIndex];
+}
+
+// the overlay's own tracking area on the PDF view (see SKAskPagePDFView)
+- (void)mouseMoved:(NSEvent *)event {
+    if ([self documentPageIndexOfLinkAtWindowPoint:[event locationInWindow]] != NSNotFound)
+        [[NSCursor pointingHandCursor] set];
 }
 
 #pragma mark Accessors

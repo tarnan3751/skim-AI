@@ -52,6 +52,49 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 
 #pragma mark -
 
+// One hairline in the separator colour, filling its bounds and nothing else.
+@interface SKAskPagesHairlineView : NSView
+@end
+
+@implementation SKAskPagesHairlineView
+
+- (void)drawRect:(NSRect)dirtyRect {
+    NSColor *color = nil;
+    if (@available(macOS 10.14, *))
+        color = [NSColor separatorColor];
+    else
+        color = [NSColor gridColor];
+    [color setFill];
+    NSRectFill(NSIntersectionRect(dirtyRect, [self bounds]));
+}
+
+@end
+
+// The table's style pads it above the first row and below the last, as it
+// pads the thumbnail list. The section keeps the padding above its first
+// row, so that row sits where the first thumbnail of the document sits in
+// its list, and ends at the bottom of its last row, on the hairline. When
+// all its rows show, there is nothing to scroll: without this the padding
+// below the last row could still be scrolled into view, a nudge of a few
+// points. With more rows than show, it scrolls as any list does, from the
+// padding above the first row to the padding below the last.
+@interface SKAskPagesClipView : NSClipView
+@end
+
+@implementation SKAskPagesClipView
+
+- (NSRect)constrainBoundsRect:(NSRect)proposedBounds {
+    NSRect rect = [super constrainBoundsRect:proposedBounds];
+    NSTableView *table = [self documentView];
+    if ([table isKindOfClass:[NSTableView class]] == NO || [table numberOfRows] == 0 || [self isFlipped] == NO)
+        return rect;
+    if (NSMaxY([table rectOfRow:[table numberOfRows] - 1]) <= NSHeight(rect) + 0.5)
+        rect.origin.y = 0.0;
+    return rect;
+}
+
+@end
+
 // What a row shows, in the shape the thumbnail table's cell views are bound
 // to (objectValue.image, objectValue.label, as an SKThumbnail): the number
 // column stays empty for Claude's pages.
@@ -215,7 +258,7 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 
 @implementation SKAskPagesListController {
     NSView *sectionView;
-    NSBox *hairlineView;
+    SKAskPagesHairlineView *hairlineView;
     NSLayoutConstraint *hairlineHeightConstraint;
     NSScrollView *scrollView;
     SKAskPagesTableView *tableView;
@@ -231,6 +274,8 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
     NSUInteger maximumVisibleRows;
     // set while the list changes the selection itself, which is not the reader picking a page
     BOOL updatingSelection;
+    // a row to bring into view once the section's height has settled
+    NSInteger rowToReveal;
 }
 
 @synthesize sectionView, scrollView, delegate, contentHeightDidChangeHandler, currentVersionOfPageHandler;
@@ -244,6 +289,7 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         observedPages = [[NSMutableArray alloc] init];
         thumbnails = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsStrongMemory valueOptions:NSPointerFunctionsStrongMemory];
         updatingSelection = NO;
+        rowToReveal = -1;
         pageAspectRatio = LETTER_ASPECT_RATIO;
         maximumVisibleRows = 0;
 
@@ -258,6 +304,9 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         // The columns of the thumbnail table: the thumbnail, then the page
         // number column (empty here), as wide as there.
         tableView = [[SKAskPagesTableView alloc] initWithFrame:frame];
+        // as the nib's tables: it follows the clip view's width, so the
+        // first column (the thumbnail) takes the width the page column leaves
+        [tableView setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
         NSTableColumn *imageColumn = [[NSTableColumn alloc] initWithIdentifier:SKThumbnailImageColumnIdentifier];
         [imageColumn setEditable:NO];
         [imageColumn setResizingMask:NSTableColumnAutoresizingMask];
@@ -298,6 +347,7 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         [self updateColumnsFromTemplate];
 
         scrollView = [[NSScrollView alloc] initWithFrame:frame];
+        [scrollView setContentView:[[SKAskPagesClipView alloc] initWithFrame:[[scrollView contentView] frame]]];
         NSScrollView *templateScrollView = [aTemplateTableView enclosingScrollView];
         [scrollView setBorderType:NSNoBorder];
         [scrollView setHasVerticalScroller:YES];
@@ -336,9 +386,8 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
                 [[sectionView bottomAnchor] constraintEqualToAnchor:[backgroundView bottomAnchor]]]];
         }
         [sectionView addSubview:scrollView];
-        NSBox *hairline = [[NSBox alloc] initWithFrame:NSMakeRect(0.0, 0.0, NSWidth(frame), 1.0)];
+        SKAskPagesHairlineView *hairline = [[SKAskPagesHairlineView alloc] initWithFrame:NSMakeRect(0.0, 0.0, NSWidth(frame), 1.0)];
         [hairline setTranslatesAutoresizingMaskIntoConstraints:NO];
-        [hairline setBoxType:NSBoxSeparator];
         [sectionView addSubview:hairline];
         hairlineView = hairline;
         hairlineHeightConstraint = [[hairline heightAnchor] constraintEqualToConstant:SKAskPagesSectionHairlineHeight];
@@ -446,6 +495,8 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         return 0.0;
     if (maximumVisibleRows > 0 && (NSUInteger)count > maximumVisibleRows)
         count = (NSInteger)maximumVisibleRows;
+    // the padding the table's style puts above the first row, and the rows;
+    // not the padding below the last (see SKAskPagesClipView)
     CGFloat height = ceil(NSMaxY([tableView rectOfRow:count - 1]));
     return height <= maximumHeight ? height : fmax(0.0, maximumHeight);
 }
@@ -516,8 +567,59 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 }
 
 - (void)contentHeightDidChange {
+    [self updateRowToolTips];
     if (contentHeightDidChangeHandler)
         contentHeightDidChangeHandler();
+}
+
+// Scrolls only as far as needed for the row to show whole, with its top at
+// the top when it has to move up (the first row under its padding, as at
+// rest); within what SKAskPagesClipView allows.
+- (void)revealRow:(NSInteger)row {
+    if (row < 0 || row >= [tableView numberOfRows])
+        return;
+    NSClipView *clipView = [scrollView contentView];
+    NSRect visible = [clipView bounds];
+    NSRect rowRect = [tableView rectOfRow:row];
+    NSPoint origin = visible.origin;
+    if (NSMinY(rowRect) < NSMinY(visible) || NSHeight(rowRect) >= NSHeight(visible))
+        origin.y = row == 0 ? 0.0 : NSMinY(rowRect);
+    else if (NSMaxY(rowRect) > NSMaxY(visible))
+        origin.y = NSMaxY(rowRect) - NSHeight(visible);
+    visible.origin = origin;
+    origin = [clipView constrainBoundsRect:visible].origin;
+    if (NSEqualPoints(origin, [clipView bounds].origin) == NO) {
+        [clipView scrollToPoint:origin];
+        [scrollView reflectScrolledClipView:clipView];
+    }
+}
+
+- (void)settleScrollPosition {
+    NSClipView *clipView = [scrollView contentView];
+    NSPoint origin = [clipView constrainBoundsRect:[clipView bounds]].origin;
+    if (NSEqualPoints(origin, [clipView bounds].origin) == NO) {
+        [clipView scrollToPoint:origin];
+        [scrollView reflectScrolledClipView:clipView];
+    }
+    if (rowToReveal >= 0) {
+        NSInteger row = rowToReveal;
+        rowToReveal = -1;
+        [self revealRow:row];
+    }
+}
+
+// The title of a row as its tool tip, anywhere over the row: the table
+// takes every mouse event (SKAskPagesTableView), so the cells cannot.
+- (void)updateRowToolTips {
+    [tableView removeAllToolTips];
+    NSInteger row, count = [tableView numberOfRows];
+    for (row = 0; row < count; row++)
+        [tableView addToolTipRect:[tableView rectOfRow:row] owner:(id)self userData:NULL];
+}
+
+- (NSString *)view:(NSView *)view stringForToolTip:(NSToolTipTag)tag point:(NSPoint)point userData:(void *)data {
+    NSInteger row = [tableView rowAtPoint:point];
+    return row >= 0 && (NSUInteger)row < [pages count] ? [[pages objectAtIndex:row] title] : @"";
 }
 
 - (void)pageDidChange:(SKAskWorkPage *)page {
@@ -549,9 +651,12 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
         [tableView deselectAll:nil];
     } else {
         [tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
-        [tableView scrollRowToVisible:row];
+        // revealed once the section's height has settled (-settleScrollPosition)
+        rowToReveal = (NSInteger)row;
     }
     updatingSelection = NO;
+    if (row != NSNotFound)
+        [self contentHeightDidChange];
 }
 
 - (void)activatePageAtRow:(NSInteger)row {
@@ -631,9 +736,13 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
     if ([document pageCount] > 0) {
         pdfPage = [document pageAtIndex:0];
         NSRect bounds = [pdfPage boundsForBox:kPDFDisplayBoxCropBox];
-        CGFloat height = fmin(NSHeight(bounds), round(NSWidth(bounds) * pageAspectRatio));
-        // PDF space has its origin at the bottom: the top of the page is the top of the bounds
-        [pdfPage setBounds:NSMakeRect(NSMinX(bounds), NSMaxY(bounds) - height, NSWidth(bounds), height) forBox:kPDFDisplayBoxCropBox];
+        // Always the document's page shape: the top of a long sheet, and a
+        // short sheet with white paper below it. PDF space has its origin at
+        // the bottom, so the top of the page is the top of the bounds.
+        CGFloat height = round(NSWidth(bounds) * pageAspectRatio);
+        NSRect pageRect = NSMakeRect(NSMinX(bounds), NSMaxY(bounds) - height, NSWidth(bounds), height);
+        [pdfPage setBounds:pageRect forBox:kPDFDisplayBoxMediaBox];
+        [pdfPage setBounds:pageRect forBox:kPDFDisplayBoxCropBox];
         box = kPDFDisplayBoxCropBox;
     } else {
         pdfPage = [[PDFPage alloc] init];
@@ -715,7 +824,7 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
     // also directly: a cell made by hand has no binding
     [[view imageView] setImage:[item image]];
     [[view textField] setStringValue:[page title]];
-    [view setToolTip:[page title]];
+    [[view textField] setToolTip:[page title]];
     [[view warningView] setHidden:state != SKAskWorkPageStateFailed];
     // also while a new version is written: the row keeps its thumbnail and stays openable
     BOOL busy = state == SKAskWorkPageStatePending || [page isBeingReplaced];

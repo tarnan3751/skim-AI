@@ -405,12 +405,22 @@ confuse it with page images, which are document pages sent *to* Claude.
   page's coordinates). The overlay hit-tests those rectangles itself: no
   link annotation and no URL ever exists, so nothing can be opened outside
   the app. A click puts the page away and shows the document at that page.
+  The click is tracked in the overlay PDF view's own `-mouseDown:`, the way
+  `SKPDFView` tracks its clicks (the release is taken from the event queue;
+  a drag past 3 pt hands the press to PDFView, which selects text), so it
+  does not depend on how PDFView tracks the mouse.
 - **Claude's pages are treated as pages of the document**, because every
   attempt to style them as a feature came back as "not seamless". Rows in
   the list are built from the thumbnail table's own cell and row views (same
   thumbnail, same rounded highlight, the reader's thumbnail size), with
-  page-shaped thumbnails (the top of the sheet cropped to the document's
-  page proportions) and the title in one line under them. The open page has
+  page-shaped thumbnails (the sheet's media box set to the document's page
+  proportions from its top: a long sheet shows its top, a short one has
+  white paper below, so every row has the same height) and the title in one
+  line under them. The table follows its clip view's width like the nib's
+  tables, which is what gives the thumbnail column the document rows'
+  width. The section keeps the padding the table's style puts above the
+  first row and ends on a hairline at the bottom of its last row; when all
+  its rows show, nothing in it scrolls (`SKAskPagesClipView`). The open page has
   no title bar: it is a sheet on the document view's background, with its
   page shadow, at the document's zoom; "Save as PDF…" is in the row's
   context menu. Switching is immediate and one thing is selected at a time
@@ -419,7 +429,9 @@ confuse it with page images, which are document pages sent *to* Claude.
 - **The left pane does not follow the document** (a change to Skim's own
   behaviour, at the reader's request): a page change selects the row but
   never scrolls the pane; `-revealCurrentPageInLeftSidePane` runs only when
-  the reader opens the pane or switches tabs.
+  the reader opens the pane or switches tabs, and reveals the row below the
+  scroll view's top inset (the pinned section), which `-scrollRowToVisible:`
+  does not leave clear.
 - Nothing is written to disk: a page is `NSData` that lives as long as the
   conversation. The overlay's "Save as PDF…" panel is the one exception.
 - Modes (`SKAskWorkPagesMode`): Automatic, Only When Asked, Off. Off with no
@@ -429,8 +441,9 @@ confuse it with page images, which are document pages sent *to* Claude.
   `SKLeftSideFindTableIndex`). It shows the document's real thumbnail table
   with Claude's pages pinned above it (`SKAskPagesListController`'s section,
   `SKAskPagesPinnedSection`, laid over the top of the thumbnail scroll view,
-  whose top inset grows by the section's height; at most 45% of the pane,
-  then the section scrolls on its own). So the reader scrolls the document
+  whose top inset grows by the section's height; as many rows at a time as
+  the document has pages, or the whole pane, then the section scrolls on
+  its own). So the reader scrolls the document
   and clicks back and forth: a thumbnail closes an open page and goes to
   that page, a Claude row opens its page. The segment exists only while
   pages exist: it appears with the first page and goes with New

@@ -381,6 +381,34 @@
     }
 }
 
+// Like -scrollRowToVisible:, but below what lies over the top of the rows
+// (the title bar, the pane's top bar, Claude's pinned section: the scroll
+// view's top inset), which -scrollRowToVisible: does not leave clear.
+static void SKRevealRowBelowTopInset(NSTableView *tableView, NSInteger row) {
+    NSScrollView *scrollView = [tableView enclosingScrollView];
+    NSClipView *clipView = [scrollView contentView];
+    if (row < 0 || row >= [tableView numberOfRows])
+        return;
+    if (scrollView == nil || [clipView isFlipped] == NO) {
+        [tableView scrollRowToVisible:row];
+        return;
+    }
+    CGFloat inset = [scrollView contentInsets].top;
+    NSRect visible = [clipView bounds];
+    NSRect rowRect = [tableView rectOfRow:row];
+    CGFloat visibleTop = NSMinY(visible) + inset;
+    NSPoint origin = visible.origin;
+    if (NSMinY(rowRect) < visibleTop || NSHeight(rowRect) >= NSMaxY(visible) - visibleTop)
+        origin.y = NSMinY(rowRect) - inset;
+    else if (NSMaxY(rowRect) > NSMaxY(visible))
+        origin.y = NSMaxY(rowRect) - NSHeight(visible);
+    else
+        return;
+    visible.origin = origin;
+    [clipView scrollToPoint:[clipView constrainBoundsRect:visible].origin];
+    [scrollView reflectScrolledClipView:clipView];
+}
+
 // The fork's choice (Find and Ask), for every document: the contents pane
 // never follows the document. A change of the current page (scrolling, Page
 // Down, the page field, a search hit, back and forward, a page reference)
@@ -399,11 +427,11 @@
     if (mwcFlags.leftSidePaneState == SKSidePaneStateOutline) {
         NSInteger row = [leftSideController.tocOutlineView selectedRow];
         if (row >= 0)
-            [leftSideController.tocOutlineView scrollRowToVisible:row];
+            SKRevealRowBelowTopInset(leftSideController.tocOutlineView, row);
     } else if ([self displayedAskWorkPage] == nil) {
         NSUInteger pageIndex = [page pageIndex];
         if (pageIndex != NSNotFound && (NSInteger)pageIndex < [leftSideController.thumbnailTableView numberOfRows])
-            [leftSideController.thumbnailTableView scrollRowToVisible:pageIndex];
+            SKRevealRowBelowTopInset(leftSideController.thumbnailTableView, (NSInteger)pageIndex);
     }
 }
 

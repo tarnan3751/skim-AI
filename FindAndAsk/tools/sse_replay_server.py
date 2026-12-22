@@ -1892,8 +1892,9 @@ class Handler(BaseHTTPRequestHandler):
         """The round-4 scripts; returns False for other scenarios."""
         def words(text):
             return [w + " " for w in text.split(" ")[:-1]] + [text.split(" ")[-1]]
-        pendulum = "Pendulum period worked out"
-        glacier = "Glacier valley cross-section"
+        suffix = getattr(self, "title_suffix", "")
+        pendulum = "Pendulum period worked out" + suffix
+        glacier = "Glacier valley cross-section" + suffix
         if scenario == "PAGEONE":
             blocks = [(words("A pendulum keeps time because its period depends mainly on its length."), ["seconds pendulum"]),
                       (words(" I worked the formula out on a page titled " + pendulum + "."), []),
@@ -2103,6 +2104,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if scenario in ("RETRY529", "RETRY429", "MIDERRRETRY"):
             scenario = "SHORT"
+        # SKTITLE-<word> in the latest question gives the round-4 pages titles of
+        # their own (a title written again replaces the page since round 9)
+        serials = re.findall(r"SKTITLE-([A-Za-z0-9]+)", json.dumps(body.get("messages", [])))
+        self.title_suffix = (" " + serials[-1]) if serials else ""
         if self.run_page_scenario(n, scenario, citer):
             return
         if scenario in ("KESTREL", "FERRY", "GLANCE"):

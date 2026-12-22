@@ -233,8 +233,10 @@ static NSUInteger SKAskCommonPrefixLength(NSAttributedString *oldString, NSAttri
     NSTextField *statusLabel;
     NSSegmentedControl *askControl;
     NSButton *doneButton;
-    // the hidden status label keeps Find's "Not found" text, so it holds the same room
-    NSString *idleStatusText;
+    // the hidden status label is empty and held at the width Find's "Not
+    // found" has, so it takes the same room without holding text that reads
+    // like an error
+    NSLayoutConstraint *idleStatusWidthConstraint;
     NSLayoutConstraint *spinnerRoomConstraint;
     NSImage *askImage;
     NSImage *stopImage;
@@ -608,10 +610,30 @@ static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
     [mark transformUsingAffineTransform:transform];
 
     NSSize size = [glass size];
+    // At 1x the lens is about 6 pixels across and an outline glyph smears into
+    // a blob, so there the mark is drawn pixel by pixel instead: the 3 x 5
+    // question mark of small pixel fonts, on whole pixels, centred on the
+    // lens. At 2x and above the glyph outline is used.
+    CGFloat pixelLeft = round(lensCenter.x - 1.5), pixelBottom = round(lensCenter.y - 2.5);
+    BOOL pixelMarkFits = 2.0 * lensRadius >= 5.5;
     NSImage *image = [NSImage imageWithSize:size flipped:NO drawingHandler:^BOOL(NSRect dstRect){
         [glass drawInRect:dstRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
         [[NSColor blackColor] setFill];
-        [mark fill];
+        CGContextRef context = [[NSGraphicsContext currentContext] CGContext];
+        CGFloat deviceScale = context ? fabs(CGContextGetUserSpaceToDeviceSpaceTransform(context).a) : 2.0;
+        if (deviceScale < 1.5 && pixelMarkFits && NSEqualSizes(dstRect.size, size)) {
+            // rows from the top: ###, ..#, .#., ..., .#.
+            static const char *rows[5] = {"###", "..#", ".#.", "...", ".#."};
+            NSInteger row, column;
+            for (row = 0; row < 5; row++) {
+                for (column = 0; column < 3; column++) {
+                    if (rows[row][column] == '#')
+                        NSRectFill(NSMakeRect(NSMinX(dstRect) + pixelLeft + column, NSMinY(dstRect) + pixelBottom + 4 - row, 1.0, 1.0));
+                }
+            }
+        } else {
+            [mark fill];
+        }
         return YES;
     }];
     [image setTemplate:YES];
@@ -674,15 +696,18 @@ static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
     [field setAccessibilityLabel:NSLocalizedString(@"Ask", @"Accessibility description")];
 
     // where Find says "Not found": the short status, shown and hidden the same way
-    idleStatusText = [statusLabel stringValue];
     if (statusLabel) {
         // A status can be longer than "Not found": it truncates (the tool tip
         // has it whole) at a width that is never below the idle text's, so
         // the idle strip measures exactly like Find's.
         [[statusLabel cell] setScrollable:NO];
         [[statusLabel cell] setLineBreakMode:NSLineBreakByTruncatingTail];
-        CGFloat maxWidth = MAX(MAX_STATUS_WIDTH, ceil([statusLabel intrinsicContentSize].width));
+        CGFloat idleWidth = [statusLabel intrinsicContentSize].width;
+        CGFloat maxWidth = MAX(MAX_STATUS_WIDTH, ceil(idleWidth));
         [[[statusLabel widthAnchor] constraintLessThanOrEqualToConstant:maxWidth] setActive:YES];
+        idleStatusWidthConstraint = [[statusLabel widthAnchor] constraintEqualToConstant:idleWidth];
+        [idleStatusWidthConstraint setActive:YES];
+        [statusLabel setStringValue:@""];
     }
     [statusLabel setIdentifier:SKAskStatusLabelIdentifier];
     [statusLabel setHidden:YES];
@@ -1272,8 +1297,10 @@ static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
     BOOL busy = awaitingAnswer || [session isIndexing] || (pagesOnly && [self isTypesettingPageOfLastAnswer]);
     NSString *status = busy ? [self shortStatusString] : nil;
     BOOL showsStatus = [status length] > 0;
-    // hidden, the label holds Find's own text, so it keeps exactly the room Find's does
-    [statusLabel setStringValue:showsStatus ? status : (idleStatusText ?: @"")];
+    // hidden, the label is empty (nothing of an error ever stays in it) and is
+    // held at the width of Find's hidden "Not found", so the field does not move
+    [statusLabel setStringValue:showsStatus ? status : @""];
+    [idleStatusWidthConstraint setActive:showsStatus == NO];
     [statusLabel setHidden:showsStatus == NO];
     [spinner setHidden:showsStatus == NO];
     [spinnerRoomConstraint setActive:showsStatus];
@@ -1282,7 +1309,7 @@ static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
     else
         [spinner stopAnimation:nil];
     // in Pages Only the strip says it all; the panel's longer wording is for the chat
-    NSString *longStatus = busy ? (pagesOnly ? status : [self statusString]) : nil;
+    NSString *longStatus = showsStatus ? (pagesOnly ? status : [self statusString]) : nil;
     [statusLabel setToolTip:longStatus];
     [spinner setToolTip:longStatus];
     [spinner setAccessibilityLabel:longStatus];
