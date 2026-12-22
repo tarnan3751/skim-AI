@@ -111,7 +111,6 @@ extern NSNotificationName const SKMainWindowControllerDidShowOrHideOverviewNotif
     NSLayoutConstraint                  *findBarTopConstraint;
     
     SKAskPageOverlayView                *askPageOverlay;
-    NSMutableArray<SKAskWorkPage *>     *askPagesToOpen;
     NSArray<NSLayoutConstraint *>       *askPageOverlayBarConstraints;
     // Claude's pages listed after the document's in the thumbnail table
     // (After the Last Page); nil at the Top (SKMainWindowController_AskPages)

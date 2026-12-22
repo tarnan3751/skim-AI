@@ -22,7 +22,6 @@
 
 #define MAX_FILE_NAME_LENGTH 100
 // how soon a page that is ready to open by itself tries again while a mouse button is down
-#define AUTO_OPEN_RETRY_DELAY 0.2
 // Keeps the overlay's top below the title bar and the bars over the PDF:
 // below 490 (the bar's answer height) and 500 (the window holding its size),
 // so it can move the overlay but never the window.
@@ -422,15 +421,11 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
     // a page new to the list, not a new version of a listed one
     BOOL isNew = page && isListed == NO && [pages indexOfObjectIdenticalTo:page] != NSNotFound;
     BOOL isReplacement = page && isNew == NO && oldPage != nil;
-    BOOL pagesOnly = [[findAskController session] pagesOnly];
 
     [listController setPages:pages];
     if (page && isNew == NO && isReplacement == NO)
         [listController pageDidChange:page];
     [self updateAskPagesSegmentHavingPages:[pages count] > 0];
-
-    if ([pages count] == 0)
-        [askPagesToOpen removeAllObjects];
 
     // the overlay follows: a dropped version gives way to its replacement at
     // the reader's place, a page that is gone closes, a changed state shows
@@ -458,53 +453,9 @@ static NSView *SKAskDescendantWithIdentifier(NSView *view, NSString *identifier)
         [listController selectPage:page];
     }
 
-    // Pages Only: the question's page opens by itself once it is Ready
-    if (pagesOnly && isNew) {
-        if (askPagesToOpen == nil)
-            askPagesToOpen = [[NSMutableArray alloc] init];
-        if ([askPagesToOpen indexOfObjectIdenticalTo:page] == NSNotFound)
-            [askPagesToOpen addObject:page];
-    }
-    // a new version opens once Ready; it can come in still Pending (the same
-    // title twice in one reply), and then waits like a new page
-    if (pagesOnly && isReplacement && [self displayedAskWorkPage] != page) {
-        if ([page state] == SKAskWorkPageStateReady) {
-            [self openAskWorkPageByItself:page];
-        } else if ([page state] == SKAskWorkPageStatePending) {
-            if (askPagesToOpen == nil)
-                askPagesToOpen = [[NSMutableArray alloc] init];
-            if ([askPagesToOpen indexOfObjectIdenticalTo:page] == NSNotFound)
-                [askPagesToOpen addObject:page];
-        }
-    }
-    if (page && [askPagesToOpen indexOfObjectIdenticalTo:page] != NSNotFound) {
-        if ([page state] == SKAskWorkPageStateReady) {
-            [askPagesToOpen removeObjectIdenticalTo:page];
-            // already being written again: its new version opens instead, when Ready
-            if ([page isBeingReplaced] == NO)
-                [self openAskWorkPageByItself:page];
-        } else if ([page state] == SKAskWorkPageStateFailed) {
-            [askPagesToOpen removeObjectIdenticalTo:page];
-        }
-    }
-}
-
-// Unless the chat was closed meanwhile; not in the middle of a drag (the
-// answer panel's handle, a text selection, a scroller): once the mouse is up.
-- (void)openAskWorkPageByItself:(SKAskWorkPage *)page {
-    page = [self currentVersionOfAskWorkPage:page];
-    if (page == nil || [page state] != SKAskWorkPageStateReady || [self isFindAskBarVisible] == NO || [self interactionMode] == SKPresentationMode)
-        return;
-    if ([[self askWorkPages] indexOfObjectIdenticalTo:page] == NSNotFound)
-        return;
-    if ([NSEvent pressedMouseButtons] != 0) {
-        [self performSelector:@selector(openAskWorkPageByItself:) withObject:page afterDelay:AUTO_OPEN_RETRY_DELAY];
-        return;
-    }
-    if ([self displayedAskWorkPage] != page)
-        [self showAskWorkPage:page takingFocus:NO];
-    [self showAskPagesTabUnlessSearching];
-    [leftSideController.askPagesListController selectPage:page];
+    // No page opens by itself, in any mode (the reader's choice, also for
+    // Pages Only): the reader goes to its row and opens it. An open page
+    // that is written again is followed in place, above.
 }
 
 // The third tab comes with the first page and goes with the last; the pane

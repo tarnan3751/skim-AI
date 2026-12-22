@@ -999,8 +999,10 @@ static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
 
 #pragma mark Actions
 
+// In Pages Only the control only ever asks: asking while a question runs
+// replaces it (the session cancels the question in flight), as Return does.
 - (IBAction)askOrStop:(id)sender {
-    if (awaitingAnswer)
+    if (awaitingAnswer && pagesOnly == NO)
         [self stopAnswer];
     else
         [self askQuestion:[field stringValue]];
@@ -1310,17 +1312,21 @@ static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
     if (strip == nil)
         return;
     NSString *question = [[field stringValue] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    // tag 1 while an answer is in flight (the control stops it), 0 when it asks
-    [askControl setTag:awaitingAnswer ? 1 : 0 forSegment:0];
+    // tag 1 while an answer is in flight (the control stops it), 0 when it
+    // asks. Pages Only shows no Stop: the control keeps asking, and a new
+    // question replaces the one in flight.
+    BOOL showsStop = awaitingAnswer && pagesOnly == NO;
+    [askControl setTag:showsStop ? 1 : 0 forSegment:0];
     if (askImage == nil) {
         askImage = [self askControlImageForStop:NO];
         stopImage = [self askControlImageForStop:YES];
     }
-    [askControl setImage:awaitingAnswer ? stopImage : askImage forSegment:0];
-    [askControl setHelp:awaitingAnswer ? NSLocalizedString(@"Stop", @"Tool tip message") : NSLocalizedString(@"Ask", @"Tool tip message") forSegment:0];
-    [askControl setEnabled:awaitingAnswer || [question length] > 0];
+    [askControl setImage:showsStop ? stopImage : askImage forSegment:0];
+    [askControl setHelp:showsStop ? NSLocalizedString(@"Stop", @"Tool tip message") : NSLocalizedString(@"Ask", @"Tool tip message") forSegment:0];
+    [askControl setEnabled:showsStop || [question length] > 0];
 
-    BOOL busy = awaitingAnswer || [session isIndexing] || (pagesOnly && [self isTypesettingPageOfLastAnswer]);
+    // Pages Only shows no progress at all: the page opening is the answer
+    BOOL busy = pagesOnly == NO && (awaitingAnswer || [session isIndexing]);
     NSString *status = busy ? [self shortStatusString] : nil;
     BOOL showsStatus = [status length] > 0;
     // hidden, the label is empty (nothing of an error ever stays in it) and is
@@ -1334,8 +1340,7 @@ static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
         [spinner startAnimation:nil];
     else
         [spinner stopAnimation:nil];
-    // in Pages Only the strip says it all; the panel's longer wording is for the chat
-    NSString *longStatus = showsStatus ? (pagesOnly ? status : [self statusString]) : nil;
+    NSString *longStatus = showsStatus ? [self statusString] : nil;
     [statusLabel setToolTip:longStatus];
     [spinner setToolTip:longStatus];
     [spinner setAccessibilityLabel:longStatus];
@@ -1349,10 +1354,7 @@ static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
     if ([activity length] > 0)
         return activity;
     if (awaitingAnswer && [session isMakingWorkPage])
-        return pagesOnly ? NSLocalizedString(@"Writing a page…", @"Short status message") : NSLocalizedString(@"Making a page…", @"Short status message");
-    // Pages Only: after the answer, until its page is ready to open
-    if (pagesOnly && awaitingAnswer == NO && [self isTypesettingPageOfLastAnswer])
-        return NSLocalizedString(@"Typesetting…", @"Short status message");
+        return NSLocalizedString(@"Making a page…", @"Short status message");
     switch ([session state]) {
         case SKAskSessionStateIndexing:
             return NSLocalizedString(@"Reading…", @"Short status message");
@@ -2006,19 +2008,6 @@ static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
     }
 }
 
-// Pages Only: a page of the latest answer is still being typeset, or is the
-// new version of a page that is being replaced.
-- (BOOL)isTypesettingPageOfLastAnswer {
-    SKAskBarExchange *exchange = currentExchange;
-    if ([[[exchange answer] workPages] count] == 0)
-        exchange = [frozenExchanges lastObject];
-    for (SKAskWorkPage *page in [[exchange answer] workPages]) {
-        if ([page state] == SKAskWorkPageStatePending)
-            return YES;
-    }
-    return NO;
-}
-
 - (void)workPageWasReplaced:(NSNotification *)notification {
     if ([self isViewLoaded] == NO)
         return;
@@ -2084,7 +2073,6 @@ static BOOL SKAskFindLens(NSImage *image, NSPoint *center, CGFloat *radius) {
 - (void)workPagesDidChange:(NSNotification *)notification {
     if ([self isViewLoaded] == NO)
         return;
-    // Pages Only says "Typesetting…" until the page is ready
     [self updateControls];
     SKAskWorkPage *page = [[notification userInfo] objectForKey:SKAskSessionWorkPageKey];
     if (page == nil)

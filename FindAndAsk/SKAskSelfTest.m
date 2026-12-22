@@ -428,6 +428,22 @@ typedef BOOL (^SKSTCondition)(SKAskSelfTest *t);
 @property (nonatomic) BOOL pendingMenuEnabled;
 @property (nonatomic) BOOL thumbnailSizeChanged;
 @property (nonatomic) BOOL placementChanged;
+@property (nonatomic) BOOL quietBarWatch;
+@property (nonatomic) BOOL nothingOpensWatch;   // round 11: no page opens by itself
+@property (nonatomic) BOOL overlayAtAsk;
+@property (nonatomic) NSInteger pageAtAsk;
+@property (nonatomic, weak) id responderAtAsk;
+@property (nonatomic) NSPoint clipAtAsk;
+@property (nonatomic) NSInteger placementAtAsk;
+@property (nonatomic) NSUInteger openViolations;
+@property (nonatomic, copy) NSString *firstOpenViolation;             // round 11: Pages Only, sampled with the panel
+@property (nonatomic, strong) NSImage *idleAskImage;
+@property (nonatomic) NSRect idleFieldFrame;
+@property (nonatomic) NSUInteger quietViolations;
+@property (nonatomic, copy) NSString *firstQuietViolation;
+@property (nonatomic, copy) NSArray *serverOutcomes;
+@property (nonatomic, copy) NSString *savedAskTag;
+@property (nonatomic, copy) NSString *firstQuestionTag;   // the replay server's outcomes for the question
 @property (nonatomic) BOOL nibAutohides;          // the thumbnail scroll view's autohidesScrollers before any page of Claude's
 @property (nonatomic) BOOL nibAutohidesRecorded;
 @property (nonatomic, copy) NSString *documentNumberLook;   // round 11: a selected document row's number (background style, colour)   // round 11: SKAskPagesPlacement set in the argument domain
@@ -2381,6 +2397,8 @@ static NSMenuItem *SKSTFindMenuItem(NSMenu *menu, SEL action, NSInteger tag) {
         [t setServerFigurePages:[figurePages isKindOfClass:[NSArray class]] ? figurePages : nil];
         id loop = [json isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)json objectForKey:@"tool_loop"] : nil;
         [t setServerToolLoop:[loop isKindOfClass:[NSDictionary class]] ? loop : nil];
+        id outcomes = [json isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)json objectForKey:@"outcomes"] : nil;
+        [t setServerOutcomes:[outcomes isKindOfClass:[NSArray class]] ? outcomes : nil];
         id pagesOnly = [json isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)json objectForKey:@"pages_only_prompt"] : nil;
         id pinned = [json isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)json objectForKey:@"pages_only_pinned"] : nil;
         [t setServerPagesOnlyPrompt:[pagesOnly respondsToSelector:@selector(boolValue)] ? [pagesOnly boolValue] : NO];
@@ -4571,6 +4589,10 @@ static NSString *SKSTViewChain(NSView *view, NSView *stop) {
     // round 10: the list capped by the document's page count
     [self buildOnePageDocumentScenario];
 
+    // round 11: a question replaces a running one in Pages Only; a list in use
+    [self buildPagesOnlyReplaceScenarios];
+    [self buildPagesUsedListScenario];
+
     // round 11: Claude's pages after the last page (before an At the Top scenario,
     // pages-rows-and-selection, which shows the default path intact afterwards)
     [self buildPagesAfterScenarios];
@@ -4792,6 +4814,10 @@ static NSScrollView *SKSTFirstScrollView(NSView *root) {
         if ([self panelFirstShown] == nil)
             [self setPanelFirstShown:[NSString stringWithFormat:@"sample %lu: hidden=%d height %.1f, %lu characters shown \"%@\"", (unsigned long)[self panelSamples], [area isHidden], [self answerAreaHeight], (unsigned long)[self shownTextLength], SKSTOneLine([[self answerTextView] string], 80)]];
     }
+    if ([self quietBarWatch])
+        [self sampleQuietBar];
+    if ([self nothingOpensWatch])
+        [self sampleNothingOpens];
     NSString *label = [self statusLabelText];
     if (label && [label isEqualToString:[[self visibleLabels] lastObject] ?: @""] == NO)
         [[self visibleLabels] addObject:label];
@@ -4851,6 +4877,8 @@ static NSScrollView *SKSTFirstScrollView(NSView *root) {
 }
 
 - (void)stopPanelWatch {
+    [self setQuietBarWatch:NO];
+    [self setNothingOpensWatch:NO];
     [[self panelWatchTimer] invalidate];
     [self setPanelWatchTimer:nil];
 }
@@ -4865,6 +4893,8 @@ static NSScrollView *SKSTFirstScrollView(NSView *root) {
             [t setReplacementCount:0];
             [t setWatchPanel:YES];
             [t setVisibleLabels:[NSMutableArray array]];
+            [t startQuietBarWatch];
+            [t startNothingOpensWatch];
             id responder = [[t window] firstResponder];
             [t setResponderBeforeAsk:responder ? NSStringFromClass([responder class]) : @"nil"];
             [t setFocusWasInField:[t focusInQuestionField]];
@@ -4901,38 +4931,52 @@ static NSScrollView *SKSTFirstScrollView(NSView *root) {
 }
 
 - (void)checkPagesOnlyStatus:(NSString *)label expectWriting:(BOOL)expectWriting {
+    // round 11 (the reader): in Pages Only the bar stays quiet from the question
+    // to the page: no status, no spinner, the Ask control as when idle, the field
+    // unmoved. The status sequence is still checked in other modes (tool scenarios).
     NSArray *recorded = [[self labelRecorder] values] ?: @[];
-    NSArray *activities = [[self activityRecorder] values] ?: @[];
-    NSArray *shown = [[self visibleLabels] copy] ?: @[];
     [[self labelRecorder] stop];
     [[self activityRecorder] stop];
-    SKSTLog(@"STATUS %@ %@: shown [%@]; every value set [%@]; activityDescription [%@]; %lu Typesetting samples, Ask control showed stop on %lu of them", [self scn], label, [shown componentsJoinedByString:@" | "], [recorded componentsJoinedByString:@" | "], [activities componentsJoinedByString:@" | "], (unsigned long)[self typesettingSamples], (unsigned long)[self stopDuringTypesetting]);
-    NSInteger firstThinking = -1, writing = -1, typesetting = -1, answering = -1;
-    for (NSUInteger i = 0; i < [shown count]; i++) {
-        NSString *value = [shown objectAtIndex:i];
-        if ([value hasPrefix:@"Thinking"] && firstThinking < 0)
-            firstThinking = (NSInteger)i;
-        if ([value hasPrefix:@"Writing a page"] && writing < 0)
-            writing = (NSInteger)i;
-        if ([value hasPrefix:@"Typesetting"] && typesetting < 0)
-            typesetting = (NSInteger)i;
-        if ([value hasPrefix:@"Answering"])
-            answering = (NSInteger)i;
+    SKSTLog(@"STATUS %@ %@: quiet bar broken on %lu of %lu samples (first: %@); strings set on the label [%@]; shown [%@]", [self scn], label, (unsigned long)[self quietViolations], (unsigned long)[self panelSamples], [self firstQuietViolation] ?: @"never", [recorded componentsJoinedByString:@" | "], [[self visibleLabels] componentsJoinedByString:@" | "]);
+    [self check:[self quietViolations] == 0 && [self panelSamples] > 0 name:[@"pages-only-quiet-bar-" stringByAppendingString:label] detail:[NSString stringWithFormat:@"broken on %lu of %lu samples; first: %@", (unsigned long)[self quietViolations], (unsigned long)[self panelSamples], [self firstQuietViolation] ?: @"never"]];
+}
+
+// One sample of the quiet bar (Pages Only), against the idle state recorded at the question.
+- (void)sampleQuietBar {
+    NSView *labelView = [self barSubview:SKSTStatusLabelID];
+    NSString *string = [labelView isKindOfClass:[NSTextField class]] ? [(NSTextField *)labelView stringValue] : @"";
+    NSView *spinner = [self barSubview:SKSTSpinnerID];
+    NSControl *control = [self askButton];
+    NSSegmentedControl *segments = [control isKindOfClass:[NSSegmentedControl class]] ? (NSSegmentedControl *)control : nil;
+    NSImage *image = [segments imageForSegment:0];
+    NSRect field = [self windowRectOfView:[self barSubview:SKSTFieldID]];
+    NSMutableArray *broken = [NSMutableArray array];
+    if (labelView && ([labelView isHiddenOrHasHiddenAncestor] == NO || [string length] > 0))
+        [broken addObject:[NSString stringWithFormat:@"status label %@ \"%@\"", [labelView isHiddenOrHasHiddenAncestor] ? @"hidden" : @"SHOWN", string]];
+    if (spinner && [spinner isHiddenOrHasHiddenAncestor] == NO)
+        [broken addObject:@"spinner SHOWN"];
+    if (segments && [segments tagForSegment:0] != 0)
+        [broken addObject:[NSString stringWithFormat:@"control tag %ld", (long)[segments tagForSegment:0]]];
+    // the same image as when idle: the same object, an equal one, or one of the same name or description
+    BOOL sameImage = image == [self idleAskImage] || [image isEqual:[self idleAskImage]] || ([image name] && [[image name] isEqualToString:[[self idleAskImage] name] ?: @""]) || ([image accessibilityDescription] && [[image accessibilityDescription] isEqualToString:[[self idleAskImage] accessibilityDescription] ?: @""]);
+    if (segments && sameImage == NO)
+        [broken addObject:[NSString stringWithFormat:@"control image %@ (idle %@)", [image name] ?: [image description], [[self idleAskImage] name] ?: @"unnamed"]];
+    if (NSEqualRects(field, [self idleFieldFrame]) == NO)
+        [broken addObject:[NSString stringWithFormat:@"field %@ (idle %@)", SKSTFrameString(field), SKSTFrameString([self idleFieldFrame])]];
+    if ([broken count]) {
+        [self setQuietViolations:[self quietViolations] + 1];
+        if ([self firstQuietViolation] == nil)
+            [self setFirstQuietViolation:[NSString stringWithFormat:@"sample %lu: %@", (unsigned long)[self panelSamples], [broken componentsJoinedByString:@"; "]]];
     }
-    NSString *first = [shown firstObject] ?: @"";
-    BOOL aliveFirst = [first hasPrefix:@"Thinking"] || [first hasPrefix:@"Searching"] || [first hasPrefix:@"Reading"];
-    NSString *order = [NSString stringWithFormat:@"shown [%@]", [shown componentsJoinedByString:@" | "]];
-    [self check:aliveFirst && firstThinking >= 0 name:[@"status-alive-from-the-start-" stringByAppendingString:label] detail:order];
-    if (expectWriting)
-        [self check:writing > 0 name:[@"status-writing-a-page-" stringByAppendingString:label] detail:order];
-    else
-        [self check:writing < 0 name:[@"status-no-writing-without-a-section-" stringByAppendingString:label] detail:order];
-    [self check:typesetting > MAX(writing, firstThinking) || ([self typesettingSamples] == 0 && typesetting < 0) name:[@"status-typesetting-after-writing-" stringByAppendingString:label] detail:[order stringByAppendingFormat:@" (%lu Typesetting samples)", (unsigned long)[self typesettingSamples]]];
-    if (typesetting < 0)
-        SKSTLog(@"INFO %@ no \"Typesetting…\" seen while the label was visible (the page may have been typeset between two samples)", [self scn]);
-    [self check:answering < 0 name:[@"status-no-answering-" stringByAppendingString:label] detail:order];
-    [self check:[self stopDuringTypesetting] == 0 name:[@"ask-control-back-during-typesetting-" stringByAppendingString:label] detail:[NSString stringWithFormat:@"stop shown on %lu of %lu Typesetting samples", (unsigned long)[self stopDuringTypesetting], (unsigned long)[self typesettingSamples]]];
-    [self check:[self statusLabelText] == nil name:[@"status-hidden-after-" stringByAppendingString:label] detail:[self statusLabelText] ?: @"hidden"];
+}
+
+- (void)startQuietBarWatch {
+    NSControl *control = [self askButton];
+    [self setIdleAskImage:[control isKindOfClass:[NSSegmentedControl class]] ? [(NSSegmentedControl *)control imageForSegment:0] : nil];
+    [self setIdleFieldFrame:[self windowRectOfView:[self barSubview:SKSTFieldID]]];
+    [self setQuietViolations:0];
+    [self setFirstQuietViolation:nil];
+    [self setQuietBarWatch:YES];
 }
 
 - (void)checkPagesOnlyAnswer:(NSString *)label {
@@ -4945,8 +4989,8 @@ static NSScrollView *SKSTFirstScrollView(NSView *root) {
     [self check:[self panelShownSamples] == 0 && [self panelSuppressed] name:[@"panel-stays-closed-" stringByAppendingString:label] detail:[NSString stringWithFormat:@"panel not suppressed on %lu of %lu samples (max %.1f pt); first: %@", (unsigned long)[self panelShownSamples], (unsigned long)[self panelSamples], [self panelMaxHeight], [self panelFirstShown] ?: @"never"]];
     [self check:newest && [newest state] == SKAskWorkPageStateReady name:[@"page-ready-" stringByAppendingString:label] detail:[self describePage:newest]];
     [self check:[self openedBeforeReady] == 0 name:[@"nothing-opens-before-ready-" stringByAppendingString:label] detail:[NSString stringWithFormat:@"a page not Ready was displayed on %lu sample(s)", (unsigned long)[self openedBeforeReady]]];
-    [self check:[self overlayIsShown] && [self displayedWorkPage] == current name:[@"page-opens-by-itself-" stringByAppendingString:label] detail:[NSString stringWithFormat:@"overlay shown=%d displaying %@", [self overlayIsShown], [self describePage:[self displayedWorkPage]]]];
-    [self check:[[self pagesTableView] selectedRow] == [self rowOfWorkPage:current] name:[@"opened-page-row-selected-" stringByAppendingString:label] detail:[NSString stringWithFormat:@"selected row %ld, the page's row %ld", (long)[[self pagesTableView] selectedRow], (long)[self rowOfWorkPage:current]]];
+    // round 11 (the reader): no page opens by itself; the finished page is added to the list
+    [self checkNothingOpened:label page:current];
     if ([self focusWasInField])
         [self check:[self focusInQuestionField] name:[@"focus-stays-in-question-field-" stringByAppendingString:label] detail:[NSString stringWithFormat:@"first responder %@ before, %@ after", before, after]];
     else
@@ -5238,7 +5282,7 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
     }]];
     [self addScenario:@"pages-only-menu" timeout:15.0 steps:steps];
 
-    // a question: no panel, the status label, a row, the page opens by itself
+    // a question: no panel, a quiet bar, a row; nothing opens by itself (round 11)
     steps = [NSMutableArray arrayWithArray:[SKAskSelfTest pagesOnlyStart]];
     [steps addObjectsFromArray:[SKAskSelfTest askOnPage:@"SKTEST-PAGESONLY SKEXPECT-PAGESONLY When was the lighthouse at Corran Point built?" label:@"page only"]];
     [steps addObject:[SKAskSelfTest action:@"the page" run:^(SKAskSelfTest *t) {
@@ -5253,6 +5297,7 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
         else
             SKSTLog(@"INFO %@ the mode's prompt wording is not pinned in the replay server yet (found=%d)", [t scn], [t serverPagesOnlyPrompt]);
     }]];
+    [steps addObjectsFromArray:[SKAskSelfTest openNewestPageByRow]];
     [steps addObjectsFromArray:[SKAskSelfTest screenCapture:@"pages-only-page-open"]];
     // round 10: the short page's row is as tall as a long page's (page-shaped thumbnails)
     [steps addObjectsFromArray:[SKAskSelfTest askOnPage:@"SKTEST-PAGEV1 SKEXPECT-PAGESONLY Make study notes on the pendulum." label:@"a second, longer page"]];
@@ -5311,12 +5356,16 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
     // the same title written again replaces the page in place (Pages Only)
     steps = [NSMutableArray arrayWithArray:[SKAskSelfTest pagesOnlyStart]];
     [steps addObjectsFromArray:[SKAskSelfTest askOnPage:@"SKTEST-PAGEV1 SKEXPECT-PAGESONLY Make study notes on the pendulum." label:@"first version"]];
-    [steps addObject:[SKAskSelfTest action:@"first version; scroll the overlay down a little" run:^(SKAskSelfTest *t) {
+    [steps addObject:[SKAskSelfTest action:@"first version (nothing opens)" run:^(SKAskSelfTest *t) {
         [t checkPagesOnlyAnswer:@"version-one"];
         SKAskWorkPage *first = [t lastWorkPage];
         [t setHeldPage:first];
         [t setRowsAfterFirst:[t pagesRowCount]];
         [t setWatchedRow:[t rowOfWorkPage:first]];
+    }]];
+    // round 11: the reader opens it; the new version then follows the open page
+    [steps addObjectsFromArray:[SKAskSelfTest openNewestPageByRow]];
+    [steps addObject:[SKAskSelfTest action:@"the page open; scroll the overlay down a little" run:^(SKAskSelfTest *t) {
         [t setWatchedSelectedRow:[[t pagesTableView] selectedRow]];
         PDFView *overlayPDF = (PDFView *)[t windowViewWithIdentifier:SKSTOverlayPDFID];
         NSScrollView *scroll = [overlayPDF isKindOfClass:[PDFView class]] ? SKSTFirstScrollView(overlayPDF) : nil;
@@ -5362,6 +5411,27 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
     [steps addObject:[SKAskSelfTest pagesOnlyEnd]];
     [self addScenario:@"pages-only-replace" timeout:110.0 steps:steps];
 
+    // round 11: written again while NOT open: nothing opens, one row, the new version once Ready
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest pagesOnlyStart]];
+    [steps addObjectsFromArray:[SKAskSelfTest askOnPage:@"SKTEST-PAGEV1 SKEXPECT-PAGESONLY Make study notes on the pendulum." label:@"first version, left closed"]];
+    [steps addObject:[SKAskSelfTest action:@"first version, not opened" run:^(SKAskSelfTest *t) {
+        [t checkPagesOnlyAnswer:@"closed-version-one"];
+        [t setHeldPage:[t lastWorkPage]];
+        [t setRowsAfterFirst:[t pagesRowCount]];
+        [t setWatchedRow:[t rowOfWorkPage:[t lastWorkPage]]];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest askOnPage:@"SKTEST-PAGEV2 SKEXPECT-PAGESONLY Add the escapement to that page." label:@"second version, page closed"]];
+    [steps addObject:[SKAskSelfTest action:@"nothing opened; the row holds the new version" run:^(SKAskSelfTest *t) {
+        NSInteger row = [t watchedRow];
+        SKAskWorkPage *atRow = row >= 0 && row < (NSInteger)[[t sessionWorkPages] count] ? [[t sessionWorkPages] objectAtIndex:(NSUInteger)row] : nil;
+        [t checkNothingOpened:@"closed-version-two" page:atRow];
+        [t checkPagesOnlyStatus:@"closed-version-two"];
+        SKSTLog(@"PAGESONLY %@ written again while closed: rows %ld -> %ld; row %ld holds %@; overlay %d", [t scn], (long)[t rowsAfterFirst], (long)[t pagesRowCount], (long)row, [t describePage:atRow], [t overlayIsShown]);
+        [t check:[t overlayIsShown] == NO && [t pagesRowCount] == [t rowsAfterFirst] && atRow != [t heldPage] && [atRow state] == SKAskWorkPageStateReady && SKSTContains([atRow content], SKSTVersionTwoMarker) && [t currentVersionOf:[t heldPage]] == atRow name:@"replacement-while-closed-stays-closed" detail:[NSString stringWithFormat:@"overlay %d; rows %ld -> %ld; row %ld %@", [t overlayIsShown], (long)[t rowsAfterFirst], (long)[t pagesRowCount], (long)row, [t describePage:atRow]]];
+    }]];
+    [steps addObject:[SKAskSelfTest pagesOnlyEnd]];
+    [self addScenario:@"pages-only-replace-closed" timeout:70.0 steps:steps];
+
     // the same in Automatic mode: one row, nothing opens by itself, the panel as before
     steps = [NSMutableArray arrayWithObject:[SKAskSelfTest requireTypesetter]];
     [steps addObjectsFromArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
@@ -5400,10 +5470,15 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
     // references: rectangles over their text; a real click shows the document page; a drag does not
     steps = [NSMutableArray arrayWithArray:[SKAskSelfTest pagesOnlyStart]];
     [steps addObjectsFromArray:[SKAskSelfTest askOnPage:@"SKTEST-PAGEREFS SKEXPECT-PAGESONLY Where in the document are the topics described?" label:@"references"]];
-    [steps addObject:[SKAskSelfTest action:@"the references; drag from the one to pp. 4-5" run:^(SKAskSelfTest *t) {
+    [steps addObject:[SKAskSelfTest action:@"the references; the document at page 6" run:^(SKAskSelfTest *t) {
         [t checkPagesOnlyAnswer:@"references"];
         [t checkReferencesOfPage:[t lastWorkPage]];
         [t goToPageIndex:5];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    // round 11: nothing opens by itself; the reader opens the page from its row
+    [steps addObjectsFromArray:[SKAskSelfTest openNewestPageByRow]];
+    [steps addObject:[SKAskSelfTest action:@"drag from the reference to pp. 4-5" run:^(SKAskSelfTest *t) {
         NSPoint p = NSZeroPoint;
         if ([t windowPointOfLink:[t linkToPage:3 of:[t lastWorkPage]] point:&p])
             [t pressAt:p releaseAt:NSMakePoint(p.x + 12.0, p.y - 6.0) what:@"drag of 13 pt starting on a reference"];
@@ -5827,6 +5902,7 @@ static NSString *SKSTResponderChain(NSResponder *responder) {
 - (void)buildLookScenario {
     NSMutableArray *steps = [NSMutableArray arrayWithArray:[SKAskSelfTest pagesOnlyStart]];
     [steps addObjectsFromArray:[SKAskSelfTest askOnPage:@"SKTEST-PAGEREFS SKEXPECT-PAGESONLY Where in the document are the topics described?" label:@"a page to look at"]];
+    [steps addObjectsFromArray:[SKAskSelfTest openNewestPageByRow]];
     [steps addObject:[SKAskSelfTest action:@"the page open beside the list" run:^(SKAskSelfTest *t) {
         SKSTLog(@"LOOK %@ page open: %@; overlay shown=%d; list %@", [t scn], [t describePage:[t displayedWorkPage]], [t overlayIsShown], NSStringFromRect([[t leftPaneListArea] frame]));
     }]];
@@ -6910,7 +6986,7 @@ static void SKSTCollectTextFields(NSView *view, NSMutableArray *fields) {
         [t askWithButton:@"SKTEST-PAGESONLY SKEXPECT-PAGESONLY When was the lighthouse at Corran Point built?"];
     }]];
     [steps addObject:[SKAskSelfTest wait:@"finished" timeout:25.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t answerFinished]; }]];
-    [steps addObject:[SKAskSelfTest wait:@"page open by itself" timeout:40.0 required:NO until:^BOOL(SKAskSelfTest *t) { return [t allWorkPagesSettled] && [t overlayIsShown]; }]];
+    [steps addObject:[SKAskSelfTest wait:@"the page Ready in the list" timeout:40.0 required:NO until:^BOOL(SKAskSelfTest *t) { return [t allWorkPagesSettled] && [[t sessionWorkPages] count] >= 2; }]];
     [steps addObject:[SKAskSelfTest sleep:1.0]];
     [steps addObject:[SKAskSelfTest action:@"nothing moved; the page open, its row selected out of view; tabs away and back" run:^(SKAskSelfTest *t) {
         [t endStreamPhase];
@@ -6921,7 +6997,18 @@ static void SKSTCollectTextFields(NSView *view, NSMutableArray *fields) {
         BOOL inView = row >= 0 && NSIntersectsRect([thumbs rectOfRow:row], [[t thumbnailClip] bounds]);
         SKSTLog(@"AFTER %@ after two pages: clip %@; pane open %d, tab %ld; %lu pane/tab change(s); open page %@ at row %ld (in view %d); selected %@", [t scn], [t clipMovesSince:@"thumbnails"], [t leftPaneOpen], (long)[[t leftPaneTabs] selectedSegment], (unsigned long)[t paneStateChanges], [[t displayedWorkPage] title] ?: @"none", (long)row, inView, [thumbs selectedRowIndexes]);
         [t check:[[t clipMoves] objectForKey:@"thumbnails"] == nil && [t paneStateChanges] == 0 name:@"pages-after-list-never-moves" detail:[NSString stringWithFormat:@"clip %@; %lu pane/tab change(s)", [t clipMovesSince:@"thumbnails"], (unsigned long)[t paneStateChanges]]];
-        [t check:[t overlayIsShown] && row >= 0 && [thumbs selectedRow] == row name:@"pages-after-pages-only-row-selected-out-of-view" detail:[NSString stringWithFormat:@"overlay %d; row %ld (in view %d); selected %ld", [t overlayIsShown], (long)row, inView, (long)[thumbs selectedRow]]];
+        // round 11: nothing opens by itself; the row is not selected
+        SKAskWorkPage *newest = [t lastWorkPage];
+        NSInteger newRow = [t thumbnailRowOfWorkPage:newest];
+        [t check:[t overlayIsShown] == NO && newRow >= 0 && [thumbs selectedRow] == [t currentPageIndex] name:@"pages-after-pages-only-nothing-opens" detail:[NSString stringWithFormat:@"overlay %d; the new row %ld (in view %d); selected %ld, document page %ld", [t overlayIsShown], (long)newRow, newRow >= 0 && NSIntersectsRect([thumbs rectOfRow:newRow], [[t thumbnailClip] bounds]), (long)[thumbs selectedRow], (long)[t currentPageIndex]]];
+        // the reader's way: scroll down to it and select it
+        [t openPageByItsRow:newest];
+        (void)row;
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:1.0]];
+    [steps addObject:[SKAskSelfTest action:@"it opened; the list back to the top; tabs away" run:^(SKAskSelfTest *t) {
+        [t check:[t overlayIsShown] && [t displayedWorkPage] == [t lastWorkPage] name:@"pages-after-selecting-the-row-opens-it" detail:[NSString stringWithFormat:@"overlay %d displaying %@", [t overlayIsShown], [[t displayedWorkPage] title] ?: @"nil"]];
+        [t scrollThumbnailsToTop];
         [t selectLeftPaneTab:SKSTTabOutline];
     }]];
     [steps addObject:[SKAskSelfTest sleep:0.6]];
@@ -7095,6 +7182,85 @@ static void SKSTCollectTextFields(NSView *view, NSMutableArray *fields) {
     [self check:images && numbers name:name detail:[NSString stringWithFormat:@"image views x %.1f / %.1f, widths %.1f / %.1f; numbers end at %.1f / %.1f", NSMinX(a), NSMinX(b), NSWidth(a), NSWidth(b), NSMaxX(c), NSMaxX(d)]];
 }
 
+#pragma mark Round 11: no page opens by itself
+
+// Recorded at the question: the overlay, the document's page, the first
+// responder, and After the Last Page the thumbnails' clip and selection.
+- (void)startNothingOpensWatch {
+    [self setOverlayAtAsk:[self overlayIsShown]];
+    [self setPageAtAsk:[self currentPageIndex]];
+    id responder = [[self window] firstResponder];
+    [self setResponderAtAsk:responder];
+    [self setClipAtAsk:[[self thumbnailClip] bounds].origin];
+    [self setPlacementAtAsk:[self reportedIntegerSetting:@"pagesPlacement"]];
+    [self setOpenViolations:0];
+    [self setFirstOpenViolation:nil];
+    [self setNothingOpensWatch:YES];
+}
+
+- (void)sampleNothingOpens {
+    NSMutableArray *broken = [NSMutableArray array];
+    if ([self overlayIsShown] && [self overlayAtAsk] == NO)
+        [broken addObject:[NSString stringWithFormat:@"the page \"%@\" OPENED", [[self displayedWorkPage] title] ?: @"?"]];
+    if ([self currentPageIndex] != [self pageAtAsk])
+        [broken addObject:[NSString stringWithFormat:@"document page %ld (was %ld)", (long)[self currentPageIndex], (long)[self pageAtAsk]]];
+    if ([self overlayAtAsk] == NO && [[self window] firstResponder] != [self responderAtAsk])
+        [broken addObject:[NSString stringWithFormat:@"first responder %@ (was %@)", [[[self window] firstResponder] className], [[self responderAtAsk] className]]];
+    if ([self placementAtAsk] == 1) {
+        NSPoint origin = [[self thumbnailClip] bounds].origin;
+        if (fabs(origin.y - [self clipAtAsk].y) > 0.5 || fabs(origin.x - [self clipAtAsk].x) > 0.5)
+            [broken addObject:[NSString stringWithFormat:@"thumbnails' clip %@ (was %@)", NSStringFromPoint(origin), NSStringFromPoint([self clipAtAsk])]];
+        if ([self overlayAtAsk] == NO && [[self thumbnailTable] selectedRow] != [self pageAtAsk])
+            [broken addObject:[NSString stringWithFormat:@"thumbnail row %ld selected (the document's page is %ld)", (long)[[self thumbnailTable] selectedRow], (long)[self pageAtAsk]]];
+    }
+    if ([broken count]) {
+        [self setOpenViolations:[self openViolations] + 1];
+        if ([self firstOpenViolation] == nil)
+            [self setFirstOpenViolation:[NSString stringWithFormat:@"sample %lu: %@", (unsigned long)[self panelSamples], [broken componentsJoinedByString:@"; "]]];
+    }
+}
+
+- (void)checkNothingOpened:(NSString *)label page:(SKAskWorkPage *)page {
+    [self setNothingOpensWatch:NO];
+    [self check:[self openViolations] == 0 name:[@"pages-only-nothing-opens-" stringByAppendingString:label] detail:[NSString stringWithFormat:@"broken on %lu of %lu samples; first: %@", (unsigned long)[self openViolations], (unsigned long)[self panelSamples], [self firstOpenViolation] ?: @"never"]];
+    if ([self placementAtAsk] == 1)
+        return;
+    // at the Top: the pane open on the pages tab, the new row the pinned list's selected row
+    NSInteger row = [self rowOfWorkPage:page];
+    NSInteger selected = [[self pagesTableView] selectedRow];
+    NSIndexSet *thumbs = [[self thumbnailTable] selectedRowIndexes];
+    SKSTLog(@"PAGESONLY %@ %@: pane open %d, tab %ld; the new row %ld, pinned selected %ld; document thumbnails selected %@%@", [self scn], label, [self leftPaneOpen], (long)[[self leftPaneTabs] selectedSegment], (long)row, (long)selected, thumbs, [thumbs count] ? @" (shown at the same time; logged only)" : @"");
+    [self check:[self leftPaneOpen] && [[self leftPaneTabs] selectedSegment] == SKSTTabPages && row >= 0 && selected == row name:[@"pages-only-new-row-selected-" stringByAppendingString:label] detail:[NSString stringWithFormat:@"pane open %d, tab %ld; row %ld, selected %ld", [self leftPaneOpen], (long)[[self leftPaneTabs] selectedSegment], (long)row, (long)selected]];
+}
+
+// The reader's way to open a page: select its row (pinned at the Top, a
+// thumbnail row After the Last Page).
+- (void)openPageByItsRow:(SKAskWorkPage *)page {
+    if (page == nil)
+        page = [self lastWorkPage];
+    if ([self reportedIntegerSetting:@"pagesPlacement"] == 1) {
+        NSInteger row = [self thumbnailRowOfWorkPage:page];
+        SKSTLog(@"STEP %@ open \"%@\" by selecting thumbnail row %ld", [self scn], [page title] ?: @"?", (long)row);
+        if (row >= 0) {
+            [[self thumbnailTable] scrollRowToVisible:row];
+            [[self thumbnailTable] selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row] byExtendingSelection:NO];
+        }
+        return;
+    }
+    if ([[self leftPaneTabs] selectedSegment] != SKSTTabPages)
+        [self selectLeftPaneTab:SKSTTabPages];
+    NSInteger row = [self rowOfWorkPage:[self currentVersionOf:page] ?: page];
+    SKSTLog(@"STEP %@ open \"%@\" by clicking pinned row %ld", [self scn], [page title] ?: @"?", (long)row);
+    if (row >= 0)
+        [self clickPagesRow:row];
+}
+
++ (NSArray<SKSTStep> *)openNewestPageByRow {
+    return @[[self action:@"open the page the reader's way: its row" run:^(SKAskSelfTest *t) { [t openPageByItsRow:nil]; }],
+             [self wait:@"the page open" timeout:4.0 required:NO until:^BOOL(SKAskSelfTest *t) { return [t overlayIsShown]; }],
+             [self sleep:0.5]];
+}
+
 #pragma mark Round 11: is a thumbnail really drawn?
 
 // The window as the window server composited it (layers, vibrancy and all),
@@ -7260,6 +7426,269 @@ static BOOL SKSTParseColour(NSString *sample, double rgb[3]) {
     NSString *description = nil;
     [self thumbnailInImageView:[docCell imageView] isDrawn:&description];
     SKSTLog(@"THUMB %@ document row (for comparison): %@", [self scn], description);
+}
+
+#pragma mark Round 11: a question replaces a running one in Pages Only; a list in use
+
+static NSString * const SKSTSlowQuestion = @"SKTEST-PAGESLOW SKEXPECT-PAGESONLY Write me a page slowly.";
+static NSString * const SKSTLighthouseQuestion = @"SKTEST-PAGESONLY SKEXPECT-PAGESONLY When was the lighthouse at Corran Point built?";
+
+// The replay server's outcomes for a question tag, logged.
++ (NSArray<SKSTStep> *)serverOutcomesForTagOf:(NSString *(^)(SKAskSelfTest *t))tagBlock what:(NSString *)what {
+    return @[
+        [self action:[@"ask the replay server about " stringByAppendingString:what] run:^(SKAskSelfTest *t) {
+            [t setSavedAskTag:[t lastAskTag]];
+            [t setLastAskTag:tagBlock(t)];
+            [t setServerCount:-1];
+            [t setServerOutcomes:nil];
+            [t queryServerCount];
+        }],
+        [self wait:@"request count" timeout:6.0 required:NO until:^BOOL(SKAskSelfTest *t) { return [t countInFlight] == NO && [t serverCount] != -1; }],
+        [self action:[@"what the replay server saw for " stringByAppendingString:what] run:^(SKAskSelfTest *t) {
+            SKSTLog(@"REPLACE %@ %@ (%@): %ld request(s), outcomes [%@]", [t scn], what, [t lastAskTag], (long)[t serverCount], [[t serverOutcomes] componentsJoinedByString:@" | "]);
+            BOOL cancelled = NO;
+            for (NSString *outcome in [t serverOutcomes] ?: @[]) {
+                if (SKSTContains(outcome, @"went away"))
+                    cancelled = YES;
+            }
+            if (cancelled == NO)
+                SKSTLog(@"INFO %@ the replay server saw no closed connection for %@ (it may have been cancelled before the server wrote again)", [t scn], what);
+            [t setLastAskTag:[t savedAskTag]];
+        }]];
+}
+
+// One pass: a slow question, then a second asked while it runs (Return or the control).
++ (NSArray<SKSTStep> *)replacePass:(NSString *)pass withControl:(BOOL)withControl {
+    NSMutableArray *steps = [NSMutableArray array];
+    [steps addObject:[self action:[@"a slow question, " stringByAppendingString:pass] run:^(SKAskSelfTest *t) {
+        [t setPagesBeforeAsk:[[t sessionWorkPages] count]];
+        [t setWatchPanel:YES];
+        [t setVisibleLabels:[NSMutableArray array]];
+        [t startQuietBarWatch];
+        [t startNothingOpensWatch];
+        [t startPanelWatch];
+        [t setErrorWords:@"cancel"];
+        [t askWithButton:SKSTSlowQuestion];
+        [t setFirstQuestionTag:[t lastAskTag]];
+    }]];
+    [steps addObject:[self wait:@"the slow answer started" timeout:8.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t answerStarted]; }]];
+    [steps addObject:[self sleep:1.5]];
+    [steps addObject:[self action:[@"a second question while it runs, " stringByAppendingString:pass] run:^(SKAskSelfTest *t) {
+        SKSTLog(@"REPLACE %@ asking the second question by %@ while the first runs (busy %d, control %@)", [t scn], withControl ? @"the control" : @"Return", [t isBusy], [t askControlDescription]);
+        if (withControl)
+            [t askWithControl:SKSTLighthouseQuestion];
+        else
+            [t askWithButton:SKSTLighthouseQuestion];
+    }]];
+    [steps addObject:[self wait:@"the second question finished" timeout:25.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t answerFinished]; }]];
+    [steps addObject:[self wait:@"its page Ready in the list" timeout:40.0 required:NO until:^BOOL(SKAskSelfTest *t) { return [t allWorkPagesSettled] && [[t sessionWorkPages] count] > [t pagesBeforeAsk]; }]];
+    [steps addObject:[self sleep:1.0]];
+    [steps addObject:[self action:[@"one page, the second question's; the bar quiet; " stringByAppendingString:pass] run:^(SKAskSelfTest *t) {
+        [t endStreamPhase];
+        [t stopPanelWatch];
+        NSArray *pages = [t sessionWorkPages];
+        NSUInteger made = [pages count] > [t pagesBeforeAsk] ? [pages count] - [t pagesBeforeAsk] : 0;
+        SKAskWorkPage *newest = [pages lastObject];
+        BOOL slowSeen = NO;
+        for (SKAskWorkPage *page in pages) {
+            if (SKSTContains([page title], @"slow page"))
+                slowSeen = YES;
+        }
+        SKSTLog(@"REPLACE %@ %@: %lu page(s) made (%@); overlay %d displaying %@; quiet bar broken on %lu sample(s) (first: %@); error text on the label %lu, tool tips %lu/%lu", [t scn], pass, (unsigned long)made, [t describeWorkPages], [t overlayIsShown], [[t displayedWorkPage] title] ?: @"nil", (unsigned long)[t quietViolations], [t firstQuietViolation] ?: @"never", (unsigned long)[t labelErrorSamples], (unsigned long)[t toolTipSamples], (unsigned long)[t hiddenToolTipSamples]);
+        [t check:made == 1 && SKSTContains([newest content], @"Corran Point") && slowSeen == NO name:[@"pages-only-second-question-replaces-first-" stringByAppendingString:pass] detail:[NSString stringWithFormat:@"%lu page(s) made; newest \"%@\"; a slow page among them %d", (unsigned long)made, [newest title] ?: @"nil", slowSeen]];
+        // round 11: nothing opens; the one page Ready, with its row in the list
+        [t check:[t overlayIsShown] == NO && [newest state] == SKAskWorkPageStateReady && [t rowOfWorkPage:newest] >= 0 && [t pagesRowCount] == (NSInteger)[pages count] name:[@"pages-only-second-page-ready-in-list-nothing-open-" stringByAppendingString:pass] detail:[NSString stringWithFormat:@"overlay %d displaying %@; newest %@ at row %ld; %ld rows for %lu pages", [t overlayIsShown], [[t displayedWorkPage] title] ?: @"nil", [t describePage:newest], (long)[t rowOfWorkPage:newest], (long)[t pagesRowCount], (unsigned long)[pages count]]];
+        [t checkNothingOpened:[@"replace-" stringByAppendingString:pass] page:newest];
+        [t check:[t quietViolations] == 0 && [t labelErrorSamples] == 0 && [t toolTipSamples] == 0 && [t hiddenToolTipSamples] == 0 name:[@"pages-only-replacing-keeps-bar-quiet-" stringByAppendingString:pass] detail:[NSString stringWithFormat:@"quiet bar broken on %lu sample(s) (first: %@); error text %lu; tool tips %lu/%lu", (unsigned long)[t quietViolations], [t firstQuietViolation] ?: @"never", (unsigned long)[t labelErrorSamples], (unsigned long)[t toolTipSamples], (unsigned long)[t hiddenToolTipSamples]]];
+        [t setErrorWords:nil];
+    }]];
+    [steps addObjectsFromArray:[self serverOutcomesForTagOf:^NSString *(SKAskSelfTest *t) { return [t firstQuestionTag]; } what:[@"the first (slow) question, " stringByAppendingString:pass]]];
+    return steps;
+}
+
+- (void)buildPagesOnlyReplaceScenarios {
+    NSMutableArray *steps;
+
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest pagesOnlyStart]];
+    [steps addObjectsFromArray:[SKAskSelfTest replacePass:@"return" withControl:NO]];
+    [steps addObject:[SKAskSelfTest action:@"New Conversation for the second pass" run:^(SKAskSelfTest *t) {
+        if ([t overlayIsShown])
+            SKSTCallVoid([t windowController], @"hideAskWorkPage", nil);
+        [t newConversationSkippingIfMissing:NO];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.6]];
+    [steps addObjectsFromArray:[SKAskSelfTest replacePass:@"control" withControl:YES]];
+    [steps addObject:[SKAskSelfTest action:@"Pages Only off: the transcript" run:^(SKAskSelfTest *t) {
+        if ([t overlayIsShown])
+            SKSTCallVoid([t windowController], @"hideAskWorkPage", nil);
+        [t setPagesOnly:NO];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"what the transcript says of the first question" run:^(SKAskSelfTest *t) {
+        SKSTLog(@"REPLACE %@ transcript after Pages Only off: %@", [t scn], SKSTTail([[t answerTextView] string] ?: @"", 400));
+    }]];
+    [steps addObject:[SKAskSelfTest pagesOnlyEnd]];
+    [self addScenario:@"pages-only-ask-replaces" timeout:90.0 steps:steps];
+
+    // leaving and entering Pages Only while a question runs
+    steps = [NSMutableArray arrayWithArray:[SKAskSelfTest pagesOnlyStart]];
+    [steps addObject:[SKAskSelfTest action:@"a slow question in Pages Only" run:^(SKAskSelfTest *t) { [t askWithButton:SKSTSlowQuestion]; }]];
+    [steps addObject:[SKAskSelfTest wait:@"answer started" timeout:8.0 required:YES until:^BOOL(SKAskSelfTest *t) { return [t answerStarted]; }]];
+    [steps addObject:[SKAskSelfTest sleep:1.0]];
+    [steps addObject:[SKAskSelfTest action:@"quiet; leave Pages Only" run:^(SKAskSelfTest *t) {
+        SKSTLog(@"MIDWAY %@ in Pages Only while it runs: label %@, control tag %ld", [t scn], [t statusLabelText] ?: @"hidden", (long)[t askButtonSegmentTag]);
+        [t check:[t statusLabelText] == nil && [t askButtonSegmentTag] == 0 name:@"pages-only-midway-quiet" detail:[NSString stringWithFormat:@"label %@, control tag %ld", [t statusLabelText] ?: @"hidden", (long)[t askButtonSegmentTag]]];
+        [t setPagesOnly:NO];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.4]];
+    [steps addObject:[SKAskSelfTest action:@"status and Stop at once; enter Pages Only again" run:^(SKAskSelfTest *t) {
+        SKSTLog(@"MIDWAY %@ after leaving Pages Only: label %@, control tag %ld, busy %d", [t scn], [t statusLabelText] ?: @"hidden", (long)[t askButtonSegmentTag], [t isBusy]);
+        [t check:[t isBusy] == NO || ([[t statusLabelText] length] > 0 && [t askButtonSegmentTag] == 1) name:@"pages-only-midway-leaving-shows-status-and-stop" detail:[NSString stringWithFormat:@"busy %d; label %@, control tag %ld", [t isBusy], [t statusLabelText] ?: @"hidden", (long)[t askButtonSegmentTag]]];
+        [t setPagesOnly:YES];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.4]];
+    [steps addObject:[SKAskSelfTest action:@"quiet again at once" run:^(SKAskSelfTest *t) {
+        SKSTLog(@"MIDWAY %@ after entering Pages Only: label %@, control tag %ld, busy %d", [t scn], [t statusLabelText] ?: @"hidden", (long)[t askButtonSegmentTag], [t isBusy]);
+        [t check:[t statusLabelText] == nil && [t askButtonSegmentTag] == 0 name:@"pages-only-midway-entering-quiets-bar" detail:[NSString stringWithFormat:@"busy %d; label %@, control tag %ld", [t isBusy], [t statusLabelText] ?: @"hidden", (long)[t askButtonSegmentTag]]];
+    }]];
+    [steps addObject:[SKAskSelfTest wait:@"the slow page finished" timeout:15.0 required:NO until:^BOOL(SKAskSelfTest *t) { return [t answerFinished] && [t allWorkPagesSettled]; }]];
+    [steps addObject:[SKAskSelfTest pagesOnlyEnd]];
+    [self addScenario:@"pages-only-mode-midway" timeout:40.0 steps:steps];
+}
+
+// Every visible pinned row's thumbnail drawn (THUMB lines for each).
+- (void)checkPinnedThumbnailsDrawn:(NSString *)moment {
+    NSTableView *pages = [self pagesTableView];
+    for (NSInteger row = 0; row < [pages numberOfRows] && row < 4; row++)
+        [self checkThumbnailDrawnInCell:[self pagesCellAtRow:row] name:[NSString stringWithFormat:@"pinned-thumbnail-drawn-used-%@-row%ld", moment, (long)row + 1] what:[NSString stringWithFormat:@"pinned row %ld [%@]", (long)row + 1, moment]];
+}
+
+- (void)checkAfterThumbnailsDrawn:(NSString *)moment {
+    NSInteger pages = [self documentPageCount];
+    for (NSInteger i = 0; i < 2; i++)
+        [self checkThumbnailDrawnInCell:[self thumbnailCellAtRow:pages + i column:@"image"] name:[NSString stringWithFormat:@"after-thumbnail-drawn-used-%@-%ld", moment, (long)i + 1] what:[NSString stringWithFormat:@"After the Last Page row %ld [%@]", (long)(pages + i + 1), moment]];
+}
+
+- (void)logThumbnailRowViews:(NSString *)moment {
+    __block NSUInteger rowViews = 0;
+    [[self thumbnailTable] enumerateAvailableRowViewsUsingBlock:^(NSTableRowView *rowView, NSInteger row) { rowViews++; }];
+    SKSTLog(@"USED %@ [%@] thumbnail table: %ld rows, %lu row view(s) in use; its reuse queue is private (not read)", [self scn], moment, (long)[[self thumbnailTable] numberOfRows], (unsigned long)rowViews);
+}
+
+// Wheel the thumbnail list to the end and back, `times` times (real wheel events).
++ (NSArray<SKSTStep> *)wheelThumbnailsDownAndUp:(NSUInteger)times {
+    NSMutableArray *steps = [NSMutableArray array];
+    for (NSUInteger i = 0; i < times; i++) {
+        [steps addObject:[self action:@"wheel the thumbnails down" run:^(SKAskSelfTest *t) { [t wheelOver:[t thumbnailTable] lines:-12 times:60 what:@"the thumbnail list, down"]; }]];
+        [steps addObject:[self sleep:0.4]];
+        [steps addObject:[self action:@"wheel the thumbnails up" run:^(SKAskSelfTest *t) { [t wheelOver:[t thumbnailTable] lines:12 times:60 what:@"the thumbnail list, up"]; }]];
+        [steps addObject:[self sleep:0.4]];
+    }
+    return steps;
+}
+
+- (void)buildPagesUsedListScenario {
+    NSMutableArray *steps = [NSMutableArray arrayWithObject:[SKAskSelfTest requireTypesetter]];
+    [steps addObjectsFromArray:[SKAskSelfTest ensureIdleBarOpenAndClean]];
+    [steps addObject:[SKAskSelfTest action:@"no pages; the thumbnails tab; use the list" run:^(SKAskSelfTest *t) {
+        [t setPagesOnly:NO];
+        [t setPagesPlacementArgument:0];
+        if ([t leftPaneOpen] == NO)
+            [t toggleLeftPane];
+        [t selectLeftPaneTab:SKSTTabThumbnails];
+        [t logThumbnailRowViews:@"before use"];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    [steps addObjectsFromArray:[SKAskSelfTest wheelThumbnailsDownAndUp:2]];
+    [steps addObject:[SKAskSelfTest action:@"tabs away and back" run:^(SKAskSelfTest *t) { [t selectLeftPaneTab:SKSTTabOutline]; }]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    [steps addObject:[SKAskSelfTest action:@"thumbnails; another thumbnail size" run:^(SKAskSelfTest *t) {
+        [t selectLeftPaneTab:SKSTTabThumbnails];
+        CGFloat now = [[NSUserDefaults standardUserDefaults] floatForKey:@"SKThumbnailSize"];
+        [t setThumbnailSizeArgument:now > 100.0 ? now - 48.0 : now + 48.0];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"the size back" run:^(SKAskSelfTest *t) { [t setThumbnailSizeArgument:-1.0]; }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"the list after use" run:^(SKAskSelfTest *t) { [t logThumbnailRowViews:@"after use"]; }]];
+    // two pages at the Top, the pages tab
+    [steps addObjectsFromArray:[SKAskSelfTest askTwoPagesAfter:@"used"]];
+    [steps addObject:[SKAskSelfTest action:@"the pages tab" run:^(SKAskSelfTest *t) {
+        if ([t overlayIsShown])
+            SKSTCallVoid([t windowController], @"hideAskWorkPage", nil);
+        [t selectLeftPaneTab:SKSTTabPages];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"pinned rows drawn at once" run:^(SKAskSelfTest *t) { [t checkPinnedThumbnailsDrawn:@"at-once"]; [t logDocumentThumbnailForComparison]; }]];
+    [steps addObject:[SKAskSelfTest sleep:2.0]];
+    [steps addObject:[SKAskSelfTest action:@"pinned rows drawn 2 s later" run:^(SKAskSelfTest *t) { [t checkPinnedThumbnailsDrawn:@"later"]; }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [t leftPaneListArea]; } name:@"pages-used-pinned"]];
+    [steps addObjectsFromArray:[SKAskSelfTest wheelThumbnailsDownAndUp:1]];
+    [steps addObject:[SKAskSelfTest sleep:0.6]];
+    [steps addObject:[SKAskSelfTest action:@"pinned rows drawn after the thumbnails scrolled" run:^(SKAskSelfTest *t) { [t checkPinnedThumbnailsDrawn:@"after-scroll"]; [t selectLeftPaneTab:SKSTTabThumbnails]; }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [t leftPaneListArea]; } name:@"pages-used-pinned-after-scroll"]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    [steps addObject:[SKAskSelfTest action:@"back to the pages tab" run:^(SKAskSelfTest *t) { [t selectLeftPaneTab:SKSTTabPages]; }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"pinned rows drawn after the return" run:^(SKAskSelfTest *t) { [t checkPinnedThumbnailsDrawn:@"after-return"]; }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [t leftPaneListArea]; } name:@"pages-used-pinned-after-return"]];
+    // After the Last Page
+    [steps addObject:[SKAskSelfTest action:@"After the Last Page; the end of the list" run:^(SKAskSelfTest *t) {
+        [t setPagesPlacementArgument:1];
+        [[t thumbnailTable] scrollRowToVisible:[[t thumbnailTable] numberOfRows] - 1];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.8]];
+    [steps addObject:[SKAskSelfTest action:@"Claude's rows drawn at the end" run:^(SKAskSelfTest *t) { [t checkAfterThumbnailsDrawn:@"first"]; }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [[t thumbnailTable] enclosingScrollView]; } name:@"pages-used-after"]];
+    for (NSUInteger i = 1; i <= 3; i++) {
+        NSString *round = [NSString stringWithFormat:@"round%lu", (unsigned long)i];
+        [steps addObject:[SKAskSelfTest action:@"scroll away" run:^(SKAskSelfTest *t) { [t wheelOver:[t thumbnailTable] lines:12 times:80 what:@"the thumbnail list, to the top"]; }]];
+        [steps addObject:[SKAskSelfTest sleep:0.4]];
+        [steps addObject:[SKAskSelfTest action:@"and back to the end" run:^(SKAskSelfTest *t) { [t wheelOver:[t thumbnailTable] lines:-12 times:80 what:@"the thumbnail list, to the end"]; }]];
+        [steps addObject:[SKAskSelfTest sleep:0.6]];
+        [steps addObject:[SKAskSelfTest action:@"still drawn" run:^(SKAskSelfTest *t) { [t checkAfterThumbnailsDrawn:round]; }]];
+    }
+    [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [[t thumbnailTable] enclosingScrollView]; } name:@"pages-used-after-scrolled"]];
+    // as in the reader's screenshot: Claude's row selected, the window key (as far as the runner allows)
+    [steps addObject:[SKAskSelfTest action:@"key window; select Claude's first row" run:^(SKAskSelfTest *t) {
+        [NSApp activateIgnoringOtherApps:YES];
+        [[t window] makeKeyAndOrderFront:nil];
+        NSInteger row = [t documentPageCount];
+        [[t thumbnailTable] scrollRowToVisible:row + 1];
+        [[t thumbnailTable] selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row] byExtendingSelection:NO];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:1.0]];
+    [steps addObject:[SKAskSelfTest action:@"drawn while selected" run:^(SKAskSelfTest *t) {
+        SKSTLog(@"USED %@ selected row %ld; window key %d, app active %d; overlay %d", [t scn], (long)[[t thumbnailTable] selectedRow], [[t window] isKeyWindow], [NSApp isActive], [t overlayIsShown]);
+        [t checkAfterThumbnailsDrawn:@"selected"];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [[t thumbnailTable] enclosingScrollView]; } name:@"pages-used-after-selected"]];
+    [steps addObject:[SKAskSelfTest action:@"put the page away" run:^(SKAskSelfTest *t) {
+        if ([t overlayIsShown])
+            SKSTCallVoid([t windowController], @"hideAskWorkPage", nil);
+    }]];
+    // dark, and the window as key as the runner allows
+    [steps addObject:[SKAskSelfTest action:@"At the Top, the pages tab, dark, key" run:^(SKAskSelfTest *t) {
+        [t setPagesPlacementArgument:0];
+        [t selectLeftPaneTab:SKSTTabPages];
+        if ([t setDarkAppearance:YES] == NO)
+            SKSTLog(@"INFO %@ no dark appearance before macOS 10.14", [t scn]);
+        [NSApp activateIgnoringOtherApps:YES];
+        [[t window] makeKeyAndOrderFront:nil];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:1.2]];
+    [steps addObject:[SKAskSelfTest action:@"pinned rows drawn in dark" run:^(SKAskSelfTest *t) {
+        SKSTLog(@"USED %@ dark: window key %d, app active %d", [t scn], [[t window] isKeyWindow], [NSApp isActive]);
+        [t checkPinnedThumbnailsDrawn:@"dark-key"];
+    }]];
+    [steps addObjectsFromArray:[SKAskSelfTest screenCaptureOfView:^NSView *(SKAskSelfTest *t) { return [t leftPaneListArea]; } name:@"pages-used-pinned-dark"]];
+    [steps addObject:[SKAskSelfTest action:@"light again; clean up" run:^(SKAskSelfTest *t) {
+        [t setDarkAppearance:NO];
+        [t newConversationSkippingIfMissing:NO];
+        [t setPagesPlacementArgument:-1];
+    }]];
+    [steps addObject:[SKAskSelfTest sleep:0.5]];
+    [self addScenario:@"pages-used-list" timeout:110.0 steps:steps];
 }
 
 #pragma mark Round 5: twin bars, flush pane, combined tab

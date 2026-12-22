@@ -61,6 +61,7 @@ QUESTION_IMAGE_PROBLEMS = {}  # question key -> problems with those images (SKEX
 QUESTION_IMAGE_SIZES = {}  # question key -> ["<label>:<width>x<height>", ...] of its latest request
 QUESTION_PAGE_PROMPT = {}  # question key -> the system prompt explained <skim_page> in its latest request
 QUESTION_HISTORY_PAGES = {}
+QUESTION_OUTCOMES = {}   # question key -> outcomes of its requests ("ok", "client went away (...)", ...)
 QUESTION_PAGES_ONLY = {}   # question key -> the system prompt had the Pages Only wording (False while not pinned)  # question key -> <skim_page sections in earlier assistant turns of its latest request
 BEACONS = []               # every request for /beacon: a work page reached the network
 SAVE_IMAGES_DIR = None     # --save-images: every received page image is written here
@@ -309,6 +310,10 @@ REFERENCES_PAGE = ("# Where things are\n\nThe workshop trades are described on t
                    "This sentence runs on for a while on purpose, past the lighthouse keepers and the bakery and the "
                    "glacier, so that the reference at its end sits at the very end of a long line (p. 1).\n\n"
                    "A reference to a page the document does not have stays plain text (p. 99).\n")
+SLOW_PAGE = ("# A slow page\n\nThis page is written slowly on purpose, a few words at a time, so that the reader can ask "
+             "another question while it is still being written. The self-test asks a second question before this page is "
+             "finished and expects this page never to appear: the second question replaces the first, and only its page is "
+             "made. If this sentence is ever seen in a row or an overlay, the first question was not cancelled.\n")
 # What the app should link on selftest.pdf (7 pages, no printed labels): one
 # link per reference, to the first page of a range, parentheses excluded.
 REFERENCES_EXPECTED = (("p. 3", 2), ("pp. 4-5", 3), ("p. 1", 0))
@@ -753,6 +758,7 @@ SCENARIOS = {
     "PAGEV2": "the page \"Pendulum study notes\" written again with more (carries the word %s)" % VERSION_TWO_MARKER,
     "PAGEREFS": "a page with references (p. 1), (pp. 2-3), one meant to wrap (pp. 4-5) and one to a page that does not exist (p. 99)",
     "PAGESERROR": "HTTP 400 invalid_request_error (exactly one request: an error in Pages Only mode)",
+    "PAGESLOW": "a page alone, streamed slowly (about 7 s) so that a second question can replace it while it runs",
     "PAGEHOSTILE": "chat answer, then a section full of script, event handlers, images and CSS url() aimed at this server's /beacon",
 }
 
@@ -1630,6 +1636,8 @@ class Handler(BaseHTTPRequestHandler):
                 page_prompt = QUESTION_PAGE_PROMPT.get(prompt_key) if prompt_key is not None else None
                 history_pages = QUESTION_HISTORY_PAGES.get(prompt_key) if prompt_key is not None else None
                 pages_only_prompt = QUESTION_PAGES_ONLY.get(prompt_key) if prompt_key is not None else None
+                outcome_key = next((k for k in QUESTION_OUTCOMES if needle and needle in k), None)
+                outcomes = QUESTION_OUTCOMES.get(outcome_key) if outcome_key is not None else None
                 beacons = len(BEACONS)
                 figure_list = [{"title": title, "file": name, "kinds": kinds} for title, name, _, kinds in figure_pages()]
                 loop_key = next((k for k in TOOL_LOOPS if needle and needle in k), None)
@@ -1641,7 +1649,8 @@ class Handler(BaseHTTPRequestHandler):
                                "image_problems": image_problems or [], "image_sizes": image_sizes or [],
                                "page_prompt": page_prompt, "history_pages": history_pages, "beacons": beacons,
                                "tool_loop": tool_loop, "figure_pages": figure_list,
-                               "pages_only_prompt": pages_only_prompt, "pages_only_pinned": bool(PAGES_ONLY_MARKERS)}).encode("utf-8")
+                               "pages_only_prompt": pages_only_prompt, "pages_only_pinned": bool(PAGES_ONLY_MARKERS),
+                               "outcomes": outcomes or []}).encode("utf-8")
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(data)))
@@ -1799,6 +1808,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             outcome = "server error %r" % exc
         log("DONE #%d scenario=%s events=%d elapsed=%.2fs outcome=%s" % (n, scenario, self.events_sent, time.time() - started, outcome))
+        with COUNT_LOCK:
+            QUESTION_OUTCOMES.setdefault(key, []).append(outcome)
 
     # ---- scenarios
 
@@ -1939,6 +1950,9 @@ class Handler(BaseHTTPRequestHandler):
             content = PENDULUM_V1 if scenario == "PAGEV1" else PENDULUM_V2
             blocks = [(page_alone("Pendulum study notes", content), [])]
             titles = ["Pendulum study notes"]
+        elif scenario == "PAGESLOW":
+            blocks = [(page_alone("A slow page", SLOW_PAGE), [])]
+            titles = ["A slow page"]
         elif scenario == "PAGEREFS":
             blocks = [(page_alone("Where things are", REFERENCES_PAGE), [])]
             titles = ["Where things are"]
@@ -1949,7 +1963,7 @@ class Handler(BaseHTTPRequestHandler):
             titles = ["Harmless looking page"]
         else:
             return False
-        sent = self.stream_pieces(blocks, citer, 0.05)
+        sent = self.stream_pieces(blocks, citer, 0.35 if scenario == "PAGESLOW" else 0.05)
         if scenario == "PAGECUT":
             # cut off inside the section: no content_block_stop for a finished section, no close tag
             self.finish_stream("max_tokens", 8192)

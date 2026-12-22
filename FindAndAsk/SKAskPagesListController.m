@@ -818,34 +818,97 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
     return [self itemForPage:page label:label];
 }
 
-// A cell view of the thumbnail table, made from its own nib prototype (by
-// the thumbnail table itself, or for this list by asking it), given an
-// identifier of its own: the table it lives in keeps it for Claude's rows.
-- (NSTableCellView *)cellViewWithIdentifier:(NSString *)identifier prototypeIdentifier:(NSString *)prototypeIdentifier inTableView:(NSTableView *)tv owner:(id)owner {
-    NSView *view = [tv makeViewWithIdentifier:identifier owner:owner];
-    if ([view isKindOfClass:[NSTableCellView class]])
-        return (NSTableCellView *)view;
-    view = [templateTableView makeViewWithIdentifier:prototypeIdentifier owner:tv == templateTableView ? owner : nil];
-    if ([view isKindOfClass:[NSTableCellView class]] == NO)
-        return nil;
-    [view setIdentifier:identifier];
-    return (NSTableCellView *)view;
+// Claude's cells are built here, by hand, after the nib's prototypes of the
+// thumbnail table (LeftSideView.xib), and reused only through the queue of
+// the table they are in. Nothing is taken out of the thumbnail table's own
+// reuse queue: a view handed out by a table and not put into one of its
+// rows is not ours to keep, and a recycled one went blank in a reader's
+// list (it drew on the test machine, where the queue was still empty).
+
+// The image column's cell: an NSTableCellView filled by an
+// SKThumbnailImageView, as the nib's (layer-backed with Skim's colour
+// filters, proportionally down, centred, no frame, never first responder).
+- (NSTableCellView *)newThumbnailCellViewWithFrame:(NSRect)frame {
+    NSTableCellView *cellView = [[NSTableCellView alloc] initWithFrame:frame];
+    SKThumbnailImageView *imageView = [[SKThumbnailImageView alloc] initWithFrame:[cellView bounds]];
+    [imageView setTranslatesAutoresizingMaskIntoConstraints:NO];
+    [imageView setImageScaling:NSImageScaleProportionallyDown];
+    [imageView setImageAlignment:NSImageAlignCenter];
+    [imageView setImageFrameStyle:NSImageFrameNone];
+    [imageView setEditable:NO];
+    [imageView setRefusesFirstResponder:YES];
+    [imageView setContentHuggingPriority:251.0 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [imageView setContentHuggingPriority:251.0 forOrientation:NSLayoutConstraintOrientationVertical];
+    [imageView setContentCompressionResistancePriority:250.0 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [imageView setContentCompressionResistancePriority:250.0 forOrientation:NSLayoutConstraintOrientationVertical];
+    [cellView addSubview:imageView];
+    [cellView setImageView:imageView];
+    [NSLayoutConstraint activateConstraints:@[
+        [[imageView topAnchor] constraintEqualToAnchor:[cellView topAnchor]],
+        [[imageView leadingAnchor] constraintEqualToAnchor:[cellView leadingAnchor]],
+        [[cellView trailingAnchor] constraintEqualToAnchor:[imageView trailingAnchor]],
+        [[cellView bottomAnchor] constraintEqualToAnchor:[imageView bottomAnchor]]]];
+    return cellView;
 }
 
-// One code path for both placements: the image column has the thumbnail
-// table's own thumbnail cell with the spinner and the warning on it, the
-// page column its own number cell (bound to objectValue.label) without the
-// mark. No title anywhere: it is the tool tip.
+// The font of the thumbnail table's page numbers, read when a cell is shown,
+// so it follows that table.
+- (NSFont *)pageNumberFont {
+    NSFont *font = [(NSCell *)[[templateTableView tableColumnWithIdentifier:SKThumbnailPageColumnIdentifier] dataCell] font];
+    return font ?: [NSFont systemFontOfSize:[NSFont systemFontSize]];
+}
+
+// The page column's cell: an NSTableCellView whose textField outlet is a
+// one-line, right-aligned, clipping label in the label colour, centred
+// vertically 2 points in from both sides, as the nib's. As the textField of
+// a table cell view it takes the row's background style, which is what
+// colours a selected document row's number.
+- (NSTableCellView *)newNumberCellViewWithFrame:(NSRect)frame {
+    NSTableCellView *cellView = [[NSTableCellView alloc] initWithFrame:frame];
+    NSTextField *field = [NSTextField labelWithString:@""];
+    [field setTranslatesAutoresizingMaskIntoConstraints:NO];
+    [field setFont:[self pageNumberFont]];
+    [field setTextColor:[NSColor labelColor]];
+    [field setAlignment:NSTextAlignmentRight];
+    [field setEditable:NO];
+    [field setSelectable:NO];
+    [field setBezeled:NO];
+    [field setBordered:NO];
+    [field setDrawsBackground:NO];
+    [field setAllowsExpansionToolTips:YES];
+    [[field cell] setLineBreakMode:NSLineBreakByClipping];
+    [[field cell] setScrollable:YES];
+    [[field cell] setUsesSingleLineMode:YES];
+    [field setContentHuggingPriority:750.0 forOrientation:NSLayoutConstraintOrientationVertical];
+    [field setContentCompressionResistancePriority:250.0 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [cellView addSubview:field];
+    [cellView setTextField:field];
+    [NSLayoutConstraint activateConstraints:@[
+        [[field centerYAnchor] constraintEqualToAnchor:[cellView centerYAnchor]],
+        [[field leadingAnchor] constraintEqualToAnchor:[cellView leadingAnchor] constant:2.0],
+        [[cellView trailingAnchor] constraintEqualToAnchor:[field trailingAnchor] constant:2.0]]];
+    return cellView;
+}
+
+// One code path for both placements and both tables: the image column has
+// the thumbnail cell with the spinner and the warning on it, the page column
+// the number cell. No title anywhere: it is the tool tip.
 - (NSView *)viewForPage:(SKAskWorkPage *)page inTableView:(NSTableView *)tv rowObject:(id)rowObject tableColumn:(NSTableColumn *)tableColumn owner:(id)owner {
     if (tv == nil || page == nil)
         return nil;
     NSString *title = [page title] ?: @"";
+    NSRect frame = NSMakeRect(0.0, 0.0, fmax(1.0, [tableColumn width]), [tv rowHeight]);
+    SKAskPageRowItem *item = [rowObject isKindOfClass:[SKAskPageRowItem class]] ? (SKAskPageRowItem *)rowObject : nil;
 
     if ([[tableColumn identifier] isEqualToString:SKThumbnailPageColumnIdentifier]) {
-        NSTableCellView *view = [self cellViewWithIdentifier:SKAskPageNumberCellIdentifier prototypeIdentifier:SKThumbnailPageColumnIdentifier inTableView:tv owner:owner];
+        NSTableCellView *view = [tv makeViewWithIdentifier:SKAskPageNumberCellIdentifier owner:owner];
+        if ([view isKindOfClass:[NSTableCellView class]] == NO || [view textField] == nil) {
+            view = [self newNumberCellViewWithFrame:frame];
+            [view setIdentifier:SKAskPageNumberCellIdentifier];
+        }
         [view setObjectValue:rowObject];
-        // the mark (Skim's marked page) is the document's alone
-        [[view imageView] setObjectValue:nil];
+        [[view textField] setFont:[self pageNumberFont]];
+        [[view textField] setStringValue:[item label] ?: @""];
         [view setToolTip:title];
         [[view textField] setToolTip:title];
         return view;
@@ -853,37 +916,13 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 
     SKAskPageCellView *view = [tv makeViewWithIdentifier:SKAskPageThumbnailCellIdentifier owner:owner];
     if ([view isKindOfClass:[SKAskPageCellView class]] == NO) {
-        // the thumbnail table's own cell: made by that table for its own
-        // rows, taken straight from its prototype for this list (as the
-        // pinned rows always did), and shown whatever it was before
-        NSView *madeView = tv == templateTableView ? [tv makeViewWithIdentifier:SKThumbnailImageColumnIdentifier owner:owner] : [templateTableView makeViewWithIdentifier:SKThumbnailImageColumnIdentifier owner:nil];
-        NSTableCellView *thumbnailCellView = [madeView isKindOfClass:[NSTableCellView class]] ? (NSTableCellView *)madeView : nil;
-        [thumbnailCellView setIdentifier:SKThumbnailImageColumnIdentifier];
-        [thumbnailCellView setHidden:NO];
-        [thumbnailCellView setAlphaValue:1.0];
-        [[thumbnailCellView imageView] setHidden:NO];
-        if (thumbnailCellView == nil) {
-            // no thumbnail table to take it from: the same class, by hand
-            thumbnailCellView = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0.0, 0.0, [tableColumn width], [tv rowHeight])];
-            SKThumbnailImageView *imageView = [[SKThumbnailImageView alloc] initWithFrame:[thumbnailCellView bounds]];
-            [imageView setTranslatesAutoresizingMaskIntoConstraints:NO];
-            [imageView setImageScaling:NSImageScaleProportionallyDown];
-            [thumbnailCellView addSubview:imageView];
-            [thumbnailCellView setImageView:imageView];
-            [NSLayoutConstraint activateConstraints:@[
-                [[imageView topAnchor] constraintEqualToAnchor:[thumbnailCellView topAnchor]],
-                [[imageView leadingAnchor] constraintEqualToAnchor:[thumbnailCellView leadingAnchor]],
-                [[thumbnailCellView trailingAnchor] constraintEqualToAnchor:[imageView trailingAnchor]],
-                [[thumbnailCellView bottomAnchor] constraintEqualToAnchor:[imageView bottomAnchor]]]];
-        }
-        view = [[SKAskPageCellView alloc] initWithFrame:NSMakeRect(0.0, 0.0, [tableColumn width], [tv rowHeight]) thumbnailCellView:thumbnailCellView];
+        view = [[SKAskPageCellView alloc] initWithFrame:frame thumbnailCellView:[self newThumbnailCellViewWithFrame:frame]];
         [view setIdentifier:SKAskPageThumbnailCellIdentifier];
     }
     [self updateStatusOfCellView:view forPage:page];
     [view setObjectValue:rowObject];
-    // also directly: a cell made by hand has no binding
-    if ([rowObject isKindOfClass:[SKAskPageRowItem class]])
-        [[view imageView] setImage:[(SKAskPageRowItem *)rowObject image]];
+    // nothing is bound: the image is set directly
+    [[view imageView] setImage:[item image]];
     [view setToolTip:title];
     return view;
 }
@@ -918,10 +957,12 @@ const CGFloat SKAskPagesSectionHairlineHeight = 1.0;
 
 // the thumbnail table's row view, with its rounded selection
 - (NSTableRowView *)tableView:(NSTableView *)tv rowViewForRow:(NSInteger)row {
-    NSView *rowView = [tv makeViewWithIdentifier:NSTableViewRowViewKey owner:self] ?: [templateTableView makeViewWithIdentifier:NSTableViewRowViewKey owner:nil];
-    if ([rowView isKindOfClass:[NSTableRowView class]] == NO)
-        return nil;
-    [rowView setIdentifier:NSTableViewRowViewKey];
+    // made here, as the nib's, and reused only through this table's queue
+    NSView *rowView = [tv makeViewWithIdentifier:NSTableViewRowViewKey owner:self];
+    if ([rowView isKindOfClass:[NSTableRowView class]] == NO) {
+        rowView = [[SKHighlightingTableRowView alloc] initWithFrame:NSMakeRect(0.0, 0.0, NSWidth([tv bounds]), [tv rowHeight])];
+        [rowView setIdentifier:NSTableViewRowViewKey];
+    }
     if ([rowView isKindOfClass:[SKHighlightingTableRowView class]])
         [(SKHighlightingTableRowView *)rowView setHighlightLevel:0];
     return (NSTableRowView *)rowView;

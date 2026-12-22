@@ -388,11 +388,18 @@ confuse it with page images, which are document pages sent *to* Claude.
   answer panel never opens: Claude is told to put the whole of every reply
   on one page, written as a concise, professional handout with figures only
   where they are needed; a reply without a page becomes a page made from its
-  text; the page opens over the document by itself when it is typeset. An
+  text. The page does not open by itself (the reader's choice): it is added
+  to the list, and the reader goes to its row and opens it; only a page
+  that is open and is written again is followed in place. An
   error shows nothing in the bar in this mode (the reader's choice): the
   failed exchange is in the transcript, which appears when the mode is
   changed back. The transcript is written as always but not attached to the
-  text view, so a streaming reply costs no layout.
+  text view, so a streaming reply costs no layout. Nothing in the bar shows
+  that a question is running either (the reader's choice: "only" means
+  only): no status text, no spinner, and the Ask control never becomes
+  Stop. Asking again while a question runs cancels it and sends the new
+  one, which is the way to stop; a page whose section had already closed
+  stays. Esc still stops a running question.
 - **A page written again under the same title replaces the earlier one in
   place**, in every mode: the earlier version stays listed (`beingReplaced`)
   until the new one is typeset, then the session swaps it at the same index
