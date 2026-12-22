@@ -7075,9 +7075,10 @@ static BOOL SKSTParseColour(NSString *sample, double rgb[3]) {
     return YES;
 }
 
-// Drawn: over a 9 x 9 grid in the image view's rect the mean differs from the
-// row's background beside it by 4 or more in some channel, and the samples
-// are not all the same (a spread of 0 is blank).
+// Drawn: over 9 x 9 grids on the centred sheet and on the whole image view,
+// the spread (max - min, any channel) is 12 or more; the mean and the
+// background beside it are logged only (run 29: a drawn thumbnail's mean is
+// within 1 or 2 of the ground, its spread 34 to 64; a blank one's spread 0).
 - (BOOL)thumbnailInImageView:(NSImageView *)imageView isDrawn:(NSString **)description {
     NSWindow *w = [imageView window];
     if (imageView == nil || w == nil) {
@@ -7087,23 +7088,35 @@ static BOOL SKSTParseColour(NSString *sample, double rgb[3]) {
     }
     NSRect r = [imageView convertRect:[imageView bounds] toView:nil];
     NSRect topLeft = NSMakeRect(NSMinX(r), NSHeight([w frame]) - NSMaxY(r), NSWidth(r), NSHeight(r));
+    // the sheet itself: the image's size fitted and centred in the image view
+    NSSize imageSize = [[imageView image] size];
+    NSRect sheet = topLeft;
+    if (imageSize.width > 0.0 && imageSize.height > 0.0) {
+        CGFloat fit = MIN(NSWidth(topLeft) / imageSize.width, NSHeight(topLeft) / imageSize.height);
+        NSSize shown = NSMakeSize(imageSize.width * fit, imageSize.height * fit);
+        sheet = NSMakeRect(NSMidX(topLeft) - 0.5 * shown.width, NSMidY(topLeft) - 0.5 * shown.height, shown.width, shown.height);
+    }
+    // a 9 x 9 grid over the sheet and one over the whole image view (paper, ink, edge, ground)
     NSMutableArray *points = [NSMutableArray array];
-    for (NSInteger i = 0; i < 9; i++) {
-        for (NSInteger j = 0; j < 9; j++)
-            [points addObject:[NSValue valueWithPoint:NSMakePoint(NSMinX(topLeft) + NSWidth(topLeft) * (0.05 + 0.1125 * i), NSMinY(topLeft) + NSHeight(topLeft) * (0.05 + 0.1125 * j))]];
+    for (NSValue *area in @[[NSValue valueWithRect:sheet], [NSValue valueWithRect:topLeft]]) {
+        NSRect a = [area rectValue];
+        for (NSInteger i = 0; i < 9; i++) {
+            for (NSInteger j = 0; j < 9; j++)
+                [points addObject:[NSValue valueWithPoint:NSMakePoint(NSMinX(a) + NSWidth(a) * (0.05 + 0.1125 * i), NSMinY(a) + NSHeight(a) * (0.05 + 0.1125 * j))]];
+        }
     }
     // beside it in the row: just right of the image view, near its top (the number sits at the bottom)
     [points addObject:[NSValue valueWithPoint:NSMakePoint(NSMaxX(topLeft) + 2.0, NSMinY(topLeft) + 10.0)]];
     NSString *source = nil;
     NSArray *samples = [self screenSamplesIn:w at:points source:&source];
-    if ([samples count] != 82) {
+    if ([samples count] != 163) {
         if (description)
             *description = [NSString stringWithFormat:@"no samples (%@)", source ?: @"-"];
         return NO;
     }
     double mean[3] = {0.0, 0.0, 0.0}, low[3] = {255.0, 255.0, 255.0}, high[3] = {0.0, 0.0, 0.0}, background[3] = {0.0, 0.0, 0.0}, rgb[3];
     NSUInteger counted = 0;
-    for (NSUInteger k = 0; k < 81; k++) {
+    for (NSUInteger k = 0; k < 162; k++) {
         if (SKSTParseColour([samples objectAtIndex:k], rgb) == NO)
             continue;
         for (NSUInteger c = 0; c < 3; c++) {
@@ -7120,9 +7133,11 @@ static BOOL SKSTParseColour(NSString *sample, double rgb[3]) {
         difference = MAX(difference, fabs(mean[c] - background[c]));
         spread = MAX(spread, high[c] - low[c]);
     }
-    BOOL drawn = counted > 0 && haveBackground && difference >= 4.0 && spread > 0.0;
+    // run 29: the mean over a sheet centred in a wider view is within 1 or 2 of
+    // the ground even when drawn; the spread tells (34 to 64 drawn, 0 blank)
+    BOOL drawn = counted > 0 && spread >= 12.0;
     if (description)
-        *description = [NSString stringWithFormat:@"thumbnail rect %@ (window, top left): mean %.0f,%.0f,%.0f over %lu points, spread %.0f (min %.0f,%.0f,%.0f max %.0f,%.0f,%.0f); background beside it %@; largest mean difference %.0f: %@; from %@", NSStringFromRect(topLeft), mean[0], mean[1], mean[2], (unsigned long)counted, spread, low[0], low[1], low[2], high[0], high[1], high[2], [samples lastObject], difference, drawn ? @"drawn" : @"BLANK", source];
+        *description = [NSString stringWithFormat:@"sheet %@ in the image view %@ (window, top left): mean %.0f,%.0f,%.0f over %lu points, spread %.0f (12 needed; min %.0f,%.0f,%.0f max %.0f,%.0f,%.0f); background beside it %@ (%@), largest mean difference %.0f: %@; from %@", NSStringFromRect(sheet), NSStringFromRect(topLeft), mean[0], mean[1], mean[2], (unsigned long)counted, spread, low[0], low[1], low[2], high[0], high[1], high[2], [samples lastObject], haveBackground ? @"read" : @"not read", difference, drawn ? @"drawn" : @"BLANK", source];
     return drawn;
 }
 
